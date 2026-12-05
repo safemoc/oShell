@@ -374,8 +374,8 @@ impl Desktop {
             layout
                 .push(
                     row![
-                        body.push(page),
                         chrome::navigation(self.page, self.navigation_expanded),
+                        body.push(page),
                     ]
                     .height(Fill),
                 )

@@ -18,11 +18,20 @@ pub(crate) struct Library {
     inventory: Inventory,
     error: Option<String>,
     scope: Scope,
-    status: Option<Status>,
     search: String,
     dialog: Option<Dialog>,
     next_test: u64,
     collapsed: HashSet<i64>,
+    collapsed_sections: HashSet<Option<i64>>,
+    display: HostDisplay,
+    selected_hosts: HashSet<i64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum HostDisplay {
+    #[default]
+    Cards,
+    List,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -37,6 +46,7 @@ enum Scope {
 enum Dialog {
     Host(Box<Editor>),
     Category(CategoryEditor),
+    HostActions,
 }
 
 #[derive(Debug, Clone)]
@@ -81,16 +91,22 @@ pub(crate) struct Message(Event);
 #[derive(Debug, Clone)]
 enum Event {
     Select(Scope),
-    Filter(Option<Status>),
     Search(String),
     ClearFilters,
     OpenHost(Option<i64>),
     OpenCategory(Category),
     CloseDialog,
+    OpenHostActions,
     EditCategory(String),
     GroupParent(Option<i64>),
     GroupColor(u8),
     ToggleGroup(i64),
+    ToggleSection(Option<i64>),
+    ToggleSections(Vec<Option<i64>>),
+    SetDisplay(HostDisplay),
+    SetHostSelected(i64, bool),
+    ToggleAllHosts(Vec<i64>),
+    ClearHostSelection,
     SaveCategory,
     EditField(Field, String),
     SelectGroup(Group),
@@ -137,11 +153,13 @@ impl Library {
             inventory: Inventory::default(),
             error: None,
             scope: Scope::All,
-            status: None,
             search: String::new(),
             dialog: None,
             next_test: 0,
             collapsed: HashSet::new(),
+            collapsed_sections: HashSet::new(),
+            display: HostDisplay::default(),
+            selected_hosts: HashSet::new(),
         };
         match Store::open() {
             Ok(store) => {
@@ -160,13 +178,20 @@ impl Library {
             return Effect::Ui(Task::none());
         }
         match event {
-            Event::Select(scope) => self.scope = scope,
-            Event::Filter(status) => self.status = status,
-            Event::Search(query) => self.search = query,
+            Event::Select(scope) => {
+                if self.scope != scope {
+                    self.selected_hosts.clear();
+                    self.scope = scope;
+                }
+            }
+            Event::Search(query) => {
+                self.selected_hosts.clear();
+                self.search = query;
+            }
             Event::ClearFilters => {
                 self.scope = Scope::All;
-                self.status = None;
                 self.search.clear();
+                self.selected_hosts.clear();
             }
             Event::OpenHost(id) => {
                 let draft = match id {
@@ -200,6 +225,7 @@ impl Library {
                 }
             }
             Event::CloseDialog => self.dismiss(),
+            Event::OpenHostActions => self.dialog = Some(Dialog::HostActions),
             Event::OpenCategory(kind) => {
                 self.dialog = Some(Dialog::Category(CategoryEditor {
                     kind,
@@ -232,12 +258,47 @@ impl Library {
                     self.collapsed.insert(id);
                 }
             }
+            Event::ToggleSection(id) => {
+                if !self.collapsed_sections.remove(&id) {
+                    self.collapsed_sections.insert(id);
+                }
+            }
+            Event::ToggleSections(ids) => {
+                if ids.iter().all(|id| self.collapsed_sections.contains(id)) {
+                    for id in ids {
+                        self.collapsed_sections.remove(&id);
+                    }
+                } else {
+                    self.collapsed_sections.extend(ids);
+                }
+            }
+            Event::SetDisplay(display) => {
+                self.display = display;
+                if display == HostDisplay::Cards {
+                    self.selected_hosts.clear();
+                }
+            }
+            Event::SetHostSelected(id, selected) => {
+                if selected {
+                    self.selected_hosts.insert(id);
+                } else {
+                    self.selected_hosts.remove(&id);
+                }
+            }
+            Event::ToggleAllHosts(ids) => {
+                if ids.iter().all(|id| self.selected_hosts.contains(id)) {
+                    self.selected_hosts.clear();
+                } else {
+                    self.selected_hosts.extend(ids);
+                }
+            }
+            Event::ClearHostSelection => self.selected_hosts.clear(),
             Event::SaveCategory => self.save_category(),
             Event::SaveHost => return Effect::Ui(self.save_host()),
             Event::HostSaved(result) => match result {
                 Ok(warning) => {
                     self.dialog = None;
-                    self.status = None;
+                    self.selected_hosts.clear();
                     self.search.clear();
                     self.reload();
                     if warning.is_some() {
@@ -285,8 +346,10 @@ impl Library {
     }
 
     pub(crate) fn dismiss(&mut self) {
-        if !matches!(&self.dialog, Some(Dialog::Host(editor)) if editor.saving) {
-            self.dialog = None;
+        match &self.dialog {
+            Some(Dialog::Host(editor)) if editor.saving => {}
+            Some(_) => self.dialog = None,
+            None => self.selected_hosts.clear(),
         }
     }
 
@@ -443,7 +506,7 @@ impl Library {
                 }
                 self.dialog = None;
                 self.scope = scope;
-                self.status = None;
+                self.selected_hosts.clear();
                 self.search.clear();
                 self.reload();
             }

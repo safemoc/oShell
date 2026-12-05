@@ -134,24 +134,24 @@ fn close_button(theme: &Theme, status: button::Status) -> button::Style {
 pub(super) fn navigation(page: Page, expanded: bool) -> Element<'static, Message> {
     let spacing = if expanded { 3 } else { 2 };
     let modules = [
-        (Icon::Tools, "工具", None, false),
-        (Icon::Sparkles, "AI 助手", None, false),
-        (Icon::Database, "SQL 管理", None, false),
-        (Icon::Notebook, "笔记", None, false),
-        (Icon::Code, "命令库", None, false),
-        (Icon::Folder, "文件管理", None, false),
-        (
-            Icon::Terminal,
-            "终端工作区",
-            Some(Message::OpenTerminal),
-            matches!(page, Page::Terminal(_)),
-        ),
         (
             Icon::Server,
             "主机库",
             Some(Message::ShowHosts),
             page == Page::Hosts,
         ),
+        (
+            Icon::Terminal,
+            "终端工作区",
+            Some(Message::OpenTerminal),
+            matches!(page, Page::Terminal(_)),
+        ),
+        (Icon::Folder, "文件管理", None, false),
+        (Icon::Code, "命令库", None, false),
+        (Icon::Notebook, "笔记", None, false),
+        (Icon::Database, "SQL 管理", None, false),
+        (Icon::Sparkles, "AI 助手", None, false),
+        (Icon::Tools, "工具", None, false),
     ];
     let modules = column(modules.into_iter().map(|(glyph, label, action, active)| {
         navigation_button(glyph, label, action, active, expanded)
@@ -160,9 +160,9 @@ pub(super) fn navigation(page: Page, expanded: bool) -> Element<'static, Message
     .width(Fill)
     .align_x(iced::Center);
     let (toggle_icon, toggle_label) = if expanded {
-        (Icon::Chevron, "收起侧边栏")
+        (Icon::ChevronLeft, "收起侧边栏")
     } else {
-        (Icon::ChevronLeft, "展开侧边栏")
+        (Icon::Chevron, "展开侧边栏")
     };
     let bottom = column![
         navigation_button(Icon::Tasks, "运行任务", None, false, expanded),
@@ -200,15 +200,15 @@ pub(super) fn navigation(page: Page, expanded: bool) -> Element<'static, Message
         .push(bottom);
 
     row![
-        container(Space::new())
-            .width(1)
-            .height(Fill)
-            .style(|_| surface(BORDER, 0)),
         container(items)
             .padding(8)
             .width(if expanded { 219 } else { 51 })
             .height(Fill)
             .style(|_| surface(SIDEBAR, 0)),
+        container(Space::new())
+            .width(1)
+            .height(Fill)
+            .style(|_| surface(BORDER, 0)),
     ]
     .height(Fill)
     .into()
@@ -249,7 +249,7 @@ fn navigation_button(
     active: bool,
     expanded: bool,
 ) -> Element<'static, Message> {
-    let mut content = row![icon(glyph, if active { ACCENT } else { MUTED }, 17)]
+    let mut content = row![icon(glyph, if active { ACCENT } else { MUTED }, 19)]
         .height(if expanded { 33 } else { 30 })
         .align_y(iced::Center)
         .spacing(8);
@@ -285,7 +285,7 @@ fn navigation_button(
         container(caption(label))
             .padding(6)
             .style(|_| card(SIDEBAR, 5)),
-        tooltip::Position::Left,
+        tooltip::Position::Right,
     )
     .into()
 }

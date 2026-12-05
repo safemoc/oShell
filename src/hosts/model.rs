@@ -12,8 +12,6 @@ pub(super) enum Status {
 }
 
 impl Status {
-    pub(super) const ALL: [Self; 3] = [Self::Online, Self::Offline, Self::Unknown];
-
     pub(super) fn from_db(value: i64) -> Self {
         match value {
             1 => Self::Online,
