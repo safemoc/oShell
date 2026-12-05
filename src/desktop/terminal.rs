@@ -1,4 +1,4 @@
-use std::{env, fs, io};
+use std::{collections::HashMap, env, fs, io};
 
 use iced_term::{
     ColorPalette, Terminal,
@@ -6,6 +6,7 @@ use iced_term::{
 };
 use tempfile::{Builder, TempPath};
 
+use super::askpass::{Bridge, Prompt};
 use crate::hosts::{Auth, ConnectionResult, Request};
 
 pub(super) fn open_local(id: u64) -> io::Result<Terminal> {
@@ -19,30 +20,39 @@ pub(super) fn open_local(id: u64) -> io::Result<Terminal> {
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| fallback_shell.to_owned());
 
-    open(id, program, Vec::new())
+    open(id, program, Vec::new(), HashMap::new())
 }
 
 pub(super) struct SshSession {
     pub(super) request: Box<Request>,
     trace: TempPath,
+    bridge: Option<Bridge>,
     pub(super) pending: bool,
 }
 
 impl SshSession {
     pub(super) fn open(
         id: u64,
-        request: Box<Request>,
+        mut request: Box<Request>,
     ) -> Result<(Terminal, Self), (Box<Request>, io::Error)> {
         let result = (|| {
             let trace = Builder::new()
                 .prefix("oshell-ssh-")
                 .tempfile()?
                 .into_temp_path();
+            let bridge =
+                Bridge::start(trace.to_path_buf(), std::mem::take(&mut request.credential))?;
             let endpoint = &request.endpoint;
             let mut args = vec![
                 "-v".into(),
                 "-o".into(),
                 "ConnectTimeout=10".into(),
+                "-o".into(),
+                "BatchMode=no".into(),
+                "-o".into(),
+                "StrictHostKeyChecking=ask".into(),
+                "-o".into(),
+                "FingerprintHash=sha256".into(),
                 "-S".into(),
                 "none".into(),
                 "-E".into(),
@@ -57,7 +67,7 @@ impl SshSession {
                 Auth::Default => {}
                 Auth::Password => args.extend([
                     "-o".into(),
-                    "PreferredAuthentications=keyboard-interactive,password".into(),
+                    "PreferredAuthentications=password,keyboard-interactive".into(),
                 ]),
                 Auth::Agent => args.extend([
                     "-o".into(),
@@ -84,20 +94,25 @@ impl SshSession {
             if request.test {
                 args.push("exit".into());
             }
-            let terminal = open(id, "ssh".into(), args)?;
-            Ok((terminal, trace))
+            let terminal = open(id, "ssh".into(), args, bridge.environment()?)?;
+            Ok((terminal, trace, bridge))
         })();
         match result {
-            Ok((terminal, trace)) => Ok((
+            Ok((terminal, trace, bridge)) => Ok((
                 terminal,
                 Self {
                     request,
                     trace,
+                    bridge: Some(bridge),
                     pending: true,
                 },
             )),
             Err(error) => Err((request, error)),
         }
+    }
+
+    pub(super) fn next_prompt(&self) -> Option<Prompt> {
+        self.bridge.as_ref()?.next_prompt()
     }
 
     pub(super) fn observe(&mut self, ended: bool, cancelled: bool) -> Option<ConnectionResult> {
@@ -121,7 +136,9 @@ impl SshSession {
                 .filter(|c| !c.is_control())
                 .take(220)
                 .collect();
-            let error = if detail.is_empty() {
+            let error = if log.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
+                "SSH 主机指纹发生变化。请先核对服务器的新指纹。".to_owned()
+            } else if detail.is_empty() {
                 "SSH 连接失败。请检查系统 OpenSSH 和连接配置。".to_owned()
             } else {
                 format!("SSH 连接失败。{detail}")
@@ -131,6 +148,7 @@ impl SshSession {
             return None;
         };
         self.pending = false;
+        self.bridge = None;
         Some(result)
     }
 }
@@ -141,18 +159,23 @@ fn authenticated_line(line: &str) -> bool {
         || (line.starts_with("debug1: Authentication succeeded (") && line.ends_with(")."))
 }
 
-fn open(id: u64, program: String, args: Vec<String>) -> io::Result<Terminal> {
+fn open(
+    id: u64,
+    program: String,
+    args: Vec<String>,
+    mut environment: HashMap<String, String>,
+) -> io::Result<Terminal> {
+    environment.extend([
+        ("TERM".into(), "xterm-256color".into()),
+        ("COLORTERM".into(), "truecolor".into()),
+    ]);
     Terminal::new(
         id,
         Settings {
             backend: BackendSettings {
                 program,
                 working_directory: env::home_dir(),
-                env: [
-                    ("TERM".into(), "xterm-256color".into()),
-                    ("COLORTERM".into(), "truecolor".into()),
-                ]
-                .into(),
+                env: environment,
                 args,
             },
             theme: ThemeSettings::new(Box::new(ColorPalette {

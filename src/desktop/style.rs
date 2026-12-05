@@ -108,7 +108,6 @@ pub(crate) fn quiet(_: &Theme, status: button::Status) -> button::Style {
 pub(crate) enum Icon {
     Plus,
     Server,
-    Folder,
     Tag,
     Search,
     Close,
@@ -131,7 +130,6 @@ pub(crate) fn icon<'a, M: 'a>(kind: Icon, color: Color, size: u32) -> Element<'a
     let path = match kind {
         Icon::Plus => "M12 5v14M5 12h14",
         Icon::Server => "M4 3h16v7H4zM4 14h16v7H4zM8 7h.01M8 18h.01M13 7h4M13 18h4",
-        Icon::Folder => "M3 6h7l2 2h9v11H3z",
         Icon::Tag => "M3 4h8l10 10-7 7L3 10zM7.5 8h.01",
         Icon::Search => "M15.5 15.5 21 21M17 10.5a6.5 6.5 0 1 1-13 0 6.5 6.5 0 0 1 13 0z",
         Icon::Close => "M6 6l12 12M18 6 6 18",

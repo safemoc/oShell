@@ -38,7 +38,7 @@ pub(super) fn titlebar(page: Page) -> Element<'static, Message> {
         container(icon(Icon::Logo, TEAL, 17))
             .padding(5)
             .style(|_| surface(TEAL_SURFACE, 6)),
-        heading("oShell", 16),
+        heading("oShell", 14),
     ]
     .align_y(iced::Center)
     .spacing(8);
@@ -64,7 +64,7 @@ pub(super) fn titlebar(page: Page) -> Element<'static, Message> {
         .spacing(8),
     )
     .padding([4, 8])
-    .width(254)
+    .width(308)
     .style(quiet)
     .on_press(Message::FocusSearch);
     let controls = row![
@@ -78,14 +78,15 @@ pub(super) fn titlebar(page: Page) -> Element<'static, Message> {
         row![
             drag_region(brand.into()),
             container(search).style(|_| card(color!(0x202d32), 7)),
-            drag_region(Space::new().into()),
-            controls,
+            row![drag_region(Space::new().into()), controls]
+                .width(Fill)
+                .align_y(iced::Center),
         ]
         .align_y(iced::Center)
         .spacing(5),
     )
     .padding([0, 6])
-    .height(42)
+    .height(35)
     .width(Fill)
     .style(|_| surface(SIDEBAR, 0))
     .into()

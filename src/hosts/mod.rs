@@ -1,12 +1,17 @@
+pub(crate) mod credentials;
 mod model;
 mod store;
 mod view;
 
 pub(crate) use model::{Auth, Endpoint};
 
+use std::collections::HashSet;
+
+use credentials::{Secret, Source};
 use iced::{Element, Task, widget};
 use model::{Draft, Group, Host, Inventory, Status, valid_name};
 use store::Store;
+use uuid::Uuid;
 
 pub(crate) struct Library {
     store: Option<Store>,
@@ -17,6 +22,7 @@ pub(crate) struct Library {
     search: String,
     dialog: Option<Dialog>,
     next_test: u64,
+    collapsed: HashSet<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -38,6 +44,7 @@ struct Editor {
     draft: Draft,
     error: Option<String>,
     pending: Option<u64>,
+    saving: bool,
     result: Option<(Endpoint, Status, String)>,
 }
 
@@ -51,6 +58,8 @@ enum Category {
 struct CategoryEditor {
     kind: Category,
     name: String,
+    parent: Option<i64>,
+    color: u8,
     error: Option<String>,
 }
 
@@ -79,6 +88,9 @@ enum Event {
     OpenCategory(Category),
     CloseDialog,
     EditCategory(String),
+    GroupParent(Option<i64>),
+    GroupColor(u8),
+    ToggleGroup(i64),
     SaveCategory,
     EditField(Field, String),
     SelectGroup(Group),
@@ -87,6 +99,9 @@ enum Event {
     AddTag,
     Import,
     SaveHost,
+    HostSaved(Result<Option<String>, String>),
+    EditPassword(Secret),
+    ClearPassword,
     Test,
     Connect(i64),
 }
@@ -95,6 +110,7 @@ pub(crate) struct Request {
     pub(crate) endpoint: Endpoint,
     pub(crate) title: String,
     pub(crate) test: bool,
+    pub(crate) credential: Source,
     target: Target,
 }
 
@@ -125,6 +141,7 @@ impl Library {
             search: String::new(),
             dialog: None,
             next_test: 0,
+            collapsed: HashSet::new(),
         };
         match Store::open() {
             Ok(store) => {
@@ -137,6 +154,11 @@ impl Library {
     }
 
     pub(crate) fn update(&mut self, Message(event): Message) -> Effect {
+        if matches!(&self.dialog, Some(Dialog::Host(editor)) if editor.saving)
+            && !matches!(event, Event::HostSaved(_))
+        {
+            return Effect::Ui(Task::none());
+        }
         match event {
             Event::Select(scope) => self.scope = scope,
             Event::Filter(status) => self.status = status,
@@ -171,6 +193,7 @@ impl Library {
                         draft,
                         error: None,
                         pending: None,
+                        saving: false,
                         result: None,
                     })));
                     return Effect::Ui(widget::operation::focus(widget::Id::new(focus)));
@@ -181,6 +204,8 @@ impl Library {
                 self.dialog = Some(Dialog::Category(CategoryEditor {
                     kind,
                     name: String::new(),
+                    parent: None,
+                    color: 0,
                     error: None,
                 }));
                 return Effect::Ui(widget::operation::focus(widget::Id::new("category-name")));
@@ -191,16 +216,51 @@ impl Library {
                     editor.error = None;
                 }
             }
+            Event::GroupParent(parent) => {
+                if let Some(Dialog::Category(editor)) = &mut self.dialog {
+                    editor.parent = parent;
+                    editor.error = None;
+                }
+            }
+            Event::GroupColor(color) => {
+                if let Some(Dialog::Category(editor)) = &mut self.dialog {
+                    editor.color = color;
+                }
+            }
+            Event::ToggleGroup(id) => {
+                if !self.collapsed.remove(&id) {
+                    self.collapsed.insert(id);
+                }
+            }
             Event::SaveCategory => self.save_category(),
-            Event::SaveHost => self.save_host(),
+            Event::SaveHost => return Effect::Ui(self.save_host()),
+            Event::HostSaved(result) => match result {
+                Ok(warning) => {
+                    self.dialog = None;
+                    self.status = None;
+                    self.search.clear();
+                    self.reload();
+                    if warning.is_some() {
+                        self.error = warning;
+                    }
+                }
+                Err(error) => {
+                    if let Some(Dialog::Host(editor)) = &mut self.dialog {
+                        editor.saving = false;
+                        editor.error = Some(error);
+                    }
+                }
+            },
             Event::Connect(id) => {
                 if let Some(host) = self.host(id).cloned()
-                    && let Some(saved) = self.start_attempt(id, &host.endpoint)
+                    && let Some(saved) =
+                        self.start_attempt(id, &host.endpoint, host.credential_id.as_deref())
                 {
                     return Effect::Connect(Box::new(Request {
                         endpoint: host.endpoint,
                         title: host.name,
                         test: false,
+                        credential: host.credential_id.map_or(Source::Prompt, Source::Saved),
                         target: Target {
                             saved: Some(saved),
                             draft: None,
@@ -214,7 +274,9 @@ impl Library {
                 }
             }
             event => {
-                if let Some(Dialog::Host(editor)) = &mut self.dialog {
+                if let Some(Dialog::Host(editor)) = &mut self.dialog
+                    && editor.pending.is_none()
+                {
                     editor.update(event);
                 }
             }
@@ -223,7 +285,9 @@ impl Library {
     }
 
     pub(crate) fn dismiss(&mut self) {
-        self.dialog = None;
+        if !matches!(&self.dialog, Some(Dialog::Host(editor)) if editor.saving) {
+            self.dialog = None;
+        }
     }
 
     pub(crate) fn dialog_open(&self) -> bool {
@@ -273,8 +337,13 @@ impl Library {
         }
     }
 
-    fn start_attempt(&mut self, id: i64, endpoint: &Endpoint) -> Option<(i64, i64)> {
-        match self.store.as_ref()?.start_attempt(id, endpoint) {
+    fn start_attempt(
+        &mut self,
+        id: i64,
+        endpoint: &Endpoint,
+        credential: Option<&str>,
+    ) -> Option<(i64, i64)> {
+        match self.store.as_ref()?.start_attempt(id, endpoint, credential) {
             Ok(Some(attempt)) => Some((id, attempt)),
             Ok(None) => {
                 self.reload();
@@ -301,13 +370,27 @@ impl Library {
         editor.pending = Some(token);
         editor.result = None;
         let id = editor.draft.id;
-        let saved = id
-            .filter(|id| self.host(*id).is_some_and(|host| host.endpoint == endpoint))
-            .and_then(|id| self.start_attempt(id, &endpoint));
+        let supplied = (endpoint.auth == Auth::Password
+            && !editor.draft.password.expose().is_empty())
+        .then(|| editor.draft.password.clone());
+        let reuse = supplied.is_none() && !editor.draft.clear_password;
+        let matching = id
+            .and_then(|id| self.host(id))
+            .filter(|host| host.endpoint == endpoint && reuse);
+        let saved_credential = matching.and_then(|host| host.credential_id.clone());
+        let saved = matching
+            .map(|host| host.id)
+            .and_then(|id| self.start_attempt(id, &endpoint, saved_credential.as_deref()));
+        let credential = if let Some(password) = supplied {
+            Source::Supplied(password)
+        } else {
+            saved_credential.map_or(Source::Prompt, Source::Saved)
+        };
         Some(Request {
             title: format!("测试 · {}", endpoint.address),
             endpoint,
             test: true,
+            credential,
             target: Target {
                 saved,
                 draft: Some(token),
@@ -336,7 +419,9 @@ impl Library {
                 editor.error = Some("该分组名称已存在。".to_owned());
                 return;
             }
-            Category::Group => store.create_group(name).map(Scope::Group),
+            Category::Group => store
+                .create_group(name, editor.parent, editor.color)
+                .map(Scope::Group),
             Category::Tag
                 if self
                     .inventory
@@ -351,6 +436,11 @@ impl Library {
         };
         match scope {
             Ok(scope) => {
+                if let Scope::Group(group) = &scope {
+                    for id in self.inventory.ancestors(group).filter_map(|entry| entry.id) {
+                        self.collapsed.remove(&id);
+                    }
+                }
                 self.dialog = None;
                 self.scope = scope;
                 self.status = None;
@@ -361,32 +451,33 @@ impl Library {
         }
     }
 
-    fn save_host(&mut self) {
-        let (Some(store), Some(Dialog::Host(editor))) = (&mut self.store, &mut self.dialog) else {
-            return;
+    fn save_host(&mut self) -> Task<Message> {
+        let (Some(_), Some(Dialog::Host(editor))) = (&self.store, &mut self.dialog) else {
+            return Task::none();
         };
         if editor.pending.is_some()
             || (!editor.draft.new_tag.trim().is_empty() && !editor.add_tag())
         {
-            return;
+            return Task::none();
         }
         let Some(endpoint) = editor.endpoint() else {
-            return;
+            return Task::none();
         };
         let status = editor
             .result
             .as_ref()
             .filter(|(tested, ..)| tested == &endpoint)
             .map(|(_, status, _)| *status);
-        match store.save(&editor.draft, &endpoint, status) {
-            Ok(()) => {
-                self.dialog = None;
-                self.status = None;
-                self.search.clear();
-                self.reload();
-            }
-            Err(error) => editor.error = Some(format!("保存主机失败。{error}")),
-        }
+        let draft = editor.draft.clone();
+        editor.saving = true;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || commit_host(draft, endpoint, status))
+                    .await
+                    .unwrap_or_else(|_| Err("主机保存任务异常退出。".to_owned()))
+            },
+            |result| Message(Event::HostSaved(result)),
+        )
     }
 
     pub(crate) fn counts(&self) -> (usize, usize) {
@@ -402,6 +493,33 @@ impl Library {
 
     pub(crate) fn view(&self) -> Element<'_, Message> {
         self.page()
+    }
+}
+
+fn commit_host(
+    draft: Draft,
+    endpoint: Endpoint,
+    status: Option<Status>,
+) -> Result<Option<String>, String> {
+    let mut store = Store::open().map_err(|error| format!("无法打开主机库。{error}"))?;
+    let credential = if endpoint.auth == Auth::Password && !draft.password.expose().is_empty() {
+        let id = Uuid::new_v4().to_string();
+        credentials::save(&id, &draft.password)
+            .map_err(|error| format!("无法保存密码到系统凭据库。{error}"))?;
+        Some(id)
+    } else {
+        None
+    };
+    match store.save(&draft, &endpoint, status, credential.as_deref()) {
+        Ok(removed) => Ok(removed
+            .and_then(|id| credentials::remove(&id).err())
+            .map(|error| format!("主机已保存，旧系统凭据清理失败。{error}"))),
+        Err(error) => {
+            if let Some(id) = credential {
+                let _ = credentials::remove(&id);
+            }
+            Err(format!("保存主机失败。{error}"))
+        }
     }
 }
 
@@ -450,6 +568,18 @@ impl Editor {
                 Field::KeyPath => self.draft.key_path = value,
                 Field::Command => self.draft.command = value,
             },
+            Event::EditPassword(password) => {
+                if !password.expose().is_empty() {
+                    self.draft.clear_password = false;
+                }
+                self.draft.password = password;
+                self.result = None;
+            }
+            Event::ClearPassword => {
+                self.draft.clear_password = !self.draft.clear_password;
+                self.draft.password = Secret::default();
+                self.result = None;
+            }
             Event::SelectGroup(group) => self.draft.group = group,
             Event::SelectAuth(auth) => self.draft.auth = auth,
             Event::ToggleTag(tag) => {

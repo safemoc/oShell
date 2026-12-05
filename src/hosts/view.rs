@@ -1,3 +1,5 @@
+use std::fmt;
+
 use iced::{
     Border, Color, Element, Fill, Font, Shrink, color,
     widget::{
@@ -15,8 +17,40 @@ use crate::{
         BORDER, CANVAS, FIELD, GOLD, Icon, MUTED, PANEL, RED, SIDEBAR, TEAL, TEAL_SURFACE, caption,
         card, heading, icon, input, primary, quiet, secondary, selected, surface,
     },
-    hosts::Auth,
+    hosts::{Auth, credentials::Secret},
 };
+
+const GROUP_COLORS: [(&str, Color); 10] = [
+    ("灰色", color!(0x94a5ad)),
+    ("珊瑚红", color!(0xfb7d83)),
+    ("橙色", color!(0xffa461)),
+    ("金色", color!(0xf1c658)),
+    ("绿色", color!(0x64cf91)),
+    ("青色", color!(0x53c6c2)),
+    ("蓝色", color!(0x78afff)),
+    ("靛蓝", color!(0x9da8f2)),
+    ("紫色", color!(0xbe9af2)),
+    ("粉色", color!(0xf28dbe)),
+];
+
+fn group_color(index: u8) -> Color {
+    GROUP_COLORS
+        .get(usize::from(index))
+        .unwrap_or(&GROUP_COLORS[0])
+        .1
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct GroupChoice {
+    group: Group,
+    label: String,
+}
+
+impl fmt::Display for GroupChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.label)
+    }
+}
 
 type View<'a> = Element<'a, Message>;
 
@@ -26,7 +60,7 @@ impl Library {
             .style(|_| surface(CANVAS, 0));
         match &self.dialog {
             Some(Dialog::Host(editor)) => stack![layout, self.host_dialog(editor)].into(),
-            Some(Dialog::Category(editor)) => stack![layout, category_dialog(editor)].into(),
+            Some(Dialog::Category(editor)) => stack![layout, self.category_dialog(editor)].into(),
             None => layout.into(),
         }
     }
@@ -35,20 +69,22 @@ impl Library {
         let all = &self.inventory.hosts;
         let mut groups =
             column![section_title("分组", Category::Group, self.store.is_some())].spacing(4);
-        for group in self
+        let ungrouped = Group::ungrouped();
+        for (group, depth) in self
             .inventory
-            .groups
-            .iter()
-            .cloned()
-            .chain(std::iter::once(Group::ungrouped()))
+            .group_tree()
+            .into_iter()
+            .chain([(&ungrouped, 0)])
         {
-            let count = all.iter().filter(|host| host.group.id == group.id).count();
-            groups = groups.push(self.scope_row(
-                Icon::Folder,
-                group.name.clone(),
-                count,
-                Scope::Group(group.clone()),
-            ));
+            if self
+                .inventory
+                .ancestors(group)
+                .skip(1)
+                .any(|parent| parent.id.is_some_and(|id| self.collapsed.contains(&id)))
+            {
+                continue;
+            }
+            groups = groups.push(self.group_row(group, depth));
         }
         let mut tags =
             column![section_title("标签", Category::Tag, self.store.is_some())].spacing(4);
@@ -116,6 +152,80 @@ impl Library {
         .into()
     }
 
+    fn group_row(&self, group: &Group, depth: usize) -> View<'static> {
+        let active = self.scope == Scope::Group(group.clone());
+        let total = self
+            .inventory
+            .hosts
+            .iter()
+            .filter(|host| self.inventory.in_group(host, group))
+            .count();
+        let mut items = row![Space::new().width((depth.min(7) * 13) as u32)]
+            .align_y(iced::Center)
+            .spacing(2);
+        if let Some(id) = group.id
+            && self
+                .inventory
+                .groups
+                .iter()
+                .any(|entry| entry.parent_id == Some(id))
+        {
+            let mark = if self.collapsed.contains(&id) {
+                "›"
+            } else {
+                "⌄"
+            };
+            items = items.push(
+                button(text(mark).size(14))
+                    .style(quiet)
+                    .padding(2)
+                    .width(19)
+                    .on_press(Message(Event::ToggleGroup(id))),
+            );
+        } else {
+            items = items.push(Space::new().width(19));
+        }
+        items
+            .push(
+                button(
+                    row![
+                        dot(group_color(group.color)),
+                        text(group.name.clone())
+                            .size(13)
+                            .width(Fill)
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                        text(total.to_string())
+                            .size(11)
+                            .color(if active { TEAL } else { MUTED }),
+                    ]
+                    .align_y(iced::Center)
+                    .spacing(8),
+                )
+                .width(Fill)
+                .padding([7, 8])
+                .style(if active { selected } else { quiet })
+                .on_press(Message(Event::Select(Scope::Group(group.clone())))),
+            )
+            .into()
+    }
+
+    fn group_choices(&self, label: &str) -> Vec<GroupChoice> {
+        std::iter::once(GroupChoice {
+            group: Group::ungrouped(),
+            label: label.to_owned(),
+        })
+        .chain(
+            self.inventory
+                .group_tree()
+                .into_iter()
+                .map(|(group, _)| GroupChoice {
+                    group: group.clone(),
+                    label: self.inventory.path(group),
+                }),
+        )
+        .collect()
+    }
+
     fn workspace(&self) -> View<'_> {
         let scoped = self
             .inventory
@@ -123,7 +233,7 @@ impl Library {
             .iter()
             .filter(|host| match &self.scope {
                 Scope::All => true,
-                Scope::Group(group) => group.id == host.group.id,
+                Scope::Group(group) => self.inventory.in_group(host, group),
                 Scope::Tag(tag) => host.tags.contains(tag),
             })
             .collect::<Vec<_>>();
@@ -142,7 +252,7 @@ impl Library {
             .collect::<Vec<_>>();
         let title = match &self.scope {
             Scope::All => "全部主机".to_owned(),
-            Scope::Group(group) => group.name.clone(),
+            Scope::Group(group) => self.inventory.path(group),
             Scope::Tag(tag) => format!("# {tag}"),
         };
         let header = row![
@@ -159,23 +269,6 @@ impl Library {
         ]
         .align_y(iced::Center)
         .spacing(12);
-        let overview = row(Status::ALL.map(|status| {
-            let count = scoped.iter().filter(|host| host.status == status).count();
-            container(
-                row![
-                    dot(status_color(status)),
-                    caption(status.label()),
-                    heading(count.to_string(), 16)
-                ]
-                .align_y(iced::Center)
-                .spacing(8),
-            )
-            .padding([10, 12])
-            .width(Fill)
-            .style(|_| card(PANEL, 8))
-            .into()
-        }))
-        .spacing(8);
         let status_tabs = row(std::iter::once(None)
             .chain(Status::ALL.map(Some))
             .map(|status| {
@@ -211,7 +304,7 @@ impl Library {
         .spacing(10)
         .align_y(iced::Center)
         .wrap();
-        let toolbar_block = column![header, overview, toolbar].spacing(18);
+        let toolbar_block = column![header, toolbar].spacing(18);
         let mut body = column![toolbar_block].spacing(19);
         if let Some(error) = &self.error {
             body = body.push(
@@ -259,7 +352,8 @@ impl Library {
                 .align_y(iced::Center)
                 .style(|_| card(CANVAS, 12)),
             );
-        } else if matches!(self.scope, Scope::Group(_)) {
+        } else if matches!(&self.scope, Scope::Group(group) if visible.iter().all(|host| host.group.id == group.id))
+        {
             body = body.push(host_grid(visible));
         } else {
             let mut by_group = std::collections::HashMap::<_, Vec<_>>::new();
@@ -281,8 +375,8 @@ impl Library {
                     body = body.push(
                         column![
                             row![
-                                icon(Icon::Folder, TEAL, 15),
-                                heading(group.name, 14).width(Shrink),
+                                dot(group_color(group.color)),
+                                heading(self.inventory.path(&group), 14).width(Shrink),
                                 caption(format!("{online}/{} 在线", hosts.len()))
                             ]
                             .spacing(8)
@@ -302,9 +396,11 @@ impl Library {
 
     fn host_dialog<'a>(&'a self, editor: &'a Editor) -> View<'a> {
         let draft = &editor.draft;
-        let groups = std::iter::once(Group::ungrouped())
-            .chain(self.inventory.groups.iter().cloned())
-            .collect::<Vec<_>>();
+        let groups = self.group_choices("未分组");
+        let group = groups
+            .iter()
+            .find(|choice| choice.group.id == draft.group.id)
+            .cloned();
         let tags = self
             .inventory
             .tags
@@ -351,9 +447,9 @@ impl Library {
                 ),
                 field(
                     "分组",
-                    pick_list(groups, Some(&draft.group), |group| Message(
-                        Event::SelectGroup(group)
-                    ))
+                    pick_list(groups, group, |choice| Message(Event::SelectGroup(
+                        choice.group
+                    )))
                     .width(Fill)
                     .text_size(13)
                     .padding(8)
@@ -368,7 +464,11 @@ impl Library {
                 "主机地址 *",
                 entry(Field::Address, "IP 地址或域名", &draft.address).id("host-address")
             ),
-            container(field("端口", entry(Field::Port, "22", &draft.port))).width(72),
+            container(field(
+                "端口",
+                entry(Field::Port, "22", &draft.port).id("host-port")
+            ))
+            .width(72),
         ]
         .spacing(9);
         let mut connection = column![
@@ -394,7 +494,47 @@ impl Library {
                 entry(Field::KeyPath, "~/.ssh/id_ed25519", &draft.key_path),
             ));
         } else if draft.auth == Auth::Password {
-            connection = connection.push(caption("连接时在终端输入密码。"));
+            let saved = draft.id.and_then(|id| self.host(id)).is_some_and(|host| {
+                host.credential_id.is_some()
+                    && draft
+                        .endpoint()
+                        .is_ok_and(|endpoint| endpoint == host.endpoint)
+            });
+            let placeholder = if saved && !draft.clear_password {
+                "留空保留已保存密码"
+            } else {
+                "留空则连接时提示输入"
+            };
+            let mut password = column![
+                field(
+                    "密码",
+                    text_input(placeholder, draft.password.expose())
+                        .id("host-password")
+                        .secure(true)
+                        .size(13)
+                        .padding(8)
+                        .style(input)
+                        .on_input(|value| Message(Event::EditPassword(Secret::new(value))))
+                ),
+                caption("填写后通过系统凭据库保存。"),
+            ]
+            .spacing(7);
+            if saved {
+                password = password.push(
+                    button(
+                        text(if draft.clear_password {
+                            "撤销移除密码"
+                        } else {
+                            "移除已保存密码"
+                        })
+                        .size(12),
+                    )
+                    .style(quiet)
+                    .padding([4, 6])
+                    .on_press(Message(Event::ClearPassword)),
+                );
+            }
+            connection = connection.push(password);
         }
         let connection = section("SSH 连接", connection);
         let paste = column![
@@ -434,14 +574,18 @@ impl Library {
             )
             .style(secondary)
             .padding([9, 12])
-            .on_press_maybe(editor.pending.is_none().then_some(Message(Event::Test))),
+            .on_press_maybe(
+                (editor.pending.is_none() && !editor.saving).then_some(Message(Event::Test))
+            ),
             Space::new().width(Fill),
             button(text("取消").size(13))
                 .style(quiet)
                 .padding([9, 12])
                 .on_press(Message(Event::CloseDialog)),
             button(
-                text(if draft.id.is_some() {
+                text(if editor.saving {
+                    "保存中…"
+                } else if draft.id.is_some() {
                     "保存修改"
                 } else {
                     "创建主机"
@@ -450,7 +594,9 @@ impl Library {
             )
             .style(primary)
             .padding([9, 13])
-            .on_press_maybe(editor.pending.is_none().then_some(Message(Event::SaveHost))),
+            .on_press_maybe(
+                (editor.pending.is_none() && !editor.saving).then_some(Message(Event::SaveHost))
+            ),
         ]
         .align_y(iced::Center)
         .spacing(6);
@@ -460,6 +606,104 @@ impl Library {
             "新增主机"
         };
         dialog(title, body.into(), footer.into(), 735, 575)
+    }
+    fn category_dialog<'a>(&'a self, editor: &'a CategoryEditor) -> View<'a> {
+        let (title, placeholder) = match editor.kind {
+            Category::Group => ("新建分组", "例如：工作环境"),
+            Category::Tag => ("新建标签", "例如：生产环境"),
+        };
+        let mut body = column![field(
+            "名称",
+            text_input(placeholder, &editor.name)
+                .id("category-name")
+                .style(input)
+                .size(14)
+                .padding(10)
+                .on_input(|value| Message(Event::EditCategory(value)))
+                .on_submit(Message(Event::SaveCategory))
+        )]
+        .spacing(9);
+        if matches!(editor.kind, Category::Group) {
+            let choices = self.group_choices("顶层（无上级）");
+            let parent = choices
+                .iter()
+                .find(|option| option.group.id == editor.parent)
+                .cloned();
+            let swatches = row(GROUP_COLORS
+                .iter()
+                .enumerate()
+                .map(|(index, &(name, color))| {
+                    let active = usize::from(editor.color) == index;
+                    iced::widget::tooltip(
+                        button(
+                            container(Space::new())
+                                .width(13)
+                                .height(13)
+                                .style(move |_| surface(color, 5)),
+                        )
+                        .padding(5)
+                        .style(if active { selected } else { quiet })
+                        .on_press(Message(Event::GroupColor(index as u8))),
+                        container(caption(name))
+                            .padding(5)
+                            .style(|_| card(PANEL, 5)),
+                        iced::widget::tooltip::Position::Top,
+                    )
+                    .into()
+                }))
+            .spacing(3);
+            let preview = if editor.name.trim().is_empty() {
+                "输入名称后预览"
+            } else {
+                editor.name.trim()
+            };
+            body = body
+                .push(field(
+                    "上级分组",
+                    pick_list(choices, parent, |choice| {
+                        Message(Event::GroupParent(choice.group.id))
+                    })
+                    .width(Fill)
+                    .text_size(13)
+                    .padding(8),
+                ))
+                .push(field("颜色", swatches))
+                .push(
+                    row![
+                        caption("预览"),
+                        dot(group_color(editor.color)),
+                        caption(preview)
+                    ]
+                    .align_y(iced::Center)
+                    .spacing(9),
+                );
+        }
+        if let Some(error) = &editor.error {
+            body = body.push(text(error).size(13).color(RED));
+        }
+        let footer = row![
+            Space::new().width(Fill),
+            button(text("取消").size(13))
+                .style(quiet)
+                .padding([8, 12])
+                .on_press(Message(Event::CloseDialog)),
+            button(text("创建").size(13))
+                .style(primary)
+                .padding([8, 12])
+                .on_press(Message(Event::SaveCategory)),
+        ]
+        .spacing(8);
+        dialog(
+            title,
+            body.into(),
+            footer.into(),
+            380,
+            if matches!(editor.kind, Category::Group) {
+                345
+            } else {
+                205
+            },
+        )
     }
 }
 
@@ -578,40 +822,6 @@ fn section_title(label: &'static str, kind: Category, enabled: bool) -> View<'st
     .align_y(iced::Center)
     .padding([0, 7])
     .into()
-}
-
-fn category_dialog(editor: &CategoryEditor) -> View<'_> {
-    let (title, placeholder) = match editor.kind {
-        Category::Group => ("新建分组", "例如：工作环境"),
-        Category::Tag => ("新建标签", "例如：生产环境"),
-    };
-    let mut body = column![field(
-        "名称",
-        text_input(placeholder, &editor.name)
-            .id("category-name")
-            .style(input)
-            .size(14)
-            .padding(10)
-            .on_input(|value| Message(Event::EditCategory(value)))
-            .on_submit(Message(Event::SaveCategory))
-    )]
-    .spacing(9);
-    if let Some(error) = &editor.error {
-        body = body.push(text(error).size(13).color(RED));
-    }
-    let footer = row![
-        Space::new().width(Fill),
-        button(text("取消").size(13))
-            .style(quiet)
-            .padding([8, 12])
-            .on_press(Message(Event::CloseDialog)),
-        button(text("创建").size(13))
-            .style(primary)
-            .padding([8, 12])
-            .on_press(Message(Event::SaveCategory)),
-    ]
-    .spacing(8);
-    dialog(title, body.into(), footer.into(), 380, 205)
 }
 
 fn dialog<'a>(

@@ -1,5 +1,7 @@
 use std::{fmt, net::Ipv6Addr};
 
+use super::credentials::Secret;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[repr(i64)]
 pub(super) enum Status {
@@ -86,11 +88,14 @@ pub(super) struct Host {
     pub(super) notes: String,
     pub(super) tags: Vec<String>,
     pub(super) status: Status,
+    pub(super) credential_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Group {
     pub(super) id: Option<i64>,
+    pub(super) parent_id: Option<i64>,
+    pub(super) color: u8,
     pub(super) name: String,
 }
 
@@ -98,6 +103,8 @@ impl Group {
     pub(super) fn ungrouped() -> Self {
         Self {
             id: None,
+            parent_id: None,
+            color: 0,
             name: "未分组".to_owned(),
         }
     }
@@ -116,6 +123,53 @@ pub(super) struct Inventory {
     pub(super) tags: Vec<String>,
 }
 
+impl Inventory {
+    pub(super) fn ancestors<'a>(&'a self, group: &'a Group) -> impl Iterator<Item = &'a Group> {
+        std::iter::successors(Some(group), |entry| {
+            entry
+                .parent_id
+                .and_then(|parent| self.groups.iter().find(|entry| entry.id == Some(parent)))
+        })
+        .take(self.groups.len() + 1)
+    }
+
+    pub(super) fn path(&self, group: &Group) -> String {
+        let mut names = self
+            .ancestors(group)
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>();
+        names.reverse();
+        names.join(" › ")
+    }
+
+    pub(super) fn in_group(&self, host: &Host, group: &Group) -> bool {
+        self.ancestors(&host.group)
+            .any(|entry| entry.id == group.id)
+    }
+
+    pub(super) fn group_tree(&self) -> Vec<(&Group, usize)> {
+        let mut remaining = self
+            .groups
+            .iter()
+            .rev()
+            .filter(|group| group.parent_id.is_none())
+            .map(|group| (group, 0))
+            .collect::<Vec<_>>();
+        let mut ordered = Vec::with_capacity(self.groups.len());
+        while let Some((group, depth)) = remaining.pop() {
+            ordered.push((group, depth));
+            remaining.extend(
+                self.groups
+                    .iter()
+                    .rev()
+                    .filter(|entry| entry.parent_id == group.id)
+                    .map(|entry| (entry, depth + 1)),
+            );
+        }
+        ordered
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Draft {
     pub(super) id: Option<i64>,
@@ -130,6 +184,8 @@ pub(super) struct Draft {
     pub(super) auth: Auth,
     pub(super) key_path: String,
     pub(super) command: String,
+    pub(super) password: Secret,
+    pub(super) clear_password: bool,
 }
 
 impl Draft {
@@ -144,9 +200,11 @@ impl Draft {
             notes: String::new(),
             tags: tag.into_iter().map(str::to_owned).collect(),
             new_tag: String::new(),
-            auth: Auth::Default,
+            auth: Auth::Password,
             key_path: String::new(),
             command: String::new(),
+            password: Secret::default(),
+            clear_password: false,
         }
     }
 
@@ -218,6 +276,10 @@ impl Draft {
             return Err("请输入有效的私钥文件路径。");
         }
 
+        if self.auth == Auth::Password && !self.password.valid() {
+            return Err("密码不能包含换行或空字符，且不能超过 1022 字节。");
+        }
+
         Ok(Endpoint {
             address: address.to_owned(),
             port,
@@ -237,7 +299,10 @@ impl Draft {
         let mut candidate = self.clone();
         candidate.port = "22".to_owned();
         candidate.user.clear();
-        candidate.auth = Auth::Default;
+        if candidate.auth == Auth::IdentityFile {
+            candidate.auth = Auth::Default;
+        }
+        candidate.password = Secret::default();
         candidate.key_path.clear();
         let mut destination = None;
         while let Some(word) = words.next() {

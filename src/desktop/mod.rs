@@ -1,4 +1,6 @@
+pub(crate) mod askpass;
 mod chrome;
+mod ssh_prompt;
 pub(crate) mod style;
 mod terminal;
 
@@ -7,12 +9,12 @@ use std::time::Duration;
 use iced::{
     Element, Fill, Size, Subscription, Task, Theme, color, keyboard,
     theme::Palette,
-    widget::{button, column, container, row, scrollable, sensor, text},
+    widget::{Space, button, column, container, row, scrollable, sensor, stack, text},
 };
 use iced_term::{BackendCommand, Command, Event, Terminal, TerminalView, actions::Action};
 
 use crate::{
-    hosts::{self, ConnectionResult, Library, Request},
+    hosts::{self, ConnectionResult, Library, Request, credentials::Secret},
     settings::{self, Settings},
 };
 use chrome::WindowAction;
@@ -42,6 +44,7 @@ struct Desktop {
     next_id: u64,
     monitor_visible: bool,
     terminal_error: Option<String>,
+    ssh_prompt: Option<ssh_prompt::Pending>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +72,9 @@ enum Message {
     CloseTerminal(u64),
     TerminalEvent(Event),
     CheckConnections,
+    EditSshInput(Secret),
+    ConfirmSshPrompt,
+    CancelSshPrompt,
     FocusSearch,
     Escape,
     ToggleMonitor,
@@ -96,6 +102,7 @@ impl Desktop {
             next_id: 1,
             monitor_visible: false,
             terminal_error: None,
+            ssh_prompt: None,
         }
     }
 
@@ -130,15 +137,37 @@ impl Desktop {
                     return self.close_terminal(id, false);
                 }
             }
-            Message::CheckConnections => {
-                for session in &mut self.terminals {
-                    if let Some(ssh) = &mut session.ssh
-                        && let Some(result) = ssh.observe(false, false)
-                    {
-                        self.hosts.record(&ssh.request, result);
+            Message::CheckConnections => return self.check_connections(),
+            Message::EditSshInput(input) => {
+                if let Some(prompt) = &mut self.ssh_prompt {
+                    prompt.input = input;
+                }
+            }
+            Message::ConfirmSshPrompt => {
+                if self
+                    .ssh_prompt
+                    .as_ref()
+                    .is_some_and(|prompt| prompt.input.valid())
+                    && let Some(pending) = self.ssh_prompt.take()
+                {
+                    let value = match pending.prompt.kind {
+                        askpass::PromptKind::HostKey { fingerprint, .. } => {
+                            Secret::new(fingerprint)
+                        }
+                        askpass::PromptKind::Input(_) => pending.input,
+                    };
+                    let _ = pending.prompt.reply.send(value);
+                    if let Page::Terminal(id) = self.page {
+                        return self.select_terminal(id);
                     }
                 }
             }
+            Message::CancelSshPrompt => {
+                if let Some(prompt) = self.ssh_prompt.take() {
+                    return self.close_terminal(prompt.session, true);
+                }
+            }
+            Message::FocusSearch if self.ssh_prompt.is_some() => {}
             Message::FocusSearch => {
                 if self.page == Page::Settings {
                     return self.settings.focus_search().map(Message::Settings);
@@ -147,6 +176,9 @@ impl Desktop {
                 if !self.hosts.dialog_open() {
                     return self.hosts.focus_search().map(Message::Hosts);
                 }
+            }
+            Message::Escape if self.ssh_prompt.is_some() => {
+                return self.update(Message::CancelSshPrompt);
             }
             Message::Escape if self.page == Page::Hosts => self.hosts.dismiss(),
             Message::Escape if self.page == Page::Settings => {
@@ -157,6 +189,33 @@ impl Desktop {
             Message::Escape => {}
         }
         Task::none()
+    }
+
+    fn check_connections(&mut self) -> Task<Message> {
+        let mut focus = false;
+        for session in &mut self.terminals {
+            if let Some(ssh) = &mut session.ssh {
+                if let Some(result) = ssh.observe(false, false) {
+                    self.hosts.record(&ssh.request, result);
+                }
+                if self.ssh_prompt.is_none()
+                    && let Some(prompt) = ssh.next_prompt()
+                {
+                    focus = matches!(prompt.kind, askpass::PromptKind::Input(_));
+                    self.ssh_prompt = Some(ssh_prompt::Pending {
+                        session: session.terminal.id,
+                        host: ssh.request.endpoint.address.clone(),
+                        prompt,
+                        input: Secret::default(),
+                    });
+                }
+            }
+        }
+        if focus {
+            iced::widget::operation::focus(iced::widget::Id::new(ssh_prompt::INPUT_ID))
+        } else {
+            Task::none()
+        }
     }
 
     fn open_ssh(&mut self, request: Box<Request>) -> Task<Message> {
@@ -213,6 +272,13 @@ impl Desktop {
         else {
             return Task::none();
         };
+        if self
+            .ssh_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.session == id)
+        {
+            self.ssh_prompt = None;
+        }
         let Session {
             terminal, mut ssh, ..
         } = self.terminals.remove(index);
@@ -255,7 +321,7 @@ impl Desktop {
                 iced::time::every(Duration::from_millis(200)).map(|_| Message::CheckConnections),
             );
         }
-        if !matches!(self.page, Page::Terminal(_)) {
+        if !matches!(self.page, Page::Terminal(_)) || self.ssh_prompt.is_some() {
             subscriptions.push(iced::event::listen_with(|event, _, _| match event {
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Named(keyboard::key::Named::Escape),
@@ -311,16 +377,26 @@ impl Desktop {
         if !self.terminals.is_empty() {
             body = body.push(self.tabs());
         }
-        chrome::resizable(
+        let shell = chrome::resizable(
             layout
                 .push(row![chrome::navigation(self.page), body.push(page)].height(Fill))
                 .push(chrome::footer(self.hosts.counts(), self.terminals.len()))
                 .into(),
-        )
+        );
+        if let Some(prompt) = &self.ssh_prompt {
+            stack![shell, prompt.view()].into()
+        } else {
+            shell
+        }
     }
 
     fn terminal_workspace<'a>(&self, session: &'a Session) -> Element<'a, Message> {
-        let mut workspace = row![self.terminal_view(&session.terminal)].height(Fill);
+        let terminal = if self.ssh_prompt.is_some() {
+            Space::new().width(Fill).height(Fill).into()
+        } else {
+            self.terminal_view(&session.terminal)
+        };
+        let mut workspace = row![terminal].height(Fill);
         if self.monitor_visible {
             workspace = workspace.push(
                 container(

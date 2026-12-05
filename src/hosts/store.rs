@@ -1,6 +1,6 @@
 use std::{env, fs, io, path::PathBuf, time::Duration};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::model::{Auth, Draft, Endpoint, Group, Host, Inventory, Status};
 
@@ -30,11 +30,13 @@ impl Store {
 
     fn initialize(mut connection: Connection) -> Result<Self> {
         connection.pragma_update(None, "foreign_keys", true)?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute_batch(
             "CREATE TABLE IF NOT EXISTS host_groups (
                 id INTEGER PRIMARY KEY,
-                name TEXT NOT NULL UNIQUE COLLATE NOCASE
+                name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                parent_id INTEGER REFERENCES host_groups(id),
+                color INTEGER NOT NULL DEFAULT 0 CHECK(color BETWEEN 0 AND 9)
             );
             CREATE TABLE IF NOT EXISTS tags (
                 id INTEGER PRIMARY KEY,
@@ -51,7 +53,8 @@ impl Store {
                 auth INTEGER NOT NULL CHECK(auth BETWEEN 0 AND 3),
                 key_path TEXT NOT NULL,
                 status INTEGER NOT NULL DEFAULT 0 CHECK(status BETWEEN 0 AND 2),
-                attempt INTEGER NOT NULL DEFAULT 0
+                attempt INTEGER NOT NULL DEFAULT 0,
+                credential_id TEXT
             );
             CREATE TABLE IF NOT EXISTS host_tags (
                 host_id INTEGER NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
@@ -59,6 +62,32 @@ impl Store {
                 PRIMARY KEY (host_id, tag_id)
             );",
         )?;
+        for (table, column, migration) in [
+            (
+                "host_groups",
+                "parent_id",
+                "ALTER TABLE host_groups ADD COLUMN parent_id INTEGER REFERENCES host_groups(id)",
+            ),
+            (
+                "host_groups",
+                "color",
+                "ALTER TABLE host_groups ADD COLUMN color INTEGER NOT NULL DEFAULT 0 CHECK(color BETWEEN 0 AND 9)",
+            ),
+            (
+                "hosts",
+                "credential_id",
+                "ALTER TABLE hosts ADD COLUMN credential_id TEXT",
+            ),
+        ] {
+            let exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+                [table, column],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                transaction.execute_batch(migration)?;
+            }
+        }
         transaction.commit()?;
         Ok(Self(connection))
     }
@@ -66,11 +95,13 @@ impl Store {
     pub(super) fn read(&self) -> Result<Inventory> {
         let tx = self.0.unchecked_transaction()?;
         let groups = tx
-            .prepare("SELECT id, name FROM host_groups ORDER BY name")?
+            .prepare("SELECT id, name, parent_id, color FROM host_groups ORDER BY name")?
             .query_map([], |row| {
                 Ok(Group {
                     id: Some(row.get(0)?),
                     name: row.get(1)?,
+                    parent_id: row.get(2)?,
+                    color: row.get(3)?,
                 })
             })?
             .collect::<Result<Vec<_>>>()?;
@@ -81,7 +112,7 @@ impl Store {
         let mut hosts: Vec<Host> = tx
             .prepare(
                 "SELECT h.id, h.name, h.address, h.port, h.username, g.id, g.name, h.notes, h.auth,
-                    h.key_path, h.status FROM hosts h LEFT JOIN host_groups g ON h.group_id = g.id
+                    h.key_path, h.status, h.credential_id, g.parent_id, g.color FROM hosts h LEFT JOIN host_groups g ON h.group_id = g.id
              ORDER BY h.name COLLATE NOCASE, h.id",
             )?
             .query_map([], |row| {
@@ -89,6 +120,8 @@ impl Store {
                     Some(id) => Group {
                         id: Some(id),
                         name: row.get(6)?,
+                        parent_id: row.get(12)?,
+                        color: row.get(13)?,
                     },
                     None => Group::ungrouped(),
                 };
@@ -106,6 +139,7 @@ impl Store {
                         key_path: row.get(9)?,
                     },
                     status: Status::from_db(row.get(10)?),
+                    credential_id: row.get(11)?,
                 })
             })?
             .collect::<Result<_>>()?;
@@ -130,14 +164,21 @@ impl Store {
         })
     }
 
-    pub(super) fn create_group(&self, name: &str) -> Result<Group> {
+    pub(super) fn create_group(
+        &self,
+        name: &str,
+        parent_id: Option<i64>,
+        color: u8,
+    ) -> Result<Group> {
         self.0.query_row(
-            "INSERT INTO host_groups(name) VALUES (?1) RETURNING id",
-            [name],
+            "INSERT INTO host_groups(name,parent_id,color) VALUES (?1,?2,?3) RETURNING id",
+            params![name, parent_id, color],
             |row| {
                 Ok(Group {
                     id: Some(row.get(0)?),
                     name: name.to_owned(),
+                    parent_id,
+                    color,
                 })
             },
         )
@@ -154,8 +195,24 @@ impl Store {
         draft: &Draft,
         endpoint: &Endpoint,
         tested: Option<Status>,
-    ) -> Result<()> {
-        let tx = self.0.transaction()?;
+        new_credential: Option<&str>,
+    ) -> Result<Option<String>> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (old_credential, same_endpoint) = match draft.id {
+            Some(id) => tx.query_row(
+                "SELECT credential_id, address=?2 AND port=?3 AND username=?4 AND auth=?5 AND key_path=?6 FROM hosts WHERE id=?1",
+                params![id, endpoint.address, endpoint.port, endpoint.user, endpoint.auth as i64, endpoint.key_path],
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, bool>(1)?)),
+            )?,
+            None => (None, false),
+        };
+        let credential = new_credential.or_else(|| {
+            (same_endpoint && !draft.clear_password && endpoint.auth == Auth::Password)
+                .then_some(old_credential.as_deref())
+                .flatten()
+        });
         let name = if draft.name.trim().is_empty() {
             &endpoint.address
         } else {
@@ -171,28 +228,29 @@ impl Store {
             draft.notes.trim(),
             endpoint.auth as i64,
             endpoint.key_path,
-            status
+            status,
+            credential
         ];
         let id: i64 = match draft.id {
             Some(id) => {
                 let saved = tx.query_row(
                     "UPDATE hosts SET name=?1, address=?2, port=?3, username=?4, group_id=?5,
-                         notes=?6, auth=?7, key_path=?8,
-                         status=CASE WHEN address=?2 AND port=?3 AND username=?4 AND auth=?7 AND key_path=?8
+                         notes=?6, auth=?7, key_path=?8, credential_id=?10,
+                         status=CASE WHEN address=?2 AND port=?3 AND username=?4 AND auth=?7 AND key_path=?8 AND credential_id IS ?10
                                      THEN status ELSE ?9 END,
-                         attempt=CASE WHEN address=?2 AND port=?3 AND username=?4 AND auth=?7 AND key_path=?8
+                         attempt=CASE WHEN address=?2 AND port=?3 AND username=?4 AND auth=?7 AND key_path=?8 AND credential_id IS ?10
                                       THEN attempt ELSE attempt+1 END
-                     WHERE id=?10 RETURNING id",
+                     WHERE id=?11 RETURNING id",
                     params![name, endpoint.address, endpoint.port, endpoint.user, draft.group.id,
-                        draft.notes.trim(), endpoint.auth as i64, endpoint.key_path, status, id],
+                        draft.notes.trim(), endpoint.auth as i64, endpoint.key_path, status, credential, id],
                     |row| row.get(0),
                 )?;
                 tx.execute("DELETE FROM host_tags WHERE host_id=?1", [id])?;
                 saved
             }
             None => tx.query_row(
-                "INSERT INTO hosts(name,address,port,username,group_id,notes,auth,key_path,status)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) RETURNING id",
+                "INSERT INTO hosts(name,address,port,username,group_id,notes,auth,key_path,status,credential_id)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) RETURNING id",
                 fields,
                 |row| row.get(0),
             )?,
@@ -207,21 +265,31 @@ impl Store {
                 params![id, tag],
             )?;
         }
-        tx.commit()
+        let removed = (old_credential.as_deref() != credential)
+            .then_some(old_credential)
+            .flatten();
+        tx.commit()?;
+        Ok(removed)
     }
 
-    pub(super) fn start_attempt(&self, id: i64, endpoint: &Endpoint) -> Result<Option<i64>> {
+    pub(super) fn start_attempt(
+        &self,
+        id: i64,
+        endpoint: &Endpoint,
+        credential: Option<&str>,
+    ) -> Result<Option<i64>> {
         self.0
             .query_row(
                 "UPDATE hosts SET attempt=attempt+1 WHERE id=?1 AND address=?2 AND port=?3
-                 AND username=?4 AND auth=?5 AND key_path=?6 RETURNING attempt",
+                 AND username=?4 AND auth=?5 AND key_path=?6 AND credential_id IS ?7 RETURNING attempt",
                 params![
                     id,
                     endpoint.address,
                     endpoint.port,
                     endpoint.user,
                     endpoint.auth as i64,
-                    endpoint.key_path
+                    endpoint.key_path,
+                    credential
                 ],
                 |row| row.get(0),
             )
@@ -242,35 +310,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn saves_subgroups_and_detaches_credentials_when_host_identity_changes() -> Result<()> {
+        let mut store = Store::initialize(Connection::open_in_memory()?)?;
+        let parent = store.create_group("工作", None, 0)?;
+        let child = store.create_group("内网", parent.id, 6)?;
+        let mut draft = Draft::new(child.clone(), None);
+        draft.address = "127.0.0.1".into();
+        let endpoint = draft.endpoint().unwrap();
+        store.save(&draft, &endpoint, None, Some("first-reference"))?;
+
+        let inventory = store.read()?;
+        let host = &inventory.hosts[0];
+        assert_eq!(inventory.path(&host.group), "工作 › 内网");
+        assert!(inventory.in_group(host, &parent));
+        assert_eq!(host.group.color, 6);
+        let mut draft = Draft::edit(host);
+        draft.notes = "备注".into();
+        assert_eq!(store.save(&draft, &endpoint, None, None)?, None);
+        assert_eq!(
+            store.read()?.hosts[0].credential_id.as_deref(),
+            Some("first-reference")
+        );
+        draft.port = "2222".into();
+        assert_eq!(
+            store
+                .save(&draft, &draft.endpoint().unwrap(), None, None)?
+                .as_deref(),
+            Some("first-reference")
+        );
+        assert!(store.read()?.hosts[0].credential_id.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn latest_connection_result_survives_metadata_edits() -> Result<()> {
         let mut store = Store::initialize(Connection::open_in_memory()?)?;
-        let group = store.create_group("研发")?;
+        let group = store.create_group("研发", None, 0)?;
         let mut draft = Draft::new(group, Some("测试"));
         draft.address = "127.0.0.1".into();
         let endpoint = draft.endpoint().unwrap();
-        store.save(&draft, &endpoint, None)?;
+        store.save(&draft, &endpoint, None, None)?;
         let host = store.read()?.hosts.remove(0);
         assert_eq!(host.status, Status::Unknown);
 
-        let first = store.start_attempt(host.id, &endpoint)?.unwrap();
-        let second = store.start_attempt(host.id, &endpoint)?.unwrap();
+        let first = store.start_attempt(host.id, &endpoint, None)?.unwrap();
+        let second = store.start_attempt(host.id, &endpoint, None)?.unwrap();
         store.record_attempt(host.id, second, Status::Online)?;
         store.record_attempt(host.id, first, Status::Offline)?;
 
         let mut draft = Draft::edit(&host);
         draft.notes = "新备注".into();
         draft.tags.push("本地".into());
-        store.save(&draft, &endpoint, None)?;
+        store.save(&draft, &endpoint, None, None)?;
         let host = store.read()?.hosts.remove(0);
         assert_eq!(host.status, Status::Online);
         assert_eq!(host.tags, ["本地", "测试"]);
 
-        let last = store.start_attempt(host.id, &endpoint)?.unwrap();
+        let last = store.start_attempt(host.id, &endpoint, None)?.unwrap();
         store.record_attempt(host.id, last, Status::Offline)?;
         assert_eq!(store.read()?.hosts[0].status, Status::Offline);
 
         draft.port = "2222".into();
-        store.save(&draft, &draft.endpoint().unwrap(), None)?;
+        store.save(&draft, &draft.endpoint().unwrap(), None, None)?;
         store.record_attempt(host.id, last, Status::Online)?;
         assert_eq!(store.read()?.hosts[0].status, Status::Unknown);
         Ok(())
