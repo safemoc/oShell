@@ -1,0 +1,20 @@
+[package]
+name = "oshell"
+version = "0.1.0"
+edition = "2024"
+authors = ["oShell contributors"]
+description = "A local-first SSH desktop workspace"
+publish = false
+
+[dependencies]
+iced = { version = "0.14.0", features = ["svg", "tokio"] }
+iced_term = "0.8.0"
+rusqlite = { version = "0.37", features = ["bundled"] }
+shell-words = "1.1"
+tempfile = "3"
+
+[package.metadata.packager]
+product-name = "oShell"
+identifier = "com.safemoc.oshell"
+out-dir = "dist"
+category = "DeveloperTool"

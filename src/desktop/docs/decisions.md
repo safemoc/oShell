@@ -1,0 +1,15 @@
+# 桌面模块架构设计与技术选型
+
+项目方案来自 [Notion · oShell](https://app.notion.com/p/42d98cd93c8b811f89a6cd2184ceb271?pvs=204)。
+
+| 层级 | 选型 | 依据 |
+| --- | --- | --- |
+| 项目与桌面界面 | Cargo、Rust、Iced 0.14 | 单个原生桌面程序覆盖 Windows、macOS 和 Linux。 |
+| 终端与 PTY | `iced_term` 0.8、`alacritty_terminal` 0.25（传递依赖） | 两个库版本与 Iced 0.14 兼容，直接复用终端解析、滚动缓冲、颜色映射和系统 PTY。 |
+| 首版 SSH | 系统 OpenSSH、`ssh-agent` | 由 PTY 启动系统 `ssh`，沿用系统 SSH 配置和主机校验。 |
+| 数据与偏好 | 主机库使用 SQLite | 主机、分组、标签和连接结果由 `hosts` 模块保存。界面偏好仍可后续用 JSON 保存。 |
+| 打包 | cargo-packager | Windows 用 NSIS `.exe`，macOS 用 `.dmg`，Debian / Ubuntu 用 `.deb`。 |
+
+应用使用同一 Cargo 包内的桌面模块和主机库模块。系统 OpenSSH 与本地 Shell 共用 PTY 和终端标签生命周期。
+
+参考 [iced_term 依赖清单](https://docs.rs/crate/iced_term/0.8.0/source/Cargo.toml)、[cargo-packager 使用说明](https://docs.crabnebula.dev/packager/)。
