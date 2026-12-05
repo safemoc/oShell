@@ -7,8 +7,7 @@ mod terminal;
 use std::time::Duration;
 
 use iced::{
-    Element, Fill, Size, Subscription, Task, Theme, color, keyboard,
-    theme::Palette,
+    Element, Fill, Size, Subscription, Task, Theme, keyboard,
     widget::{Space, button, column, container, row, scrollable, sensor, stack, text},
 };
 use iced_term::{BackendCommand, Command, Event, Terminal, TerminalView, actions::Action};
@@ -18,7 +17,7 @@ use crate::{
     settings::{self, Settings},
 };
 use chrome::WindowAction;
-use style::{SIDEBAR, quiet, selected};
+use style::{RED, SIDEBAR, quiet, selected};
 use terminal::SshSession;
 
 pub(crate) fn run() -> iced::Result {
@@ -42,6 +41,7 @@ struct Desktop {
     settings: Settings,
     page: Page,
     next_id: u64,
+    navigation_expanded: bool,
     monitor_visible: bool,
     terminal_error: Option<String>,
     ssh_prompt: Option<ssh_prompt::Pending>,
@@ -77,6 +77,7 @@ enum Message {
     CancelSshPrompt,
     FocusSearch,
     Escape,
+    ToggleNavigation,
     ToggleMonitor,
     DismissTerminalError,
 }
@@ -84,22 +85,13 @@ enum Message {
 impl Desktop {
     fn new() -> Self {
         Self {
-            theme: Theme::custom(
-                "oShell",
-                Palette {
-                    background: color!(0x141b20),
-                    text: color!(0xe7eeed),
-                    primary: color!(0x75d6b9),
-                    success: color!(0x75d6b9),
-                    warning: color!(0xdcbe84),
-                    danger: color!(0xf09788),
-                },
-            ),
+            theme: style::theme(),
             hosts: Library::new(),
             terminals: Vec::new(),
             settings: Settings::default(),
             page: Page::Hosts,
             next_id: 1,
+            navigation_expanded: false,
             monitor_visible: false,
             terminal_error: None,
             ssh_prompt: None,
@@ -184,6 +176,7 @@ impl Desktop {
             Message::Escape if self.page == Page::Settings => {
                 self.settings.update(settings::Message::Back)
             }
+            Message::ToggleNavigation => self.navigation_expanded = !self.navigation_expanded,
             Message::ToggleMonitor => self.monitor_visible = !self.monitor_visible,
             Message::DismissTerminalError => self.terminal_error = None,
             Message::Escape => {}
@@ -348,7 +341,7 @@ impl Desktop {
             layout = layout.push(
                 container(
                     row![
-                        text(error).color(color!(0xf09788)).size(13).width(Fill),
+                        text(error).color(RED).size(13).width(Fill),
                         button(text("关闭").size(12))
                             .style(button::text)
                             .on_press(Message::DismissTerminalError),
@@ -379,7 +372,13 @@ impl Desktop {
         }
         let shell = chrome::resizable(
             layout
-                .push(row![chrome::navigation(self.page), body.push(page)].height(Fill))
+                .push(
+                    row![
+                        body.push(page),
+                        chrome::navigation(self.page, self.navigation_expanded),
+                    ]
+                    .height(Fill),
+                )
                 .push(chrome::footer(self.hosts.counts(), self.terminals.len()))
                 .into(),
         );

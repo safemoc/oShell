@@ -1,12 +1,12 @@
 use iced::{
-    Color, Element, Fill, color,
+    Element, Fill,
     widget::{Space, button, column, container, opaque, row, text, text_input},
 };
 
 use super::{
     Message,
     askpass::{Prompt, PromptKind},
-    style::{FIELD, PANEL, TEAL, caption, card, heading, input, primary, quiet, surface},
+    style::{ACCENT, FIELD, PANEL, SCRIM, caption, card, heading, input, primary, quiet, surface},
 };
 use crate::hosts::credentials::Secret;
 
@@ -38,7 +38,7 @@ impl Pending {
                             text(fingerprint)
                                 .font(iced::Font::MONOSPACE)
                                 .size(13)
-                                .color(TEAL)
+                                .color(ACCENT)
                                 .wrapping(text::Wrapping::WordOrGlyph)
                         ]
                         .spacing(6)
@@ -85,14 +85,11 @@ impl Pending {
             .width(Fill)
             .max_width(490)
             .style(|_| card(PANEL, 11));
-        opaque(container(panel).center(Fill).padding(16).style(|_| {
-            surface(
-                Color {
-                    a: 0.73,
-                    ..color!(0x090e12)
-                },
-                0,
-            )
-        }))
+        opaque(
+            container(panel)
+                .center(Fill)
+                .padding(16)
+                .style(|_| surface(SCRIM, 0)),
+        )
     }
 }

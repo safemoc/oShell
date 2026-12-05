@@ -179,8 +179,8 @@ fn open(
                 args,
             },
             theme: ThemeSettings::new(Box::new(ColorPalette {
-                background: "#10161b".into(),
-                foreground: "#d7e2e3".into(),
+                background: "#171719".into(),
+                foreground: "#ededf0".into(),
                 ..ColorPalette::default()
             })),
             ..Settings::default()

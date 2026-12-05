@@ -1,14 +1,14 @@
 use iced::{
     Element, Fill, Length, Task, Theme, color, mouse,
-    widget::{Space, button, column, container, mouse_area, row, text, tooltip},
+    widget::{Space, button, column, container, mouse_area, row, scrollable, text, tooltip},
     window::{self, Direction},
 };
 
 use super::{
     Message, Page,
     style::{
-        BORDER, Icon, MUTED, SIDEBAR, TEAL, TEAL_SURFACE, caption, card, heading, icon, quiet,
-        selected, surface,
+        ACCENT, BORDER, FIELD, Icon, MUTED, SIDEBAR, SUCCESS, TEXT, caption, card, heading, icon,
+        quiet, selected, surface,
     },
 };
 
@@ -35,9 +35,9 @@ impl WindowAction {
 
 pub(super) fn titlebar(page: Page) -> Element<'static, Message> {
     let brand = row![
-        container(icon(Icon::Logo, TEAL, 17))
+        container(icon(Icon::Logo, TEXT, 17))
             .padding(5)
-            .style(|_| surface(TEAL_SURFACE, 6)),
+            .style(|_| surface(FIELD, 6)),
         heading("oShell", 14),
     ]
     .align_y(iced::Center)
@@ -47,16 +47,11 @@ pub(super) fn titlebar(page: Page) -> Element<'static, Message> {
     } else {
         "搜索主机"
     };
-    let key = if cfg!(target_os = "macos") {
-        "⌘ K"
-    } else {
-        "Ctrl K"
-    };
     let search = button(
         row![
             icon(Icon::Search, MUTED, 15),
             caption(search_label).width(Fill),
-            container(text(key).size(10).color(MUTED))
+            container(text(search_shortcut()).size(10).color(MUTED))
                 .padding([3, 5])
                 .style(|_| surface(SIDEBAR, 4)),
         ]
@@ -77,7 +72,7 @@ pub(super) fn titlebar(page: Page) -> Element<'static, Message> {
     container(
         row![
             drag_region(brand.into()),
-            container(search).style(|_| card(color!(0x202d32), 7)),
+            container(search).style(|_| card(FIELD, 7)),
             row![drag_region(Space::new().into()), controls]
                 .width(Fill)
                 .align_y(iced::Center),
@@ -136,54 +131,161 @@ fn close_button(theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
-pub(super) fn navigation(page: Page) -> Element<'static, Message> {
-    container(
-        column![
-            navigation_button(
-                Icon::Server,
-                "主机库",
-                Message::ShowHosts,
-                page == Page::Hosts
-            ),
-            navigation_button(
-                Icon::Terminal,
-                "新建本地终端",
-                Message::OpenTerminal,
-                matches!(page, Page::Terminal(_))
-            ),
-            Space::new().height(Fill),
-            navigation_button(
-                Icon::Settings,
-                "设置",
-                Message::ShowSettings,
-                page == Page::Settings
-            ),
-        ]
-        .spacing(7)
-        .align_x(iced::Center),
-    )
-    .padding([11, 7])
-    .width(52)
+pub(super) fn navigation(page: Page, expanded: bool) -> Element<'static, Message> {
+    let spacing = if expanded { 3 } else { 2 };
+    let modules = [
+        (Icon::Tools, "工具", None, false),
+        (Icon::Sparkles, "AI 助手", None, false),
+        (Icon::Database, "SQL 管理", None, false),
+        (Icon::Notebook, "笔记", None, false),
+        (Icon::Code, "命令库", None, false),
+        (Icon::Folder, "文件管理", None, false),
+        (
+            Icon::Terminal,
+            "终端工作区",
+            Some(Message::OpenTerminal),
+            matches!(page, Page::Terminal(_)),
+        ),
+        (
+            Icon::Server,
+            "主机库",
+            Some(Message::ShowHosts),
+            page == Page::Hosts,
+        ),
+    ];
+    let modules = column(modules.into_iter().map(|(glyph, label, action, active)| {
+        navigation_button(glyph, label, action, active, expanded)
+    }))
+    .spacing(spacing)
+    .width(Fill)
+    .align_x(iced::Center);
+    let (toggle_icon, toggle_label) = if expanded {
+        (Icon::Chevron, "收起侧边栏")
+    } else {
+        (Icon::ChevronLeft, "展开侧边栏")
+    };
+    let bottom = column![
+        navigation_button(Icon::Tasks, "运行任务", None, false, expanded),
+        navigation_button(
+            Icon::Settings,
+            "设置",
+            Some(Message::ShowSettings),
+            page == Page::Settings,
+            expanded,
+        ),
+        navigation_button(
+            toggle_icon,
+            toggle_label,
+            Some(Message::ToggleNavigation),
+            false,
+            expanded,
+        ),
+    ]
+    .spacing(spacing)
+    .width(Fill)
+    .align_x(iced::Center);
+    let mut items = column![].spacing(8).width(Fill);
+    if expanded {
+        items = items.push(quick_open());
+    }
+    items = items
+        .push(
+            scrollable(modules)
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new().width(3).scroller_width(3),
+                ))
+                .width(Fill)
+                .height(Fill),
+        )
+        .push(bottom);
+
+    row![
+        container(Space::new())
+            .width(1)
+            .height(Fill)
+            .style(|_| surface(BORDER, 0)),
+        container(items)
+            .padding(8)
+            .width(if expanded { 219 } else { 51 })
+            .height(Fill)
+            .style(|_| surface(SIDEBAR, 0)),
+    ]
     .height(Fill)
-    .style(|_| card(SIDEBAR, 0))
+    .into()
+}
+
+fn search_shortcut() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌘ K"
+    } else {
+        "Ctrl K"
+    }
+}
+
+fn quick_open() -> Element<'static, Message> {
+    container(
+        button(
+            row![
+                icon(Icon::Search, MUTED, 16),
+                text("快速打开").size(13).color(MUTED).width(Fill),
+                caption(search_shortcut()),
+            ]
+            .align_y(iced::Center)
+            .spacing(8),
+        )
+        .width(Fill)
+        .padding([8, 9])
+        .style(quiet)
+        .on_press(Message::FocusSearch),
+    )
+    .style(|_| card(FIELD, 7))
     .into()
 }
 
 fn navigation_button(
     glyph: Icon,
     label: &'static str,
-    message: Message,
+    action: Option<Message>,
     active: bool,
+    expanded: bool,
 ) -> Element<'static, Message> {
+    let mut content = row![icon(glyph, if active { ACCENT } else { MUTED }, 17)]
+        .height(if expanded { 33 } else { 30 })
+        .align_y(iced::Center)
+        .spacing(8);
+    if expanded {
+        content = content.push(if active {
+            heading(label, 13)
+        } else {
+            text(label).size(13).color(MUTED)
+        });
+    }
+    let entry = button(content)
+        .width(if expanded {
+            Length::Fill
+        } else {
+            Length::Shrink
+        })
+        .padding([0, 8])
+        .style(move |theme, status| {
+            if active {
+                selected(theme, status)
+            } else if status == button::Status::Disabled {
+                quiet(theme, button::Status::Active)
+            } else {
+                quiet(theme, status)
+            }
+        })
+        .on_press_maybe(action);
+    if expanded {
+        return entry.into();
+    }
     tooltip(
-        button(icon(glyph, if active { TEAL } else { MUTED }, 18))
-            .padding(8)
-            .style(if active { selected } else { quiet })
-            .on_press(message),
+        entry,
         container(caption(label))
             .padding(6)
             .style(|_| card(SIDEBAR, 5)),
-        tooltip::Position::Right,
+        tooltip::Position::Left,
     )
     .into()
 }
@@ -195,7 +297,7 @@ pub(super) fn footer(hosts: (usize, usize), sessions: usize) -> Element<'static,
             container(Space::new())
                 .width(6)
                 .height(6)
-                .style(|_| surface(TEAL, 4)),
+                .style(|_| surface(SUCCESS, 4)),
             caption(format!("本地主机库 · {total} 台主机 · {online} 台在线")),
             container(Space::new())
                 .width(1)

@@ -4,8 +4,8 @@ use iced::{
 };
 
 use crate::desktop::style::{
-    BORDER, CANVAS, FIELD, Icon, MUTED, PANEL, SIDEBAR, TEAL, TEAL_SURFACE, TEXT, caption, card,
-    heading, icon, input, quiet, secondary, selected, surface,
+    ACCENT, ACCENT_SURFACE, BORDER, CANVAS, FIELD, Icon, MUTED, PANEL, SIDEBAR, TEXT, caption,
+    card, heading, icon, input, quiet, secondary, selected, surface,
 };
 
 const SEARCH_ID: &str = "settings-search";
@@ -146,7 +146,7 @@ impl Settings {
             let active = self.section == section && self.search.trim().is_empty();
             button(
                 row![
-                    icon(section.glyph(), if active { TEAL } else { MUTED }, 16),
+                    icon(section.glyph(), if active { ACCENT } else { MUTED }, 16),
                     text(section.name()).size(13).width(Fill),
                 ]
                 .align_y(iced::Center)
@@ -197,9 +197,9 @@ impl Settings {
             .then(|| caption("外观、启动方式及本地配置"));
         let mut content = column![
             row![
-                container(icon(glyph, TEAL, 23))
+                container(icon(glyph, ACCENT, 23))
                     .padding(11)
-                    .style(|_| surface(TEAL_SURFACE, 9)),
+                    .style(|_| surface(ACCENT_SURFACE, 9)),
                 column![heading(title, 26)]
                     .extend(subtitle.map(Into::into))
                     .spacing(4),

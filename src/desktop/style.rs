@@ -1,39 +1,60 @@
 use iced::{
     Border, Color, Element, Font, Theme, color, font,
+    theme::Palette,
     widget::{button, container, svg, text, text_input},
 };
 
-pub(crate) const CANVAS: Color = color!(0x141b20);
-pub(crate) const SIDEBAR: Color = color!(0x192227);
-pub(crate) const PANEL: Color = color!(0x1c272d);
-pub(crate) const FIELD: Color = color!(0x151e23);
-pub(crate) const BORDER: Color = color!(0x304048);
-pub(crate) const MUTED: Color = color!(0xa2b2b9);
-pub(crate) const TEXT: Color = color!(0xe7eeed);
-pub(crate) const TEAL: Color = color!(0x75d6b9);
-pub(crate) const TEAL_SURFACE: Color = color!(0x233d38);
-pub(crate) const RED: Color = color!(0xf09788);
+pub(crate) const CANVAS: Color = color!(0x1c1c1e);
+pub(crate) const SIDEBAR: Color = color!(0x171719);
+pub(crate) const PANEL: Color = color!(0x272729);
+pub(crate) const FIELD: Color = color!(0x29292c);
+pub(crate) const BORDER: Color = color!(0x39393d);
+pub(crate) const MUTED: Color = color!(0xa7a7ae);
+pub(crate) const TEXT: Color = color!(0xededf0);
+pub(crate) const ACCENT: Color = color!(0x60adff);
+pub(crate) const ACCENT_SURFACE: Color = color!(0x23354c);
+pub(crate) const RED: Color = color!(0xf48c8c);
 pub(crate) const GOLD: Color = color!(0xdcbe84);
-pub(crate) const STRONG: Font = Font {
+pub(crate) const SUCCESS: Color = color!(0x54cd76);
+pub(crate) const ON_PRIMARY: Color = color!(0xffffff);
+pub(crate) const SCRIM: Color = Color {
+    a: 0.73,
+    ..color!(0x09090b)
+};
+const STRONG: Font = Font {
     weight: font::Weight::Bold,
     ..Font::DEFAULT
 };
+
+pub(super) fn theme() -> Theme {
+    Theme::custom(
+        "oShell",
+        Palette {
+            background: CANVAS,
+            text: TEXT,
+            primary: ACCENT,
+            success: SUCCESS,
+            warning: GOLD,
+            danger: RED,
+        },
+    )
+}
 
 pub(crate) fn input(theme: &Theme, status: text_input::Status) -> text_input::Style {
     let mut style = text_input::default(theme, status);
     style.background = FIELD.into();
     style.border = Border {
         color: if matches!(status, text_input::Status::Focused { .. }) {
-            TEAL
+            ACCENT
         } else {
             BORDER
         },
         width: 1.0,
         radius: 6.0.into(),
     };
-    style.placeholder = color!(0x899ca4);
+    style.placeholder = color!(0x9a9aa2);
     style.value = TEXT;
-    style.selection = TEAL_SURFACE;
+    style.selection = ACCENT_SURFACE;
     style
 }
 
@@ -92,16 +113,16 @@ fn painted(
 }
 
 pub(crate) fn primary(_: &Theme, status: button::Status) -> button::Style {
-    painted(status, Some(TEAL), color!(0x97e9d0), color!(0x112d25))
+    painted(status, Some(color!(0x0867cc)), color!(0x0a6bd2), ON_PRIMARY)
 }
 pub(crate) fn secondary(_: &Theme, status: button::Status) -> button::Style {
-    painted(status, Some(color!(0x26373e)), color!(0x304951), TEXT)
+    painted(status, Some(color!(0x303034)), color!(0x3a3a3e), TEXT)
 }
 pub(crate) fn selected(_: &Theme, status: button::Status) -> button::Style {
-    painted(status, Some(TEAL_SURFACE), color!(0x2c4b43), TEAL)
+    painted(status, Some(color!(0x343438)), color!(0x3c3c41), TEXT)
 }
 pub(crate) fn quiet(_: &Theme, status: button::Status) -> button::Style {
-    painted(status, None, color!(0x27383e), MUTED)
+    painted(status, None, color!(0x2b2b2f), MUTED)
 }
 
 #[derive(Clone, Copy)]
@@ -113,6 +134,13 @@ pub(crate) enum Icon {
     Close,
     Arrow,
     Terminal,
+    Folder,
+    Code,
+    Notebook,
+    Database,
+    Sparkles,
+    Tools,
+    Tasks,
     Logo,
     Settings,
     Sliders,
@@ -122,6 +150,7 @@ pub(crate) enum Icon {
     Cloud,
     Info,
     Chevron,
+    ChevronLeft,
     Minimize,
     Maximize,
 }
@@ -135,6 +164,23 @@ pub(crate) fn icon<'a, M: 'a>(kind: Icon, color: Color, size: u32) -> Element<'a
         Icon::Close => "M6 6l12 12M18 6 6 18",
         Icon::Arrow => "M5 12h14m-5-5 5 5-5 5",
         Icon::Terminal => "M4 5h16v14H4zM8 9l3 3-3 3m6 0h3",
+        Icon::Folder => {
+            "M3 19V6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"
+        }
+        Icon::Code => "m8 6-6 6 6 6m8-12 6 6-6 6m-3-12-2 12",
+        Icon::Notebook => {
+            "M6 3h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6zm-3 4h5m-5 5h5m-5 5h5m3-8h5m-5 4h5"
+        }
+        Icon::Database => {
+            "M20 6a8 3 0 1 1-16 0 8 3 0 1 1 16 0zM4 6v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0"
+        }
+        Icon::Sparkles => {
+            "M10 4l2.1 5.9L18 12l-5.9 2.1L10 20l-2.1-5.9L2 12l5.9-2.1zM19 3v6m-3-3h6m-3 10v4m-2-2h4"
+        }
+        Icon::Tools => {
+            "M12 3 3.5 7.5v9L12 21l8.5-4.5v-9zM3.5 7.5 12 12l8.5-4.5M12 12v9M8 5l8.5 4.5"
+        }
+        Icon::Tasks => "m3 6 2 2 4-4m3 2h9M3 13h5m4 0h9M3 19h5m4 0h9",
         Icon::Logo => "M4 8l5 4-5 4m8 0h8",
         Icon::Settings => {
             "M9.5 3h5l.6 2.1 2 .9 2-.8 2.5 4.3-1.5 1.5v2l1.5 1.5-2.5 4.3-2-.8-2 .9-.6 2.1h-5l-.6-2.1-2-.9-2 .8-2.5-4.3 1.5-1.5v-2L2.4 9.5l2.5-4.3 2 .8 2-.9zM15 12a3 3 0 1 0-6 0 3 3 0 1 0 6 0z"
@@ -148,6 +194,7 @@ pub(crate) fn icon<'a, M: 'a>(kind: Icon, color: Color, size: u32) -> Element<'a
         Icon::Cloud => "M7 18a4 4 0 0 1 0-8 5 5 0 0 1 9.7 1.2A3.5 3.5 0 0 1 17 18z",
         Icon::Info => "M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0zM12 11v5m0-8h.01",
         Icon::Chevron => "m9 6 6 6-6 6",
+        Icon::ChevronLeft => "m15 6-6 6 6 6",
         Icon::Minimize => "M6 14h12",
         Icon::Maximize => "M6 6h12v12H6z",
     };

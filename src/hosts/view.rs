@@ -14,8 +14,9 @@ use super::{
 };
 use crate::{
     desktop::style::{
-        BORDER, CANVAS, FIELD, GOLD, Icon, MUTED, PANEL, RED, SIDEBAR, TEAL, TEAL_SURFACE, caption,
-        card, heading, icon, input, primary, quiet, secondary, selected, surface,
+        ACCENT, ACCENT_SURFACE, BORDER, CANVAS, FIELD, GOLD, Icon, MUTED, ON_PRIMARY, PANEL, RED,
+        SCRIM, SIDEBAR, SUCCESS, caption, card, heading, icon, input, primary, quiet, secondary,
+        selected, surface,
     },
     hosts::{Auth, credentials::Secret},
 };
@@ -133,14 +134,14 @@ impl Library {
         let active = self.scope == scope;
         button(
             row![
-                icon(glyph, if active { TEAL } else { MUTED }, 16),
+                icon(glyph, if active { ACCENT } else { MUTED }, 16),
                 text(label)
                     .size(13)
                     .width(Fill)
                     .wrapping(text::Wrapping::WordOrGlyph),
                 text(count.to_string())
                     .size(11)
-                    .color(if active { TEAL } else { MUTED }),
+                    .color(if active { ACCENT } else { MUTED }),
             ]
             .spacing(9)
             .align_y(iced::Center),
@@ -196,7 +197,7 @@ impl Library {
                             .wrapping(text::Wrapping::WordOrGlyph),
                         text(total.to_string())
                             .size(11)
-                            .color(if active { TEAL } else { MUTED }),
+                            .color(if active { ACCENT } else { MUTED }),
                     ]
                     .align_y(iced::Center)
                     .spacing(8),
@@ -262,7 +263,7 @@ impl Library {
             ]
             .spacing(5)
             .width(Fill),
-            button(labeled(Icon::Plus, "新增主机", color!(0x112d25)))
+            button(labeled(Icon::Plus, "新增主机", ON_PRIMARY))
                 .padding([10, 14])
                 .style(primary)
                 .on_press_maybe(self.store.as_ref().map(|_| Message(Event::OpenHost(None)))),
@@ -328,7 +329,7 @@ impl Library {
                 column![
                     heading_small("这里还没有主机"),
                     caption("添加一台 SSH 主机，开始管理连接。"),
-                    button(labeled(Icon::Plus, "新增第一台主机", TEAL))
+                    button(labeled(Icon::Plus, "新增第一台主机", ACCENT))
                         .style(secondary)
                         .padding([8, 12])
                         .on_press(Message(Event::OpenHost(None)))
@@ -339,9 +340,9 @@ impl Library {
             body = body.push(
                 container(
                     column![
-                        container(icon(Icon::Server, TEAL, 24))
+                        container(icon(Icon::Server, ACCENT, 24))
                             .padding(12)
-                            .style(|_| surface(TEAL_SURFACE, 10)),
+                            .style(|_| surface(ACCENT_SURFACE, 10)),
                         empty.align_x(iced::Center).spacing(10),
                     ]
                     .align_x(iced::Center)
@@ -743,18 +744,18 @@ fn host_card(host: &Host) -> View<'_> {
         container(
             text(format!("# {tag}"))
                 .size(11)
-                .color(TEAL)
+                .color(ACCENT)
                 .wrapping(text::Wrapping::WordOrGlyph),
         )
         .padding([3, 6])
-        .style(|_| surface(TEAL_SURFACE, 4))
+        .style(|_| surface(ACCENT_SURFACE, 4))
         .into()
     }));
     let mut details = column![
         row![
-            container(icon(Icon::Server, TEAL, 17))
+            container(icon(Icon::Server, MUTED, 17))
                 .padding(8)
-                .style(|_| surface(TEAL_SURFACE, 8)),
+                .style(|_| surface(FIELD, 8)),
             Space::new().width(Fill),
             row![
                 dot(status_color(host.status)),
@@ -796,7 +797,7 @@ fn host_card(host: &Host) -> View<'_> {
                     .padding([6, 9])
                     .on_press(Message(Event::OpenHost(Some(host.id)))),
                 Space::new().width(Fill),
-                button(labeled(Icon::Arrow, "连接", TEAL))
+                button(labeled(Icon::Arrow, "连接", ACCENT))
                     .style(secondary)
                     .padding([6, 9])
                     .on_press(Message(Event::Connect(host.id))),
@@ -852,15 +853,12 @@ fn dialog<'a>(
     .max_width(width)
     .max_height(height)
     .style(|_| card(PANEL, 12));
-    opaque(container(card).padding(17).center(Fill).style(|_| {
-        surface(
-            Color {
-                a: 0.73,
-                ..color!(0x090e12)
-            },
-            0,
-        )
-    }))
+    opaque(
+        container(card)
+            .padding(17)
+            .center(Fill)
+            .style(|_| surface(SCRIM, 0)),
+    )
 }
 
 fn section<'a>(title: &'static str, content: impl Into<View<'a>>) -> View<'a> {
@@ -900,14 +898,14 @@ fn dot<'a>(color: Color) -> View<'a> {
 
 fn status_color(status: Status) -> Color {
     match status {
-        Status::Online => TEAL,
+        Status::Online => SUCCESS,
         Status::Offline => RED,
         Status::Unknown => GOLD,
     }
 }
 
 fn labeled(kind: Icon, label: &'static str, color: Color) -> View<'static> {
-    row![icon(kind, color, 15), text(label).size(13)]
+    row![icon(kind, color, 15), text(label).size(13).color(color)]
         .spacing(6)
         .align_y(iced::Center)
         .width(Shrink)
