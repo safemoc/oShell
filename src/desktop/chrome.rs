@@ -217,6 +217,11 @@ pub(super) fn resizable(content: Element<'_, Message>) -> Element<'_, Message> {
     use mouse::Interaction as Cursor;
     const HANDLE: Length = Length::Fixed(5.0);
 
+    // AppKit handles its resizable borderless window edges directly.
+    if cfg!(target_os = "macos") {
+        return content;
+    }
+
     let top = row![
         edge(NorthWest, Cursor::ResizingDiagonallyDown, HANDLE, HANDLE),
         edge(North, Cursor::ResizingVertically, Fill, HANDLE),

@@ -4,8 +4,8 @@ use iced::{
 };
 
 use crate::desktop::style::{
-    BORDER, CANVAS, FIELD, Icon, MUTED, PANEL, SIDEBAR, TEAL, TEAL_SURFACE, caption, card, heading,
-    icon, input, quiet, secondary, selected, surface,
+    BORDER, CANVAS, FIELD, Icon, MUTED, PANEL, SIDEBAR, TEAL, TEAL_SURFACE, TEXT, caption, card,
+    heading, icon, input, quiet, secondary, selected, surface,
 };
 
 const SEARCH_ID: &str = "settings-search";
@@ -155,10 +155,10 @@ impl Settings {
             .on_press(Message::Section(section))
             .style(if active { selected } else { quiet })
             .width(Fill)
-            .padding([9, 10])
+            .padding([7, 10])
             .into()
         }))
-        .spacing(3);
+        .spacing(2);
         container(
             column![
                 container(heading("设置", 18)).padding([0, 7]),
@@ -170,9 +170,9 @@ impl Settings {
                     .style(input),
                 scrollable(navigation).height(Fill),
             ]
-            .spacing(16),
+            .spacing(14),
         )
-        .padding([21, 12])
+        .padding([19, 12])
         .width(204)
         .height(Fill)
         .style(|_| card(SIDEBAR, 0))
@@ -320,7 +320,7 @@ fn option_panel(
 fn option_row(label: &'static str, message: Message) -> Element<'static, Message> {
     button(
         row![
-            text(label).size(13).width(Fill),
+            text(label).size(13).color(TEXT).width(Fill),
             icon(Icon::Chevron, MUTED, 15)
         ]
         .spacing(9)

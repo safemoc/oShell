@@ -6,6 +6,7 @@
 | --- | --- | --- |
 | 项目与桌面界面 | Cargo、Rust、Iced 0.14 | 单个原生桌面程序覆盖 Windows、macOS 和 Linux。 |
 | 终端与 PTY | `iced_term` 0.8、`alacritty_terminal` 0.25（传递依赖） | 两个库版本与 Iced 0.14 兼容，直接复用终端解析、滚动缓冲、颜色映射和系统 PTY。 |
+| 窗口标题栏 | Iced 无装饰窗口与应用内标题栏 | 最小化、最大化、关闭、拖动使用 Iced 窗口任务。 |
 | 首版 SSH | 系统 OpenSSH、`ssh-agent` | 由 PTY 启动系统 `ssh`，沿用系统 SSH 配置和主机校验。 |
 | 数据与偏好 | 主机库使用 SQLite | 主机、分组、标签和连接结果由 `hosts` 模块保存。界面偏好仍可后续用 JSON 保存。 |
 | 打包 | cargo-packager | Windows 用 NSIS `.exe`，macOS 用 `.dmg`，Debian / Ubuntu 用 `.deb`。 |

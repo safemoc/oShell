@@ -69,12 +69,6 @@ impl Library {
             column![
                 container(heading("主机库", 17)).padding([2, 10]),
                 scrollable(navigation).height(Fill),
-                container(
-                    row![dot(TEAL), caption("本地主机库")]
-                        .spacing(8)
-                        .align_y(iced::Center)
-                )
-                .padding([8, 10]),
             ]
             .spacing(18),
         )

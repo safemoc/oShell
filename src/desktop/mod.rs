@@ -139,16 +139,15 @@ impl Desktop {
                     }
                 }
             }
-            Message::FocusSearch => match self.page {
-                Page::Settings => return self.settings.focus_search().map(Message::Settings),
-                Page::Hosts if self.hosts.dialog_open() => {}
-                Page::Hosts | Page::Terminal(_) => {
-                    self.page = Page::Hosts;
-                    if !self.hosts.dialog_open() {
-                        return self.hosts.focus_search().map(Message::Hosts);
-                    }
+            Message::FocusSearch => {
+                if self.page == Page::Settings {
+                    return self.settings.focus_search().map(Message::Settings);
                 }
-            },
+                self.page = Page::Hosts;
+                if !self.hosts.dialog_open() {
+                    return self.hosts.focus_search().map(Message::Hosts);
+                }
+            }
             Message::Escape if self.page == Page::Hosts => self.hosts.dismiss(),
             Message::Escape if self.page == Page::Settings => {
                 self.settings.update(settings::Message::Back)
