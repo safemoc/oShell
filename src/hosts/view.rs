@@ -15,8 +15,8 @@ use super::{
 use crate::{
     desktop::style::{
         ACCENT, ACCENT_SURFACE, BORDER, CANVAS, FIELD, GOLD, Icon, MUTED, ON_PRIMARY, PANEL, RED,
-        SCRIM, SIDEBAR, SUCCESS, TEXT, caption, card, heading, icon, input, primary, quiet,
-        secondary, selected, surface,
+        SCRIM, SIDEBAR, SMALL_TEXT_SIZE, SUCCESS, TEXT, UI_TEXT_SIZE, UiColor, caption, card,
+        heading, icon, input, primary, quiet, secondary, selected, surface,
     },
     hosts::{Auth, credentials::Secret},
 };
@@ -64,7 +64,7 @@ type View<'a> = Element<'a, Message>;
 impl Library {
     pub(super) fn page(&self) -> View<'_> {
         let layout = container(row![self.sidebar(), self.workspace()].height(Fill))
-            .style(|_| surface(CANVAS, 0));
+            .style(|theme| surface(theme, CANVAS, 0));
         match &self.dialog {
             Some(Dialog::Host(editor)) => stack![layout, self.host_dialog(editor)].into(),
             Some(Dialog::Category(editor)) => stack![layout, self.category_dialog(editor)].into(),
@@ -93,7 +93,7 @@ impl Library {
             .filter(|host| host.status == Status::Offline)
             .count();
         let library = column![
-            container(heading("主机库", 11).color(MUTED)).padding([3, 8]),
+            container(heading("主机库", SMALL_TEXT_SIZE).style(MUTED.text_style())).padding([3, 8]),
             self.scope_row(Icon::Server, "全部主机", all.len(), Some(Scope::All)),
             self.scope_row(Icon::Star, "收藏", 0, None),
             self.scope_row(Icon::Clock, "最近使用", 0, None),
@@ -133,11 +133,11 @@ impl Library {
             .padding([10, 10])
             .width(204)
             .height(Fill)
-            .style(|_| {
+            .style(|theme| {
                 container::Style::default()
-                    .background(SIDEBAR)
+                    .background(SIDEBAR.resolve(theme))
                     .border(Border {
-                        color: BORDER,
+                        color: BORDER.resolve(theme),
                         width: 1.0,
                         ..Border::default()
                     })
@@ -154,7 +154,7 @@ impl Library {
     ) -> View<'a> {
         let content = row![
             icon(glyph, ACCENT, 15),
-            heading(label, 13)
+            heading(label, UI_TEXT_SIZE)
                 .width(Fill)
                 .wrapping(text::Wrapping::WordOrGlyph),
             caption(count.to_string()),
@@ -206,7 +206,7 @@ impl Library {
                 button(
                     row![
                         container(dot(group_color(group.color))).center_x(15),
-                        heading(group.name.clone(), 13)
+                        heading(group.name.clone(), UI_TEXT_SIZE)
                             .width(Fill)
                             .wrapping(text::Wrapping::WordOrGlyph),
                         caption(total.to_string()),
@@ -288,7 +288,7 @@ impl Library {
                             .on_press(Message(Event::OpenHostActions)),
                         container(caption("更多操作"))
                             .padding(5)
-                            .style(|_| card(SIDEBAR, 5)),
+                            .style(|theme| card(theme, SIDEBAR, 5)),
                         tooltip::Position::Top,
                     ),
                     button(
@@ -324,10 +324,10 @@ impl Library {
         let mut body = column![self.workspace_toolbar(visible_groups)].spacing(15);
         if let Some(error) = &self.error {
             body = body.push(
-                container(text(error).color(RED).size(13))
+                container(text(error).style(RED.text_style()).size(13))
                     .padding(12)
                     .width(Fill)
-                    .style(|_| card(PANEL, 8)),
+                    .style(|theme| card(theme, PANEL, 8)),
             );
         }
         if visible.is_empty() {
@@ -356,7 +356,7 @@ impl Library {
                     column![
                         container(icon(Icon::Server, ACCENT, 24))
                             .padding(12)
-                            .style(|_| surface(ACCENT_SURFACE, 10)),
+                            .style(|theme| surface(theme, ACCENT_SURFACE, 10)),
                         empty.align_x(iced::Center).spacing(10),
                     ]
                     .align_x(iced::Center)
@@ -365,7 +365,7 @@ impl Library {
                 .center_x(Fill)
                 .height(255)
                 .align_y(iced::Center)
-                .style(|_| card(CANVAS, 12)),
+                .style(|theme| card(theme, CANVAS, 12)),
             );
         } else {
             if let Some((ids, all)) = &list_selection {
@@ -413,7 +413,7 @@ impl Library {
                 text_input("搜索名称、地址、标签", &self.search)
                     .id("host-search")
                     .padding([8, 5])
-                    .size(13)
+                    .size(UI_TEXT_SIZE)
                     .on_input(|value| Message(Event::Search(value)))
                     .style(input),
             ]
@@ -422,7 +422,7 @@ impl Library {
             let search = container(find)
                 .padding([0, 7])
                 .width(265)
-                .style(|_| surface(FIELD, 7));
+                .style(|theme| surface(theme, FIELD, 7));
             let mut controls = row![].spacing(6).align_y(iced::Center);
             if self.scope == Scope::All {
                 let (glyph, label) = if all_collapsed {
@@ -458,7 +458,7 @@ impl Library {
                         .spacing(2),
                     )
                     .padding(2)
-                    .style(|_| surface(FIELD, 7)),
+                    .style(|theme| surface(theme, FIELD, 7)),
                 )
                 .push(control_icon(Icon::Info, "性能指标监控", None, false));
             if size.width >= 440.0 {
@@ -556,7 +556,7 @@ impl Library {
                 .any(|value| value.eq_ignore_ascii_case(tag));
             button(
                 text(format!("{} {tag}", if active { "✓" } else { "#" }))
-                    .size(12)
+                    .size(SMALL_TEXT_SIZE)
                     .wrapping(text::Wrapping::WordOrGlyph),
             )
             .padding([5, 7])
@@ -568,7 +568,7 @@ impl Library {
         .wrap();
         let tag_input = row![
             entry(Field::NewTag, "输入标签名", &draft.new_tag).on_submit(Message(Event::AddTag)),
-            button(text("添加").size(12))
+            button(text("添加").size(SMALL_TEXT_SIZE))
                 .style(secondary)
                 .padding([8, 10])
                 .on_press(Message(Event::AddTag)),
@@ -664,7 +664,7 @@ impl Library {
                         } else {
                             "移除已保存密码"
                         })
-                        .size(12),
+                        .size(SMALL_TEXT_SIZE),
                     )
                     .style(quiet)
                     .padding([4, 6])
@@ -694,11 +694,15 @@ impl Library {
         .spacing(6);
         let mut body = column![paste, row![basic, connection].spacing(12)].spacing(15);
         if let Some(error) = &editor.error {
-            body = body.push(text(error).size(13).color(RED));
+            body = body.push(text(error).size(13).style(RED.text_style()));
         } else if let Some((endpoint, status, detail)) = &editor.result
             && draft.endpoint().is_ok_and(|current| current == *endpoint)
         {
-            body = body.push(text(detail).size(13).color(status_color(*status)));
+            body = body.push(
+                text(detail)
+                    .size(13)
+                    .style(status_color(*status).text_style()),
+            );
         }
         let footer = row![
             button(
@@ -776,14 +780,14 @@ impl Library {
                             container(Space::new())
                                 .width(13)
                                 .height(13)
-                                .style(move |_| surface(color, 5)),
+                                .style(move |theme| surface(theme, color, 5)),
                         )
                         .padding(5)
                         .style(if active { selected } else { quiet })
                         .on_press(Message(Event::GroupColor(index as u8))),
                         container(caption(name))
                             .padding(5)
-                            .style(|_| card(PANEL, 5)),
+                            .style(|theme| card(theme, PANEL, 5)),
                         iced::widget::tooltip::Position::Top,
                     )
                     .into()
@@ -816,7 +820,7 @@ impl Library {
                 );
         }
         if let Some(error) = &editor.error {
-            body = body.push(text(error).size(13).color(RED));
+            body = body.push(text(error).size(13).style(RED.text_style()));
         }
         let footer = row![
             Space::new().width(Fill),
@@ -886,15 +890,15 @@ fn selection_checkbox<'a>(
     checkbox(checked)
         .size(16)
         .on_toggle(on_toggle)
-        .style(move |_, status| {
+        .style(move |theme, status| {
             let (background, border) = if on_blue {
                 (Color::TRANSPARENT, Color::TRANSPARENT)
             } else if checked {
                 (HOST_SELECTION, HOST_SELECTION)
             } else if matches!(status, checkbox::Status::Hovered { .. }) {
-                (FIELD, MUTED)
+                (FIELD.resolve(theme), MUTED.resolve(theme))
             } else {
-                (FIELD, BORDER)
+                (FIELD.resolve(theme), BORDER.resolve(theme))
             };
             checkbox::Style {
                 background: background.into(),
@@ -933,7 +937,7 @@ fn host_list_header(ids: Vec<i64>, all_selected: bool, some_selected: bool) -> V
                     "全选当前结果"
                 }))
                 .padding(5)
-                .style(|_| card(SIDEBAR, 5)),
+                .style(|theme| card(theme, SIDEBAR, 5)),
                 tooltip::Position::Top,
             );
             let header = if size.width >= 640.0 {
@@ -958,8 +962,8 @@ fn host_list_header(ids: Vec<i64>, all_selected: bool, some_selected: bool) -> V
                 .into()
         })
         .height(Shrink),
-        rule::horizontal(1).style(|_| rule::Style {
-            color: BORDER,
+        rule::horizontal(1).style(|theme| rule::Style {
+            color: BORDER.resolve(theme),
             radius: 0.0.into(),
             fill_mode: rule::FillMode::Full,
             snap: true,
@@ -972,30 +976,34 @@ fn host_list_row(host: &Host, alternate: bool, checked: bool) -> View<'_> {
     responsive(move |size| {
         let wide = size.width >= 640.0;
         let identity = host_address(host);
-        let foreground = if checked { ON_PRIMARY } else { TEXT };
-        let subdued = if checked { color!(0xd9edff) } else { MUTED };
+        let foreground = if checked { ON_PRIMARY.into() } else { TEXT };
+        let subdued = if checked {
+            color!(0xd9edff).into()
+        } else {
+            MUTED
+        };
         let name = row![
             tooltip(
                 dot(if checked {
-                    ON_PRIMARY
+                    ON_PRIMARY.into()
                 } else {
                     status_color(host.status)
                 }),
                 container(caption(host.status.label()))
                     .padding(5)
-                    .style(|_| card(SIDEBAR, 5)),
+                    .style(|theme| card(theme, SIDEBAR, 5)),
                 tooltip::Position::Top,
             ),
             column![
                 heading(host.name.as_str(), 13)
-                    .color(foreground)
+                    .style(foreground.text_style())
                     .wrapping(text::Wrapping::WordOrGlyph),
                 caption(if wide {
                     "SSH".to_owned()
                 } else {
                     identity.clone()
                 })
-                .color(subdued)
+                .style(subdued.text_style())
                 .wrapping(text::Wrapping::WordOrGlyph),
             ]
             .width(Fill),
@@ -1003,14 +1011,18 @@ fn host_list_row(host: &Host, alternate: bool, checked: bool) -> View<'_> {
         .align_y(iced::Center)
         .spacing(8);
         let actions = row![
-            button(text("编辑").size(12).color(subdued))
-                .style(quiet)
-                .padding([4, 6])
-                .on_press(Message(Event::OpenHost(Some(host.id)))),
+            button(
+                text("编辑")
+                    .size(SMALL_TEXT_SIZE)
+                    .style(subdued.text_style())
+            )
+            .style(quiet)
+            .padding([4, 6])
+            .on_press(Message(Event::OpenHost(Some(host.id)))),
             button(
                 text("连接")
-                    .size(12)
-                    .color(if checked { ON_PRIMARY } else { ACCENT })
+                    .size(SMALL_TEXT_SIZE)
+                    .style(if checked { ON_PRIMARY.into() } else { ACCENT }.text_style())
             )
             .style(quiet)
             .padding([4, 6])
@@ -1021,11 +1033,21 @@ fn host_list_row(host: &Host, alternate: bool, checked: bool) -> View<'_> {
             let tags = row(host.tags.iter().map(|tag| {
                 container(
                     caption(tag.as_str())
-                        .color(subdued)
+                        .style(subdued.text_style())
                         .wrapping(text::Wrapping::WordOrGlyph),
                 )
                 .padding([2, 6])
-                .style(move |_| surface(if checked { color!(0x1e7ed5) } else { FIELD }, 4))
+                .style(move |theme| {
+                    surface(
+                        theme,
+                        if checked {
+                            color!(0x125ea8).into()
+                        } else {
+                            FIELD
+                        },
+                        4,
+                    )
+                })
                 .into()
             }))
             .spacing(4)
@@ -1033,13 +1055,13 @@ fn host_list_row(host: &Host, alternate: bool, checked: bool) -> View<'_> {
             host_list_columns([
                 name.into(),
                 text(identity)
-                    .size(12)
-                    .color(foreground)
+                    .size(SMALL_TEXT_SIZE)
+                    .style(foreground.text_style())
                     .wrapping(text::Wrapping::WordOrGlyph)
                     .into(),
                 tags.into(),
-                caption("—").color(subdued).into(),
-                caption("—").color(subdued).into(),
+                caption("—").style(subdued.text_style()).into(),
+                caption("—").style(subdued.text_style()).into(),
                 actions.into(),
             ])
         } else {
@@ -1058,11 +1080,11 @@ fn host_list_row(host: &Host, alternate: bool, checked: bool) -> View<'_> {
             )
             .padding([6, 10])
             .width(Fill)
-            .style(move |_| {
+            .style(move |theme| {
                 if checked {
-                    surface(HOST_SELECTION, 5)
+                    surface(theme, HOST_SELECTION, 5)
                 } else if alternate {
-                    surface(PANEL, 5)
+                    surface(theme, PANEL, 5)
                 } else {
                     container::Style::default()
                 }
@@ -1077,9 +1099,10 @@ fn host_list_row(host: &Host, alternate: bool, checked: bool) -> View<'_> {
 }
 
 fn host_selection_bar(count: usize, ids: Vec<i64>, all_selected: bool) -> View<'static> {
-    let mut actions = row![container(heading(format!("已选择 {count} 台"), 12)).padding([3, 5]),]
-        .align_y(iced::Center)
-        .spacing(4);
+    let mut actions =
+        row![container(heading(format!("已选择 {count} 台"), SMALL_TEXT_SIZE)).padding([3, 5]),]
+            .align_y(iced::Center)
+            .spacing(4);
     for (glyph, label, color) in [
         (Icon::Terminal, "连接", TEXT),
         (Icon::Star, "收藏", TEXT),
@@ -1110,8 +1133,8 @@ fn host_selection_bar(count: usize, ids: Vec<i64>, all_selected: bool) -> View<'
                 .style(quiet)
                 .on_press(Message(Event::ClearHostSelection)),
         );
-    container(container(actions.wrap()).padding([5, 7]).style(|_| {
-        card(PANEL, 10).shadow(Shadow {
+    container(container(actions.wrap()).padding([5, 7]).style(|theme| {
+        card(theme, PANEL, 10).shadow(Shadow {
             color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
             offset: Vector::new(0.0, 3.0),
             blur_radius: 12.0,
@@ -1126,36 +1149,36 @@ fn host_card(host: &Host) -> View<'_> {
     let mut labels = vec![
         container(
             text(host.group.name.as_str())
-                .size(11)
-                .color(MUTED)
+                .size(SMALL_TEXT_SIZE)
+                .style(MUTED.text_style())
                 .wrapping(text::Wrapping::WordOrGlyph),
         )
         .padding([3, 6])
-        .style(|_| surface(FIELD, 4))
+        .style(|theme| surface(theme, FIELD, 4))
         .into(),
     ];
     labels.extend(host.tags.iter().map(|tag| {
         container(
             text(format!("# {tag}"))
-                .size(11)
-                .color(ACCENT)
+                .size(SMALL_TEXT_SIZE)
+                .style(ACCENT.text_style())
                 .wrapping(text::Wrapping::WordOrGlyph),
         )
         .padding([3, 6])
-        .style(|_| surface(ACCENT_SURFACE, 4))
+        .style(|theme| surface(theme, ACCENT_SURFACE, 4))
         .into()
     }));
     let mut details = column![
         row![
             container(icon(Icon::Server, MUTED, 17))
                 .padding(8)
-                .style(|_| surface(FIELD, 8)),
+                .style(|theme| surface(theme, FIELD, 8)),
             Space::new().width(Fill),
             row![
                 dot(status_color(host.status)),
                 text(host.status.label())
-                    .size(11)
-                    .color(status_color(host.status))
+                    .size(SMALL_TEXT_SIZE)
+                    .style(status_color(host.status).text_style())
             ]
             .spacing(5)
             .align_y(iced::Center),
@@ -1164,9 +1187,9 @@ fn host_card(host: &Host) -> View<'_> {
         column![
             heading(host.name.as_str(), 16).wrapping(text::Wrapping::WordOrGlyph),
             text(host_address(host))
-                .size(12)
+                .size(SMALL_TEXT_SIZE)
                 .font(Font::MONOSPACE)
-                .color(MUTED)
+                .style(MUTED.text_style())
                 .wrapping(text::Wrapping::WordOrGlyph),
         ]
         .spacing(3),
@@ -1179,14 +1202,14 @@ fn host_card(host: &Host) -> View<'_> {
     container(
         column![
             details,
-            rule::horizontal(1).style(|_| rule::Style {
-                color: BORDER,
+            rule::horizontal(1).style(|theme| rule::Style {
+                color: BORDER.resolve(theme),
                 radius: 0.0.into(),
                 fill_mode: rule::FillMode::Full,
                 snap: true
             }),
             row![
-                button(text("编辑").size(12))
+                button(text("编辑").size(SMALL_TEXT_SIZE))
                     .style(quiet)
                     .padding([6, 9])
                     .on_press(Message(Event::OpenHost(Some(host.id)))),
@@ -1202,7 +1225,7 @@ fn host_card(host: &Host) -> View<'_> {
     )
     .padding(13)
     .width(Fill)
-    .style(|_| card(PANEL, 10))
+    .style(|theme| card(theme, PANEL, 10))
     .into()
 }
 
@@ -1233,8 +1256,8 @@ fn host_actions_menu() -> View<'static> {
     container(scrollable(menu).height(Shrink))
         .width(224)
         .padding(5)
-        .style(|_| {
-            card(PANEL, 7).shadow(Shadow {
+        .style(|theme| {
+            card(theme, PANEL, 7).shadow(Shadow {
                 color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
                 offset: Vector::new(0.0, 6.0),
                 blur_radius: 16.0,
@@ -1264,7 +1287,7 @@ fn control_icon(
             .on_press_maybe(action),
         container(caption(label))
             .padding(5)
-            .style(|_| card(SIDEBAR, 5)),
+            .style(|theme| card(theme, SIDEBAR, 5)),
         tooltip::Position::Top,
     )
     .into()
@@ -1272,7 +1295,9 @@ fn control_icon(
 
 fn section_title(label: &'static str, kind: Category, enabled: bool) -> View<'static> {
     let mut title = row![
-        heading(label, 11).color(MUTED).width(Fill),
+        heading(label, SMALL_TEXT_SIZE)
+            .style(MUTED.text_style())
+            .width(Fill),
         button(icon(Icon::Plus, MUTED, 14))
             .style(quiet)
             .padding(5)
@@ -1307,18 +1332,18 @@ fn dialog<'a>(
         container(footer)
             .width(Fill)
             .padding([12, 18])
-            .style(|_| surface(SIDEBAR, 10)),
+            .style(|theme| surface(theme, SIDEBAR, 10)),
     ])
     .width(Fill)
     .height(Fill)
     .max_width(width)
     .max_height(height)
-    .style(|_| card(PANEL, 12));
+    .style(|theme| card(theme, PANEL, 12));
     opaque(
         container(card)
             .padding(17)
             .center(Fill)
-            .style(|_| surface(SCRIM, 0)),
+            .style(|theme| surface(theme, SCRIM, 0)),
     )
 }
 
@@ -1326,7 +1351,7 @@ fn section<'a>(title: &'static str, content: impl Into<View<'a>>) -> View<'a> {
     container(column![heading(title, 14), content.into()].spacing(11))
         .padding(12)
         .width(Fill)
-        .style(|_| card(SIDEBAR, 8))
+        .style(|theme| card(theme, SIDEBAR, 8))
         .into()
 }
 
@@ -1349,15 +1374,16 @@ fn heading_small(value: &'static str) -> text::Text<'static> {
     heading(value, 19)
 }
 
-fn dot<'a>(color: Color) -> View<'a> {
+fn dot<'a>(color: impl Into<UiColor>) -> View<'a> {
+    let color = color.into();
     container(Space::new())
         .width(7)
         .height(7)
-        .style(move |_| surface(color, 5))
+        .style(move |theme| surface(theme, color, 5))
         .into()
 }
 
-fn status_color(status: Status) -> Color {
+fn status_color(status: Status) -> UiColor {
     match status {
         Status::Online => SUCCESS,
         Status::Offline => RED,
@@ -1365,10 +1391,13 @@ fn status_color(status: Status) -> Color {
     }
 }
 
-fn labeled(kind: Icon, label: &'static str, color: Color) -> View<'static> {
-    row![icon(kind, color, 15), text(label).size(13).color(color)]
-        .spacing(6)
-        .align_y(iced::Center)
-        .width(Shrink)
-        .into()
+fn labeled(kind: Icon, label: &'static str, color: UiColor) -> View<'static> {
+    row![
+        icon(kind, color, 15),
+        text(label).size(13).style(color.text_style())
+    ]
+    .spacing(6)
+    .align_y(iced::Center)
+    .width(Shrink)
+    .into()
 }

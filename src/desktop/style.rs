@@ -4,89 +4,139 @@ use iced::{
     widget::{button, container, svg, text, text_input},
 };
 
-pub(crate) const CANVAS: Color = color!(0x1c1c1e);
-pub(crate) const SIDEBAR: Color = color!(0x171719);
-pub(crate) const PANEL: Color = color!(0x272729);
-pub(crate) const FIELD: Color = color!(0x29292c);
-pub(crate) const BORDER: Color = color!(0x39393d);
-pub(crate) const MUTED: Color = color!(0xa7a7ae);
-pub(crate) const TEXT: Color = color!(0xededf0);
-pub(crate) const ACCENT: Color = color!(0x60adff);
-pub(crate) const ACCENT_SURFACE: Color = color!(0x23354c);
-pub(crate) const RED: Color = color!(0xf48c8c);
-pub(crate) const GOLD: Color = color!(0xdcbe84);
-pub(crate) const SUCCESS: Color = color!(0x54cd76);
+#[derive(Clone, Copy)]
+pub(crate) struct UiColor {
+    dark: Color,
+    light: Color,
+}
+
+impl UiColor {
+    const fn new(dark: Color, light: Color) -> Self {
+        Self { dark, light }
+    }
+
+    fn for_mode(self, light: bool) -> Color {
+        if light { self.light } else { self.dark }
+    }
+
+    pub(crate) fn resolve(self, theme: &Theme) -> Color {
+        self.for_mode(is_light(theme))
+    }
+
+    pub(crate) fn text_style(self) -> impl Fn(&Theme) -> text::Style {
+        move |theme| text::Style {
+            color: Some(self.resolve(theme)),
+        }
+    }
+}
+
+impl From<Color> for UiColor {
+    fn from(color: Color) -> Self {
+        Self::new(color, color)
+    }
+}
+
+pub(crate) const CANVAS: UiColor = UiColor::new(color!(0x1e1f22), color!(0xffffff));
+pub(crate) const SIDEBAR: UiColor = UiColor::new(color!(0x25262a), color!(0xf0f1f4));
+pub(crate) const PANEL: UiColor = UiColor::new(color!(0x2b2d30), color!(0xf8f9fb));
+pub(crate) const FIELD: UiColor = UiColor::new(color!(0x303237), color!(0xffffff));
+pub(crate) const BORDER: UiColor = UiColor::new(color!(0x3d4046), color!(0xd4d8e0));
+pub(crate) const MUTED: UiColor = UiColor::new(color!(0xb8bbc4), color!(0x555c68));
+pub(crate) const TEXT: UiColor = UiColor::new(color!(0xeceef2), color!(0x24272e));
+pub(crate) const ACCENT: UiColor = UiColor::new(color!(0x7bb2ff), color!(0x2459b4));
+pub(crate) const ACCENT_SURFACE: UiColor = UiColor::new(color!(0x263955), color!(0xe3edff));
+pub(crate) const RED: UiColor = UiColor::new(color!(0xf48c8c), color!(0xa82a35));
+pub(crate) const GOLD: UiColor = UiColor::new(color!(0xdcbe84), color!(0x875509));
+pub(crate) const SUCCESS: UiColor = UiColor::new(color!(0x70d694), color!(0x217a46));
+pub(super) const CLOSE_HOVER: UiColor = UiColor::new(color!(0x63383a), color!(0xffdce0));
 pub(crate) const ON_PRIMARY: Color = color!(0xffffff);
-pub(crate) const SCRIM: Color = Color {
-    a: 0.73,
-    ..color!(0x09090b)
-};
+pub(crate) const SCRIM: UiColor = UiColor::new(
+    Color {
+        a: 0.73,
+        ..color!(0x09090b)
+    },
+    Color {
+        a: 0.48,
+        ..color!(0x252d39)
+    },
+);
+#[cfg(target_os = "windows")]
+pub(super) const UI_FONT: Font = Font::with_name("Microsoft YaHei UI");
+#[cfg(not(target_os = "windows"))]
+pub(super) const UI_FONT: Font = Font::DEFAULT;
+pub(crate) const UI_TEXT_SIZE: u32 = 14;
+pub(crate) const SMALL_TEXT_SIZE: u32 = 13;
 const STRONG: Font = Font {
-    weight: font::Weight::Bold,
-    ..Font::DEFAULT
+    weight: font::Weight::Semibold,
+    ..UI_FONT
 };
 
-pub(super) fn theme() -> Theme {
+pub(super) fn is_light(theme: &Theme) -> bool {
+    !theme.extended_palette().is_dark
+}
+
+pub(super) fn theme(light: bool) -> Theme {
     Theme::custom(
-        "oShell",
+        if light { "oShell Light" } else { "oShell Dark" },
         Palette {
-            background: CANVAS,
-            text: TEXT,
-            primary: ACCENT,
-            success: SUCCESS,
-            warning: GOLD,
-            danger: RED,
+            background: CANVAS.for_mode(light),
+            text: TEXT.for_mode(light),
+            primary: ACCENT.for_mode(light),
+            success: SUCCESS.for_mode(light),
+            warning: GOLD.for_mode(light),
+            danger: RED.for_mode(light),
         },
     )
 }
 
 pub(crate) fn input(theme: &Theme, status: text_input::Status) -> text_input::Style {
     let mut style = text_input::default(theme, status);
-    style.background = FIELD.into();
+    style.background = FIELD.resolve(theme).into();
     style.border = Border {
         color: if matches!(status, text_input::Status::Focused { .. }) {
-            ACCENT
+            ACCENT.resolve(theme)
         } else {
-            BORDER
+            BORDER.resolve(theme)
         },
         width: 1.0,
         radius: 6.0.into(),
     };
-    style.placeholder = color!(0x9a9aa2);
-    style.value = TEXT;
-    style.selection = ACCENT_SURFACE;
+    style.placeholder = MUTED.resolve(theme);
+    style.value = TEXT.resolve(theme);
+    style.selection = ACCENT_SURFACE.resolve(theme);
     style
 }
 
 pub(crate) fn heading<'a>(value: impl text::IntoFragment<'a>, size: u32) -> text::Text<'a> {
-    text(value).size(size).font(STRONG).color(TEXT)
+    text(value).size(size).font(STRONG).style(TEXT.text_style())
 }
 
 pub(crate) fn caption<'a>(value: impl text::IntoFragment<'a>) -> text::Text<'a> {
-    text(value).size(12).color(MUTED)
+    text(value).size(SMALL_TEXT_SIZE).style(MUTED.text_style())
 }
 
-pub(crate) fn surface(color: Color, radius: u8) -> container::Style {
+pub(crate) fn surface(theme: &Theme, color: impl Into<UiColor>, radius: u8) -> container::Style {
     container::Style::default()
-        .background(color)
+        .background(color.into().resolve(theme))
         .border(Border {
             radius: f32::from(radius).into(),
             ..Border::default()
         })
 }
 
-pub(crate) fn card(color: Color, radius: u8) -> container::Style {
+pub(crate) fn card(theme: &Theme, color: UiColor, radius: u8) -> container::Style {
     container::Style {
         border: Border {
-            color: BORDER,
+            color: BORDER.resolve(theme),
             width: 1.0,
             radius: f32::from(radius).into(),
         },
-        ..surface(color, radius)
+        ..surface(theme, color, radius)
     }
 }
 
 fn painted(
+    theme: &Theme,
     status: button::Status,
     background: Option<Color>,
     hover: Color,
@@ -106,23 +156,49 @@ fn painted(
         ..button::Style::default()
     };
     if status == button::Status::Disabled {
-        style = style.with_background(BORDER);
-        style.text_color = MUTED;
+        style = style.with_background(BORDER.resolve(theme));
+        style.text_color = MUTED.resolve(theme);
     }
     style
 }
 
-pub(crate) fn primary(_: &Theme, status: button::Status) -> button::Style {
-    painted(status, Some(color!(0x0867cc)), color!(0x0a6bd2), ON_PRIMARY)
+pub(crate) fn primary(theme: &Theme, status: button::Status) -> button::Style {
+    painted(
+        theme,
+        status,
+        Some(color!(0x245db8)),
+        color!(0x1d52a8),
+        ON_PRIMARY,
+    )
 }
-pub(crate) fn secondary(_: &Theme, status: button::Status) -> button::Style {
-    painted(status, Some(color!(0x303034)), color!(0x3a3a3e), TEXT)
+pub(crate) fn secondary(theme: &Theme, status: button::Status) -> button::Style {
+    painted(
+        theme,
+        status,
+        Some(FIELD.resolve(theme)),
+        BORDER.resolve(theme),
+        TEXT.resolve(theme),
+    )
 }
-pub(crate) fn selected(_: &Theme, status: button::Status) -> button::Style {
-    painted(status, Some(color!(0x343438)), color!(0x3c3c41), TEXT)
+pub(crate) fn selected(theme: &Theme, status: button::Status) -> button::Style {
+    let hover = UiColor::new(color!(0x354b69), color!(0xd6e5ff));
+    painted(
+        theme,
+        status,
+        Some(ACCENT_SURFACE.resolve(theme)),
+        hover.resolve(theme),
+        TEXT.resolve(theme),
+    )
 }
-pub(crate) fn quiet(_: &Theme, status: button::Status) -> button::Style {
-    painted(status, None, color!(0x2b2b2f), MUTED)
+pub(crate) fn quiet(theme: &Theme, status: button::Status) -> button::Style {
+    let hover = UiColor::new(color!(0x34373d), color!(0xe2e5eb));
+    painted(
+        theme,
+        status,
+        None,
+        hover.resolve(theme),
+        MUTED.resolve(theme),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -167,9 +243,12 @@ pub(crate) enum Icon {
     ChevronLeft,
     Minimize,
     Maximize,
+    Bulb,
+    BulbLit,
 }
 
-pub(crate) fn icon<'a, M: 'a>(kind: Icon, color: Color, size: u32) -> Element<'a, M> {
+pub(crate) fn icon<'a, M: 'a>(kind: Icon, color: impl Into<UiColor>, size: u32) -> Element<'a, M> {
+    let color = color.into();
     let path = match kind {
         Icon::Plus => "M12 5v14M5 12h14",
         Icon::Server => "M4 3h16v7H4zM4 14h16v7H4zM8 7h.01M8 18h.01M13 7h4M13 18h4",
@@ -225,13 +304,21 @@ pub(crate) fn icon<'a, M: 'a>(kind: Icon, color: Color, size: u32) -> Element<'a
         Icon::ChevronLeft => "m15 6-6 6 6 6",
         Icon::Minimize => "M6 14h12",
         Icon::Maximize => "M6 6h12v12H6z",
+        Icon::Bulb | Icon::BulbLit => "M9.5 17v-1.8a4.8 4.8 0 1 1 5 0V17zM10 20h4",
+    };
+    let rays = if matches!(kind, Icon::BulbLit) {
+        "M12 1.5v1M5 4.5l.8.8m13.2-.8-.8.8M2 10h1.5m17 0H22M4.5 16l1-.7m13 0 1 .7M7.5 21.5l.6-1m7.8 0 .6 1"
+    } else {
+        ""
     };
     let markup = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{path}" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{path}{rays}" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
     );
     svg(svg::Handle::from_memory(markup.into_bytes()))
         .width(size)
         .height(size)
-        .style(move |_, _| svg::Style { color: Some(color) })
+        .style(move |theme, _| svg::Style {
+            color: Some(color.resolve(theme)),
+        })
         .into()
 }

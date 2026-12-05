@@ -1,14 +1,14 @@
 use iced::{
-    Element, Fill, Length, Task, Theme, color, mouse,
-    widget::{Space, button, column, container, mouse_area, row, scrollable, text, tooltip},
+    Element, Fill, Length, Task, Theme, mouse,
+    widget::{Space, button, column, container, mouse_area, row, scrollable, tooltip},
     window::{self, Direction},
 };
 
 use super::{
     Message, Page,
     style::{
-        ACCENT, BORDER, FIELD, Icon, MUTED, SIDEBAR, SUCCESS, TEXT, caption, card, heading, icon,
-        quiet, selected, surface,
+        ACCENT, BORDER, CLOSE_HOVER, FIELD, GOLD, Icon, MUTED, SIDEBAR, SUCCESS, TEXT,
+        UI_TEXT_SIZE, caption, card, heading, icon, quiet, selected, surface,
     },
 };
 
@@ -37,7 +37,7 @@ pub(super) fn titlebar(page: Page) -> Element<'static, Message> {
     let brand = row![
         container(icon(Icon::Logo, TEXT, 17))
             .padding(5)
-            .style(|_| surface(FIELD, 6)),
+            .style(|theme| surface(theme, FIELD, 6)),
         heading("oShell", 14),
     ]
     .align_y(iced::Center)
@@ -50,10 +50,10 @@ pub(super) fn titlebar(page: Page) -> Element<'static, Message> {
     let search = button(
         row![
             icon(Icon::Search, MUTED, 15),
-            caption(search_label).width(Fill),
-            container(text(search_shortcut()).size(10).color(MUTED))
-                .padding([3, 5])
-                .style(|_| surface(SIDEBAR, 4)),
+            caption(search_label).size(UI_TEXT_SIZE).width(Fill),
+            container(caption(search_shortcut()))
+                .padding([1, 5])
+                .style(|theme| surface(theme, SIDEBAR, 4)),
         ]
         .align_y(iced::Center)
         .spacing(8),
@@ -72,7 +72,7 @@ pub(super) fn titlebar(page: Page) -> Element<'static, Message> {
     container(
         row![
             drag_region(brand.into()),
-            container(search).style(|_| card(FIELD, 7)),
+            container(search).style(|theme| card(theme, FIELD, 7)),
             row![drag_region(Space::new().into()), controls]
                 .width(Fill)
                 .align_y(iced::Center),
@@ -83,7 +83,7 @@ pub(super) fn titlebar(page: Page) -> Element<'static, Message> {
     .padding([0, 6])
     .height(35)
     .width(Fill)
-    .style(|_| surface(SIDEBAR, 0))
+    .style(|theme| surface(theme, SIDEBAR, 0))
     .into()
 }
 
@@ -116,7 +116,7 @@ fn window_button(
             .style(style),
         container(caption(label))
             .padding(5)
-            .style(|_| card(SIDEBAR, 5)),
+            .style(|theme| card(theme, SIDEBAR, 5)),
         tooltip::Position::Bottom,
     )
     .into()
@@ -125,14 +125,14 @@ fn window_button(
 fn close_button(theme: &Theme, status: button::Status) -> button::Style {
     let style = quiet(theme, status);
     if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-        style.with_background(color!(0x63383a))
+        style.with_background(CLOSE_HOVER.resolve(theme))
     } else {
         style
     }
 }
 
 pub(super) fn navigation(page: Page, expanded: bool) -> Element<'static, Message> {
-    let spacing = if expanded { 3 } else { 2 };
+    let spacing = if expanded { 4 } else { 3 };
     let modules = [
         (
             Icon::Server,
@@ -204,11 +204,11 @@ pub(super) fn navigation(page: Page, expanded: bool) -> Element<'static, Message
             .padding(8)
             .width(if expanded { 219 } else { 51 })
             .height(Fill)
-            .style(|_| surface(SIDEBAR, 0)),
+            .style(|theme| surface(theme, SIDEBAR, 0)),
         container(Space::new())
             .width(1)
             .height(Fill)
-            .style(|_| surface(BORDER, 0)),
+            .style(|theme| surface(theme, BORDER, 0)),
     ]
     .height(Fill)
     .into()
@@ -227,7 +227,7 @@ fn quick_open() -> Element<'static, Message> {
         button(
             row![
                 icon(Icon::Search, MUTED, 16),
-                text("快速打开").size(13).color(MUTED).width(Fill),
+                caption("快速打开").size(UI_TEXT_SIZE).width(Fill),
                 caption(search_shortcut()),
             ]
             .align_y(iced::Center)
@@ -238,7 +238,7 @@ fn quick_open() -> Element<'static, Message> {
         .style(quiet)
         .on_press(Message::FocusSearch),
     )
-    .style(|_| card(FIELD, 7))
+    .style(|theme| card(theme, FIELD, 7))
     .into()
 }
 
@@ -249,15 +249,15 @@ fn navigation_button(
     active: bool,
     expanded: bool,
 ) -> Element<'static, Message> {
-    let mut content = row![icon(glyph, if active { ACCENT } else { MUTED }, 19)]
+    let mut content = row![icon(glyph, if active { ACCENT } else { MUTED }, 22)]
         .height(if expanded { 33 } else { 30 })
         .align_y(iced::Center)
         .spacing(8);
     if expanded {
         content = content.push(if active {
-            heading(label, 13)
+            heading(label, UI_TEXT_SIZE)
         } else {
-            text(label).size(13).color(MUTED)
+            caption(label).size(UI_TEXT_SIZE)
         });
     }
     let entry = button(content)
@@ -266,7 +266,7 @@ fn navigation_button(
         } else {
             Length::Shrink
         })
-        .padding([0, 8])
+        .padding([0, if expanded { 8 } else { 6 }])
         .style(move |theme, status| {
             if active {
                 selected(theme, status)
@@ -284,34 +284,59 @@ fn navigation_button(
         entry,
         container(caption(label))
             .padding(6)
-            .style(|_| card(SIDEBAR, 5)),
+            .style(|theme| card(theme, SIDEBAR, 5)),
         tooltip::Position::Right,
     )
     .into()
 }
 
-pub(super) fn footer(hosts: (usize, usize), sessions: usize) -> Element<'static, Message> {
+pub(super) fn footer(
+    hosts: (usize, usize),
+    sessions: usize,
+    light: bool,
+) -> Element<'static, Message> {
     let (total, online) = hosts;
     container(
         row![
             container(Space::new())
                 .width(6)
                 .height(6)
-                .style(|_| surface(SUCCESS, 4)),
+                .style(|theme| surface(theme, SUCCESS, 4)),
             caption(format!("本地主机库 · {total} 台主机 · {online} 台在线")),
             container(Space::new())
                 .width(1)
                 .height(12)
-                .style(|_| surface(BORDER, 0)),
+                .style(|theme| surface(theme, BORDER, 0)),
             icon(Icon::Terminal, MUTED, 14),
             caption(format!("{sessions} 个会话")),
+            Space::new().width(Fill),
+            theme_button(light),
         ]
         .spacing(8)
         .align_y(iced::Center),
     )
-    .padding([7, 10])
+    .padding([2, 10])
     .width(Fill)
-    .style(|_| surface(SIDEBAR, 0))
+    .style(|theme| surface(theme, SIDEBAR, 0))
+    .into()
+}
+
+fn theme_button(light: bool) -> Element<'static, Message> {
+    let (glyph, color, label) = if light {
+        (Icon::BulbLit, GOLD, "切换到深色模式")
+    } else {
+        (Icon::Bulb, MUTED, "切换到浅色模式")
+    };
+    tooltip(
+        button(icon(glyph, color, 22))
+            .padding([3, 6])
+            .style(quiet)
+            .on_press(Message::ToggleTheme),
+        container(caption(label))
+            .padding(6)
+            .style(|theme| card(theme, SIDEBAR, 5)),
+        tooltip::Position::Top,
+    )
     .into()
 }
 
@@ -347,7 +372,7 @@ pub(super) fn resizable(content: Element<'_, Message>) -> Element<'_, Message> {
     ])
     .width(Fill)
     .height(Fill)
-    .style(|_| surface(SIDEBAR, 0))
+    .style(|theme| surface(theme, SIDEBAR, 0))
     .into()
 }
 

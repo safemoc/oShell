@@ -17,12 +17,13 @@ use crate::{
     settings::{self, Settings},
 };
 use chrome::WindowAction;
-use style::{RED, SIDEBAR, quiet, selected};
+use style::{RED, SIDEBAR, SMALL_TEXT_SIZE, quiet, selected};
 use terminal::SshSession;
 
 pub(crate) fn run() -> iced::Result {
     iced::application(Desktop::new, Desktop::update, Desktop::view)
         .title("oShell")
+        .default_font(style::UI_FONT)
         .theme(|desktop: &Desktop| desktop.theme.clone())
         .subscription(Desktop::subscription)
         .window(iced::window::Settings {
@@ -78,6 +79,7 @@ enum Message {
     FocusSearch,
     Escape,
     ToggleNavigation,
+    ToggleTheme,
     ToggleMonitor,
     DismissTerminalError,
 }
@@ -85,7 +87,7 @@ enum Message {
 impl Desktop {
     fn new() -> Self {
         Self {
-            theme: style::theme(),
+            theme: style::theme(false),
             hosts: Library::new(),
             terminals: Vec::new(),
             settings: Settings::default(),
@@ -177,6 +179,15 @@ impl Desktop {
                 self.settings.update(settings::Message::Back)
             }
             Message::ToggleNavigation => self.navigation_expanded = !self.navigation_expanded,
+            Message::ToggleTheme => {
+                let light = !style::is_light(&self.theme);
+                self.theme = style::theme(light);
+                for session in &mut self.terminals {
+                    session.terminal.handle(Command::ChangeTheme(Box::new(
+                        terminal::color_palette(light),
+                    )));
+                }
+            }
             Message::ToggleMonitor => self.monitor_visible = !self.monitor_visible,
             Message::DismissTerminalError => self.terminal_error = None,
             Message::Escape => {}
@@ -230,11 +241,16 @@ impl Desktop {
 
     fn add_terminal(
         &mut self,
-        terminal: Terminal,
+        mut terminal: Terminal,
         title: String,
         ssh: Option<SshSession>,
     ) -> Task<Message> {
         let id = terminal.id;
+        if style::is_light(&self.theme) {
+            terminal.handle(Command::ChangeTheme(Box::new(terminal::color_palette(
+                true,
+            ))));
+        }
         self.next_id += 1;
         self.terminal_error = None;
         self.terminals.push(Session {
@@ -341,8 +357,8 @@ impl Desktop {
             layout = layout.push(
                 container(
                     row![
-                        text(error).color(RED).size(13).width(Fill),
-                        button(text("关闭").size(12))
+                        text(error).style(RED.text_style()).size(13).width(Fill),
+                        button(text("关闭").size(SMALL_TEXT_SIZE))
                             .style(button::text)
                             .on_press(Message::DismissTerminalError),
                     ]
@@ -351,7 +367,7 @@ impl Desktop {
                 )
                 .width(Fill)
                 .padding([5, 16])
-                .style(|_| container::Style::default().background(SIDEBAR)),
+                .style(|theme| style::surface(theme, SIDEBAR, 0)),
             );
         }
         let page = match self.page {
@@ -379,7 +395,11 @@ impl Desktop {
                     ]
                     .height(Fill),
                 )
-                .push(chrome::footer(self.hosts.counts(), self.terminals.len()))
+                .push(chrome::footer(
+                    self.hosts.counts(),
+                    self.terminals.len(),
+                    style::is_light(&self.theme),
+                ))
                 .into(),
         );
         if let Some(prompt) = &self.ssh_prompt {
@@ -411,8 +431,8 @@ impl Desktop {
             .push(
                 container(
                     row![
-                        text(&session.title).size(12).width(Fill),
-                        button(text("监控").size(12))
+                        text(&session.title).size(SMALL_TEXT_SIZE).width(Fill),
+                        button(text("监控").size(SMALL_TEXT_SIZE))
                             .style(button::text)
                             .on_press(Message::ToggleMonitor),
                     ]
@@ -441,7 +461,7 @@ impl Desktop {
                 }
                 tabs.push(
                     row![
-                        button(text(label).size(12))
+                        button(text(label).size(SMALL_TEXT_SIZE))
                             .style(style)
                             .on_press(Message::SelectTerminal(id)),
                         button("×")
@@ -460,7 +480,7 @@ impl Desktop {
                 .width(Fill),
         )
         .padding([5, 8])
-        .style(|_| container::Style::default().background(SIDEBAR))
+        .style(|theme| style::surface(theme, SIDEBAR, 0))
         .into()
     }
 

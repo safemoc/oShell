@@ -4,8 +4,8 @@ use iced::{
 };
 
 use crate::desktop::style::{
-    ACCENT, ACCENT_SURFACE, BORDER, CANVAS, FIELD, Icon, MUTED, PANEL, SIDEBAR, TEXT, caption,
-    card, heading, icon, input, quiet, secondary, selected, surface,
+    ACCENT, ACCENT_SURFACE, BORDER, CANVAS, FIELD, Icon, MUTED, PANEL, SIDEBAR, TEXT, UI_TEXT_SIZE,
+    caption, card, heading, icon, input, quiet, secondary, selected, surface,
 };
 
 const SEARCH_ID: &str = "settings-search";
@@ -147,7 +147,7 @@ impl Settings {
             button(
                 row![
                     icon(section.glyph(), if active { ACCENT } else { MUTED }, 16),
-                    text(section.name()).size(13).width(Fill),
+                    text(section.name()).size(UI_TEXT_SIZE).width(Fill),
                 ]
                 .align_y(iced::Center)
                 .spacing(9),
@@ -166,7 +166,7 @@ impl Settings {
                     .id(SEARCH_ID)
                     .on_input(Message::Search)
                     .padding([8, 10])
-                    .size(13)
+                    .size(UI_TEXT_SIZE)
                     .style(input),
                 scrollable(navigation).height(Fill),
             ]
@@ -175,7 +175,7 @@ impl Settings {
         .padding([19, 12])
         .width(204)
         .height(Fill)
-        .style(|_| card(SIDEBAR, 0))
+        .style(|theme| card(theme, SIDEBAR, 0))
         .into()
     }
 
@@ -199,7 +199,7 @@ impl Settings {
             row![
                 container(icon(glyph, ACCENT, 23))
                     .padding(11)
-                    .style(|_| surface(ACCENT_SURFACE, 9)),
+                    .style(|theme| surface(theme, ACCENT_SURFACE, 9)),
                 column![heading(title, 26)]
                     .extend(subtitle.map(Into::into))
                     .spacing(4),
@@ -225,7 +225,7 @@ impl Settings {
                 )
                 .padding(17)
                 .width(Fill)
-                .style(|_| card(PANEL, 9)),
+                .style(|theme| card(theme, PANEL, 9)),
             );
         } else if self.section == Section::Basic {
             for &(group, entries) in BASIC_GROUPS {
@@ -245,7 +245,7 @@ impl Settings {
         )
         .width(Fill)
         .height(Fill)
-        .style(|_| surface(CANVAS, 0))
+        .style(|theme| surface(theme, CANVAS, 0))
         .into()
     }
 }
@@ -301,8 +301,8 @@ fn option_panel(
             let contents = if index == 0 {
                 contents
             } else {
-                contents.push(rule::horizontal(1).style(|_| rule::Style {
-                    color: BORDER,
+                contents.push(rule::horizontal(1).style(|theme| rule::Style {
+                    color: BORDER.resolve(theme),
                     radius: 0.0.into(),
                     fill_mode: rule::FillMode::Full,
                     snap: true,
@@ -313,14 +313,17 @@ fn option_panel(
     container(contents)
         .width(Fill)
         .padding(1)
-        .style(|_| card(PANEL, 9))
+        .style(|theme| card(theme, PANEL, 9))
         .into()
 }
 
 fn option_row(label: &'static str, message: Message) -> Element<'static, Message> {
     button(
         row![
-            text(label).size(13).color(TEXT).width(Fill),
+            text(label)
+                .size(UI_TEXT_SIZE)
+                .style(TEXT.text_style())
+                .width(Fill),
             icon(Icon::Chevron, MUTED, 15)
         ]
         .spacing(9)
@@ -341,7 +344,7 @@ fn empty_panel(label: &'static str) -> Element<'static, Message> {
     )
     .padding(14)
     .width(Fill)
-    .style(|_| card(FIELD, 9))
+    .style(|theme| card(theme, FIELD, 9))
     .into()
 }
 

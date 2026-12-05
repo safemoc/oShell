@@ -38,14 +38,14 @@ impl Pending {
                             text(fingerprint)
                                 .font(iced::Font::MONOSPACE)
                                 .size(13)
-                                .color(ACCENT)
+                                .style(ACCENT.text_style())
                                 .wrapping(text::Wrapping::WordOrGlyph)
                         ]
                         .spacing(6)
                     )
                     .padding(11)
                     .width(Fill)
-                    .style(|_| card(FIELD, 7)),
+                    .style(|theme| card(theme, FIELD, 7)),
                 ]
                 .spacing(13),
             ),
@@ -84,12 +84,12 @@ impl Pending {
             .padding(19)
             .width(Fill)
             .max_width(490)
-            .style(|_| card(PANEL, 11));
+            .style(|theme| card(theme, PANEL, 11));
         opaque(
             container(panel)
                 .center(Fill)
                 .padding(16)
-                .style(|_| surface(SCRIM, 0)),
+                .style(|theme| surface(theme, SCRIM, 0)),
         )
     }
 }
