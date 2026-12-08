@@ -238,14 +238,7 @@ impl Desktop {
             Page::Plugins => plugins::view(),
             Page::Tasks => tasks::view(),
         };
-        let mut body = column![].width(Fill).height(Fill);
-        if self.terminals.count() != 0 {
-            body = body.push(
-                self.terminals
-                    .tabs(self.page.terminal())
-                    .map(Message::Terminal),
-            );
-        }
+        let body = column![page].width(Fill).height(Fill);
         let shell = chrome::resizable(
             layout
                 .push(
@@ -255,7 +248,7 @@ impl Desktop {
                             self.navigation.value(),
                             self.navigation.interpolate(0.0, 1.0, self.navigation_frame),
                         ),
-                        body.push(page),
+                        body,
                     ]
                     .height(Fill),
                 )

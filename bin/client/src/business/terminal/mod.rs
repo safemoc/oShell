@@ -34,7 +34,6 @@ struct Session {
 
 #[derive(Debug, Clone)]
 pub(crate) enum Message {
-    #[allow(dead_code, reason = "Retain local shell support without a desktop navigation entry")]
     Open,
     Select(u64),
     Close(u64),
@@ -354,12 +353,13 @@ impl Terminals {
                 .push(
                     container(
                         row![
-                            ui_text(&session.title).width(Fill),
+                            self.tabs(id),
                             button(ui_text("监控"))
                                 .style(button::text)
                                 .on_press(Message::ToggleMonitor),
                         ]
-                        .align_y(iced::Center),
+                        .align_y(iced::Center)
+                        .spacing(8),
                     )
                     .padding([2, 12]),
                 )
@@ -368,13 +368,13 @@ impl Terminals {
         )
     }
 
-    pub(crate) fn tabs(&self, active: Option<u64>) -> Element<'_, Message> {
+    fn tabs(&self, active: u64) -> Element<'_, Message> {
         let items = self
             .sessions
             .iter()
             .fold(row![].spacing(6), |tabs, session| {
                 let id = session.terminal.id;
-                let style = if active == Some(id) { selected } else { quiet };
+                let style = if id == active { selected } else { quiet };
                 let mut label = session.title.chars().take(24).collect::<String>();
                 if session.title.chars().count() > 24 {
                     label.push('…');
@@ -392,16 +392,12 @@ impl Terminals {
                     .align_y(iced::Center),
                 )
             });
-        container(
-            scrollable(items)
-                .direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::new().width(3).scroller_width(3),
-                ))
-                .width(Fill),
-        )
-        .padding([5, 8])
-        .style(|theme| style::surface(theme, SIDEBAR, 0))
-        .into()
+        scrollable(items)
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(3).scroller_width(3),
+            ))
+            .width(Fill)
+            .into()
     }
 
     fn terminal_view<'a>(&self, terminal: &'a Terminal) -> Element<'a, Message> {

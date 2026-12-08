@@ -146,6 +146,13 @@ pub(super) fn navigation(page: Page, expanded: bool, progress: f32) -> Element<'
     };
     let modules = column![
         page_button(Icon::Server, "主机库", Page::Hosts),
+        navigation_button(
+            Icon::Terminal,
+            "终端工作区",
+            Message::Terminal(crate::business::terminal::Message::Open),
+            matches!(page, Page::Terminal(_)),
+            progress,
+        ),
         page_button(Icon::Folder, "文件管理", Page::Files),
         page_button(Icon::Code, "命令库", Page::CommandTemplates),
         page_button(Icon::Notebook, "笔记", Page::Notes),

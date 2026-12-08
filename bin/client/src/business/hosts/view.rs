@@ -17,7 +17,7 @@ use crate::{
     style::{
         ACCENT, ACCENT_SURFACE, BORDER, CANVAS, FIELD, GOLD, Icon, MUTED, ON_PRIMARY, PANEL, RED,
         SCRIM, SIDEBAR, SUCCESS, TEXT, UiColor, caption, card, heading, icon, input, line_height,
-        primary, quiet, secondary, selected, surface, ui_input, ui_text,
+        primary, quiet, secondary, section_heading, selected, surface, ui_input, ui_text,
     },
     system::{credentials::Secret, ssh::Auth},
 };
@@ -94,15 +94,15 @@ impl Library {
             .filter(|host| host.status == Status::Offline)
             .count();
         let library = column![
-            container(heading("主机库").style(MUTED.text_style())).padding([3, 8]),
+            container(section_heading("主机库")).padding([5, 10]),
             self.scope_row(Icon::Server, "全部主机", all.len(), Some(Scope::All)),
             self.scope_row(Icon::Star, "收藏", 0, None),
             self.scope_row(Icon::Clock, "最近使用", 0, None),
             self.scope_row(Icon::Offline, "离线", offline, None),
         ]
-        .spacing(1);
+        .spacing(3);
         let mut groups =
-            column![section_title("分组", Category::Group, self.store.is_some())].spacing(1);
+            column![section_title("分组", Category::Group, self.store.is_some())].spacing(3);
         let ungrouped = Group::ungrouped();
         for (group, depth) in self
             .inventory
@@ -121,7 +121,7 @@ impl Library {
             groups = groups.push(self.group_row(group, depth));
         }
         let mut tags =
-            column![section_title("标签", Category::Tag, self.store.is_some())].spacing(1);
+            column![section_title("标签", Category::Tag, self.store.is_some())].spacing(3);
         for tag in &self.inventory.tags {
             let count = all.iter().filter(|host| host.tags.contains(tag)).count();
             tags = tags.push(self.scope_row(Icon::Tag, tag, count, Some(Scope::Tag(tag.clone()))));
@@ -155,7 +155,7 @@ impl Library {
     ) -> View<'a> {
         let content = row![
             icon(glyph, ACCENT, 15),
-            heading(label)
+            caption(label)
                 .width(Fill)
                 .wrapping(text::Wrapping::WordOrGlyph),
             caption(count.to_string()),
@@ -164,7 +164,7 @@ impl Library {
         .align_y(iced::Center);
         let active = scope.as_ref() == Some(&self.scope);
         button(content)
-            .padding([5, 8])
+            .padding([8, 11])
             .width(Fill)
             .style(if active { selected } else { quiet })
             .on_press(Message(scope.map_or(Event::Noop, Event::Select)))
@@ -205,7 +205,7 @@ impl Library {
                 button(
                     row![
                         container(dot(group_color(group.color))).center_x(15),
-                        heading(group.name.clone())
+                        caption(group.name.clone())
                             .width(Fill)
                             .wrapping(text::Wrapping::WordOrGlyph),
                         caption(total.to_string()),
@@ -214,7 +214,7 @@ impl Library {
                     .spacing(8),
                 )
                 .width(Fill)
-                .padding([5, 8])
+                .padding([8, 11])
                 .style(if active { selected } else { quiet })
                 .on_press(Message(Event::Select(Scope::Group(group.clone())))),
             )
@@ -1276,7 +1276,7 @@ fn control_icon(glyph: Icon, label: &'static str, action: Event, active: bool) -
 
 fn section_title(label: &'static str, kind: Category, enabled: bool) -> View<'static> {
     let mut title = row![
-        heading(label).style(MUTED.text_style()).width(Fill),
+        section_heading(label).width(Fill),
         button(icon(Icon::Plus, MUTED, 14))
             .style(quiet)
             .padding(5)
@@ -1287,7 +1287,7 @@ fn section_title(label: &'static str, kind: Category, enabled: bool) -> View<'st
             }))
     ]
     .align_y(iced::Center)
-    .padding([0, 7]);
+    .padding([2, 9]);
     if matches!(kind, Category::Group) {
         title = title.push(control_icon(Icon::Sliders, "分组管理", Event::Noop, false));
     }

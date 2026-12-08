@@ -124,6 +124,15 @@ pub(crate) fn heading<'a>(value: impl text::IntoFragment<'a>) -> text::Text<'a> 
         .style(TEXT.text_style())
 }
 
+pub(crate) fn section_heading<'a>(value: impl text::IntoFragment<'a>) -> text::Text<'a> {
+    heading(value)
+        .font(Font {
+            weight: font::Weight::Bold,
+            ..config::typography().font()
+        })
+        .style(MUTED.text_style())
+}
+
 pub(crate) fn caption<'a>(value: impl text::IntoFragment<'a>) -> text::Text<'a> {
     ui_text(value).style(MUTED.text_style())
 }
