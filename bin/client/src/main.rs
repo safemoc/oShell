@@ -1,11 +1,12 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod business;
 mod desktop;
-mod hosts;
-mod settings;
+mod style;
+mod system;
 
 fn main() -> iced::Result {
-    if let Some(result) = desktop::askpass::helper() {
+    if let Some(result) = system::ssh::helper() {
         return match result {
             Ok(()) => Ok(()),
             Err(_) => std::process::exit(1),

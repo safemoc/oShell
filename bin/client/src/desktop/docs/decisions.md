@@ -16,3 +16,5 @@
 参考 [iced_term 依赖清单](https://docs.rs/crate/iced_term/0.8.0/source/Cargo.toml)、[cargo-packager 使用说明](https://docs.crabnebula.dev/packager/)。
 
 SSH 主机校验继续由 OpenSSH 完成。应用使用 `StrictHostKeyChecking=ask` 让新指纹经用户选择，已知主机指纹变更保持拒绝。应用弹窗使用 askpass 通道，密码和指纹确认不经终端文本输入。
+
+客户端按桌面层、业务层和系统层组织。桌面层负责窗口与导航，业务层负责交互和用例，系统层提供本地数据、系统凭据、OpenSSH 和 PTY。共用界面样式放在源码根目录，供桌面和业务页面调用。

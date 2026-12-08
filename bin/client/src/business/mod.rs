@@ -1,0 +1,12 @@
+pub(crate) mod ai;
+pub(crate) mod command_templates;
+pub(crate) mod files;
+pub(crate) mod hosts;
+pub(crate) mod notes;
+pub(crate) mod plugins;
+pub(crate) mod search;
+pub(crate) mod settings;
+pub(crate) mod sql;
+pub(crate) mod sync;
+pub(crate) mod tasks;
+pub(crate) mod terminal;

@@ -2,29 +2,29 @@
 
 ## 模块结构
 
-`bin/client/src/main.rs` 启动 Iced。同一源码目录下的 `desktop/mod.rs` 管理窗口布局、面板和终端标签，`desktop/terminal.rs` 负责创建本地 Shell 和系统 OpenSSH 的 PTY 并适配 `iced_term`。每个标签有独立的终端对象，使用单调递增的 ID 路由消息。切换标签时只绘制当前终端，后台标签仍接收 PTY 事件。
+`bin/client/src/main.rs` 启动桌面应用。`desktop/mod.rs` 管理窗口布局、主题和当前页面，通过业务模块组装主机库、设置和终端工作区。`business/terminal` 管理终端标签和 SSH 认证弹窗，并通过系统层打开会话。
 
 ```mermaid
 flowchart TB
-    Window["Iced 窗口"] --> Sidebar["主机库与监控面板"]
-    Window --> Tabs["会话标签状态"]
-    Tabs --> Active["当前终端视图"]
-    Tabs --> Events["所有会话的事件订阅"]
-    Active <--> Backend["iced_term / Alacritty"]
-    Backend --> Events
-    Backend <--> PTY["Shell / SSH PTY"]
+    Main["main · 程序入口"] --> Window["desktop · Iced 窗口及导航"]
+    Window --> Hosts["business/hosts · 主机库"]
+    Window --> Settings["business/settings · 设置"]
+    Window --> Terminal["business/terminal · 终端标签"]
+    Hosts --> Storage["system/storage · SQLite"]
+    Terminal --> SSH["system/ssh · OpenSSH"]
+    Terminal --> PTY["system/terminal · PTY"]
 ```
 
 初始窗口显示主机库。点击本地终端或 SSH 连接时打开对应 PTY。关闭标签或收到退出事件时，移除对应终端并交由 PTY 后端释放资源。关闭当前标签时优先选中右侧标签，其次选中左侧标签。测试连接结束或 SSH 登录失败时回到主机库。
 
 终端视图按会话 ID 监听显示事件。新建或切回标签时，用实际工作区尺寸同步对应 PTY。窗口和面板的尺寸变化也会同步到当前终端。
 
-主机库由独立 `hosts` 模块负责。SSH 会话建立期间读取本次客户端诊断，获取认证结果后交由主机库记录。
+主机库发起连接时，桌面将连接请求交给终端业务。终端业务读取认证结果并交由主机库记录。桌面根据终端业务返回的导航操作选择会话或主机库页面。
 
-`chrome.rs` 渲染应用内标题栏、窗口按钮和工作区导航，用 Iced 窗口任务响应操作。标题栏采用无装饰窗口，按钮和拖动区域将操作交给 Iced。设置页与主机库、终端页共用外层布局，切换页面时后台会话继续接收 PTY 事件。`style.rs` 提供这些页面共用的配色和图标。
+`chrome.rs` 渲染应用内标题栏、窗口按钮和工作区导航，用 Iced 窗口任务响应操作。标题栏采用无装饰窗口，按钮和拖动区域将操作交给 Iced。设置页与主机库、终端页共用外层布局，切换页面时后台会话继续接收 PTY 事件。源码根目录的 `style.rs` 提供各页面共用的配色和图标。
 
 工作区导航位于窗口左侧。`Desktop` 管理当前窗口中的展开状态，`chrome.rs` 用同一组导航项渲染折叠图标和展开后的图标与文字。空间不足时主导航可滚动，运行任务、设置和侧边栏开关固定在底部。
 
-`Desktop` 管理当前窗口的 Iced 主题。状态栏灯泡切换深浅配色，`style.rs` 按所选主题解析桌面、主机库和设置共享的颜色。通过 `iced_term` 的主题指令同步更新现有终端的显示配色和缓存。
+`Desktop` 管理当前窗口的 Iced 主题。状态栏灯泡切换深浅配色，`style.rs` 按所选主题解析桌面、主机库和设置共享的颜色。终端业务同步更新现有终端的显示配色。
 
-OpenSSH askpass 调用应用的辅助入口，使用带随机令牌的本机回环连接与 SSH 会话通信。桌面收到首次主机指纹时弹窗确认，用户信任后交回该指纹，由 OpenSSH 写入已知主机。拒绝即取消当前尝试，原有主机状态保留。
+OpenSSH 会通过同一程序的 `system/ssh` 辅助入口请求认证输入。桌面负责在当前页面之上展示终端业务的认证弹窗。

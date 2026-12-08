@@ -6,28 +6,39 @@ oShell 是一个本地优先的运维工作空间，包含桌面端和可选部�
 
 ```text
 bin/
-  client/                  # 桌面二进制 oshell
+  client/                  # 桌面二进制 oshell-client
     src/
-      desktop/              # 窗口、导航、终端标签与 SSH
-      hosts/                # 主机库、本地 SQLite 与凭据引用
-      settings/             # 设置页
-      mcp/                  # 本机 MCP 接入设计
+      main.rs              # 程序入口
+      desktop/             # 窗口、导航和页面组装
+      business/
+        hosts/             # 主机库和连接请求
+        terminal/          # 终端标签、交互和 SSH 认证弹窗
+        settings/          # 设置页
+        files/             # 文件管理入口
+        command_templates/ # 命令模板入口
+        notes/             # 笔记随记入口
+        sql/               # SQL 管理入口
+        ai/                # AI 助手入口
+        plugins/           # 插件入口
+        search/            # 全局搜索入口
+        tasks/             # 运行任务入口
+        sync/              # 同步客户端入口
+      system/
+        storage/           # 应用数据目录、SQLite 和主机库持久化
+        credentials/       # 系统凭据库
+        ssh/               # OpenSSH 和 askpass
+        terminal/          # 本地 Shell 与 SSH 共用的 PTY
+        transfer/          # 文件访问与传输入口
+        database/          # 外部数据库连接入口
+      style.rs             # 桌面层和各业务页面共用的样式
   server/                   # 独立服务端二进制 oshell-server
     src/
-      mcp/                  # 服务端 MCP 接入设计
       sync/                 # 接收变更、合并与增量拉取设计
 ```
 
-桌面 MCP 面向本机客户端，后续可在离线时访问授权的本地资源。服务端 MCP 面向获授权的外部客户端，访问服务器上的工作空间资源。服务端同步和 MCP 分别提供接口。当前已建立两端的模块位置，MCP 和同步的功能实现待接入。
+服务端已预留同步模块，负责接收变更、合并与增量拉取。同步功能待接入。
 
-后续在 `bin/client/src/` 下按功能添加桌面模块。
-
-| 模块 | 计划目录 |
-| --- | --- |
-| 文件管理、命令模板、笔记 | `files/`、`command_templates/`、`notes/` |
-| SQL 管理、AI 助手、插件 | `sql/`、`ai/`、`plugins/` |
-| 全局搜索、运行任务 | `search/`、`tasks/` |
-| 同步客户端 | `sync/` |
+客户端的调用方向是桌面层 → 业务层 → 系统层。业务层通过系统层访问本地存储、凭据和连接。树中标注为「入口」的客户端目录已注册 Rust 模块，功能实现待接入。
 
 ## 运行
 
@@ -52,7 +63,7 @@ cargo run --locked
 
 ```sh
 cargo install cargo-packager --version 0.11.8 --locked
-cargo build --release --locked -p oshell
+cargo build --release --locked -p oshell-client
 ```
 
 | 构建系统 | 打包命令 | 安装包 |
@@ -65,9 +76,10 @@ cargo build --release --locked -p oshell
 
 ## 开发文档
 
-- [桌面框架和终端](bin/client/src/desktop/docs/)
-- [主机库](bin/client/src/hosts/docs/)
-- [设置](bin/client/src/settings/docs/)
-- [桌面 MCP](bin/client/src/mcp/docs/)
-- [服务端 MCP](bin/server/src/mcp/docs/)
+- [桌面框架](bin/client/src/desktop/docs/)
+- [客户端业务层](bin/client/src/business/docs/)
+- [主机库](bin/client/src/business/hosts/docs/)
+- [终端业务](bin/client/src/business/terminal/docs/)
+- [设置](bin/client/src/business/settings/docs/)
+- [客户端系统层](bin/client/src/system/docs/)
 - [服务端同步](bin/server/src/sync/docs/)

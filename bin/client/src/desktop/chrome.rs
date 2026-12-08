@@ -143,7 +143,7 @@ pub(super) fn navigation(page: Page, expanded: bool) -> Element<'static, Message
         (
             Icon::Terminal,
             "终端工作区",
-            Some(Message::OpenTerminal),
+            Some(Message::Terminal(crate::business::terminal::Message::Open)),
             matches!(page, Page::Terminal(_)),
         ),
         (Icon::Folder, "文件管理", None, false),

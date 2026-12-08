@@ -1,0 +1,363 @@
+use iced::{
+    Element, Fill, Task,
+    widget::{button, column, container, operation, row, rule, scrollable, text, text_input},
+};
+
+use crate::style::{
+    ACCENT, ACCENT_SURFACE, BORDER, CANVAS, FIELD, Icon, MUTED, PANEL, SIDEBAR, TEXT, UI_TEXT_SIZE,
+    caption, card, heading, icon, input, quiet, secondary, selected, surface,
+};
+
+const SEARCH_ID: &str = "settings-search";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Section {
+    #[default]
+    Basic,
+    Terminal,
+    Shortcuts,
+    Security,
+    Account,
+    Sync,
+    About,
+}
+
+impl Section {
+    const ALL: [Self; 7] = [
+        Self::Basic,
+        Self::Terminal,
+        Self::Shortcuts,
+        Self::Security,
+        Self::Account,
+        Self::Sync,
+        Self::About,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Basic => "基础",
+            Self::Terminal => "终端",
+            Self::Shortcuts => "快捷键",
+            Self::Security => "安全",
+            Self::Account => "账号",
+            Self::Sync => "云同步",
+            Self::About => "关于",
+        }
+    }
+
+    fn glyph(self) -> Icon {
+        match self {
+            Self::Basic => Icon::Sliders,
+            Self::Terminal => Icon::Terminal,
+            Self::Shortcuts => Icon::Keyboard,
+            Self::Security => Icon::Shield,
+            Self::Account => Icon::Account,
+            Self::Sync => Icon::Cloud,
+            Self::About => Icon::Info,
+        }
+    }
+
+    fn matches(self, query: &str) -> bool {
+        let alias = match self {
+            Self::Basic => "常规 外观 general appearance",
+            Self::Terminal => "ssh shell terminal",
+            Self::Shortcuts => "快捷 shortcut hotkey keyboard",
+            Self::Security => "ssh 安全密钥 security",
+            Self::Account => "账户 account",
+            Self::Sync => "同步 sync",
+            Self::About => "版本 about version",
+        };
+        self.name().contains(query) || alias.contains(query)
+    }
+}
+
+const BASIC_GROUPS: &[(&str, &[&str])] = &[
+    ("主题与语言", &["应用主题", "主题工坊", "界面语言"]),
+    (
+        "启动与功能入口",
+        &["开机启动", "启动后收起到托盘", "GPU 硬件加速", "笔记入口"],
+    ),
+    (
+        "字体与配置",
+        &["软件字体", "编辑器字体", "导入配置文件", "导出配置文件"],
+    ),
+    (
+        "自定义背景",
+        &[
+            "背景媒体",
+            "背景不透明度",
+            "内容底色不透明度",
+            "填充方式",
+            "背景位置",
+        ],
+    ),
+    ("恢复默认", &["恢复应用设置"]),
+];
+
+#[derive(Debug, Clone)]
+pub(crate) enum Message {
+    Section(Section),
+    Search(String),
+    Open(&'static str),
+    Back,
+}
+
+#[derive(Default)]
+pub(crate) struct Settings {
+    section: Section,
+    search: String,
+    entry: Option<&'static str>,
+}
+
+impl Settings {
+    pub(crate) fn update(&mut self, message: Message) {
+        match message {
+            Message::Section(section) => {
+                self.section = section;
+                self.search.clear();
+                self.entry = None;
+            }
+            Message::Search(query) => {
+                self.search = query;
+                self.entry = None;
+            }
+            Message::Open(entry) => {
+                self.section = Section::Basic;
+                self.search.clear();
+                self.entry = Some(entry);
+            }
+            Message::Back => self.entry = None,
+        }
+    }
+
+    pub(crate) fn focus_search(&self) -> Task<Message> {
+        operation::focus(iced::widget::Id::new(SEARCH_ID))
+    }
+
+    pub(crate) fn view(&self) -> Element<'_, Message> {
+        row![self.sidebar(), self.workspace()]
+            .height(Fill)
+            .width(Fill)
+            .into()
+    }
+
+    fn sidebar(&self) -> Element<'_, Message> {
+        let navigation = column(Section::ALL.map(|section| {
+            let active = self.section == section && self.search.trim().is_empty();
+            button(
+                row![
+                    icon(section.glyph(), if active { ACCENT } else { MUTED }, 16),
+                    text(section.name()).size(UI_TEXT_SIZE).width(Fill),
+                ]
+                .align_y(iced::Center)
+                .spacing(9),
+            )
+            .on_press(Message::Section(section))
+            .style(if active { selected } else { quiet })
+            .width(Fill)
+            .padding([7, 10])
+            .into()
+        }))
+        .spacing(2);
+        container(
+            column![
+                container(heading("设置", 18)).padding([0, 7]),
+                text_input("搜索设置", &self.search)
+                    .id(SEARCH_ID)
+                    .on_input(Message::Search)
+                    .padding([8, 10])
+                    .size(UI_TEXT_SIZE)
+                    .style(input),
+                scrollable(navigation).height(Fill),
+            ]
+            .spacing(14),
+        )
+        .padding([19, 12])
+        .width(204)
+        .height(Fill)
+        .style(|theme| card(theme, SIDEBAR, 0))
+        .into()
+    }
+
+    fn workspace(&self) -> Element<'_, Message> {
+        let query = self.search.trim().to_lowercase();
+        let title = if !query.is_empty() {
+            "搜索设置".to_owned()
+        } else if self.section == Section::About {
+            "关于 oShell".to_owned()
+        } else {
+            format!("{}设置", self.section.name())
+        };
+        let glyph = if query.is_empty() {
+            self.section.glyph()
+        } else {
+            Icon::Search
+        };
+        let subtitle = (self.section == Section::Basic && query.is_empty() && self.entry.is_none())
+            .then(|| caption("外观、启动方式及本地配置"));
+        let mut content = column![
+            row![
+                container(icon(glyph, ACCENT, 23))
+                    .padding(11)
+                    .style(|theme| surface(theme, ACCENT_SURFACE, 9)),
+                column![heading(title, 26)]
+                    .extend(subtitle.map(Into::into))
+                    .spacing(4),
+            ]
+            .spacing(12)
+            .align_y(iced::Center)
+        ]
+        .spacing(19);
+        if !query.is_empty() {
+            content = content.push(search_results(&query));
+        } else if let Some(entry) = self.entry {
+            content = content.push(
+                container(
+                    column![
+                        heading(entry, 19),
+                        caption("此选项待接入。"),
+                        button(text("返回基础设置").size(13))
+                            .padding([7, 10])
+                            .style(secondary)
+                            .on_press(Message::Back),
+                    ]
+                    .spacing(14),
+                )
+                .padding(17)
+                .width(Fill)
+                .style(|theme| card(theme, PANEL, 9)),
+            );
+        } else if self.section == Section::Basic {
+            for &(group, entries) in BASIC_GROUPS {
+                content = content.push(option_group(group, entries));
+            }
+        } else {
+            content = content.push(empty_panel("此分类的选项待接入。"));
+        }
+        container(
+            scrollable(
+                container(content)
+                    .padding([23, 26])
+                    .max_width(1160)
+                    .width(Fill),
+            )
+            .height(Fill),
+        )
+        .width(Fill)
+        .height(Fill)
+        .style(|theme| surface(theme, CANVAS, 0))
+        .into()
+    }
+}
+
+fn matched_entries(query: &str) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
+    BASIC_GROUPS.iter().flat_map(move |&(group, entries)| {
+        entries
+            .iter()
+            .copied()
+            .filter(move |entry| group.contains(query) || entry.to_lowercase().contains(query))
+            .map(move |entry| (group, entry))
+    })
+}
+
+fn search_results(query: &str) -> Element<'static, Message> {
+    let mut results = Section::ALL
+        .into_iter()
+        .filter(|section| section.matches(query))
+        .map(|section| option_row(section.name(), Message::Section(section)))
+        .chain(matched_entries(query).map(|(_, entry)| option_row(entry, Message::Open(entry))))
+        .peekable();
+    if results.peek().is_none() {
+        empty_panel("没有找到匹配的设置。")
+    } else {
+        option_panel(results)
+    }
+}
+
+fn option_group(
+    group: &'static str,
+    entries: &'static [&'static str],
+) -> Element<'static, Message> {
+    column![
+        caption(group),
+        option_panel(
+            entries
+                .iter()
+                .map(|&entry| option_row(entry, Message::Open(entry)))
+        )
+    ]
+    .spacing(8)
+    .width(Fill)
+    .into()
+}
+
+fn option_panel(
+    items: impl IntoIterator<Item = Element<'static, Message>>,
+) -> Element<'static, Message> {
+    let contents = items
+        .into_iter()
+        .enumerate()
+        .fold(column![], |contents, (index, item)| {
+            let contents = if index == 0 {
+                contents
+            } else {
+                contents.push(rule::horizontal(1).style(|theme| rule::Style {
+                    color: BORDER.resolve(theme),
+                    radius: 0.0.into(),
+                    fill_mode: rule::FillMode::Full,
+                    snap: true,
+                }))
+            };
+            contents.push(item)
+        });
+    container(contents)
+        .width(Fill)
+        .padding(1)
+        .style(|theme| card(theme, PANEL, 9))
+        .into()
+}
+
+fn option_row(label: &'static str, message: Message) -> Element<'static, Message> {
+    button(
+        row![
+            text(label)
+                .size(UI_TEXT_SIZE)
+                .style(TEXT.text_style())
+                .width(Fill),
+            icon(Icon::Chevron, MUTED, 15)
+        ]
+        .spacing(9)
+        .align_y(iced::Center),
+    )
+    .padding([11, 13])
+    .width(Fill)
+    .style(quiet)
+    .on_press(message)
+    .into()
+}
+
+fn empty_panel(label: &'static str) -> Element<'static, Message> {
+    container(
+        row![icon(Icon::Info, MUTED, 16), caption(label)]
+            .align_y(iced::Center)
+            .spacing(9),
+    )
+    .padding(14)
+    .width(Fill)
+    .style(|theme| card(theme, FIELD, 9))
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_category_aliases_and_nested_settings() {
+        assert!(Section::Terminal.matches("ssh"));
+        assert!(Section::Sync.matches("同步"));
+        assert!(matched_entries("gpu").any(|(_, name)| name == "GPU 硬件加速"));
+        assert!(matched_entries("自定义背景").any(|(_, name)| name == "背景位置"));
+        assert_eq!(matched_entries("字体").count(), 4);
+    }
+}

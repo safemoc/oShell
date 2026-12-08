@@ -1,0 +1,673 @@
+mod model;
+mod view;
+
+use std::collections::HashSet;
+
+use iced::{Element, Task, widget};
+use model::{Draft, valid_name};
+
+use crate::system::{
+    credentials::{self, Secret, Source},
+    ssh::{Auth, ConnectionResult, Endpoint},
+    storage::hosts::{Group, Host, Inventory, Status, Store},
+};
+use uuid::Uuid;
+
+pub(crate) struct Library {
+    store: Option<Store>,
+    inventory: Inventory,
+    error: Option<String>,
+    scope: Scope,
+    search: String,
+    dialog: Option<Dialog>,
+    next_test: u64,
+    collapsed: HashSet<i64>,
+    collapsed_sections: HashSet<Option<i64>>,
+    display: HostDisplay,
+    selected_hosts: HashSet<i64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum HostDisplay {
+    #[default]
+    Cards,
+    List,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum Scope {
+    #[default]
+    All,
+    Group(Group),
+    Tag(String),
+}
+
+#[derive(Debug, Clone)]
+enum Dialog {
+    Host(Box<Editor>),
+    Category(CategoryEditor),
+    HostActions,
+}
+
+#[derive(Debug, Clone)]
+struct Editor {
+    draft: Draft,
+    error: Option<String>,
+    pending: Option<u64>,
+    saving: bool,
+    result: Option<(Endpoint, Status, String)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Category {
+    Group,
+    Tag,
+}
+
+#[derive(Debug, Clone)]
+struct CategoryEditor {
+    kind: Category,
+    name: String,
+    parent: Option<i64>,
+    color: u8,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Field {
+    Name,
+    Address,
+    Port,
+    User,
+    Notes,
+    NewTag,
+    KeyPath,
+    Command,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Message(Event);
+
+#[derive(Debug, Clone)]
+enum Event {
+    Select(Scope),
+    Search(String),
+    ClearFilters,
+    OpenHost(Option<i64>),
+    OpenCategory(Category),
+    CloseDialog,
+    OpenHostActions,
+    EditCategory(String),
+    GroupParent(Option<i64>),
+    GroupColor(u8),
+    ToggleGroup(i64),
+    ToggleSection(Option<i64>),
+    ToggleSections(Vec<Option<i64>>),
+    SetDisplay(HostDisplay),
+    SetHostSelected(i64, bool),
+    ToggleAllHosts(Vec<i64>),
+    ClearHostSelection,
+    SaveCategory,
+    EditField(Field, String),
+    SelectGroup(Group),
+    SelectAuth(Auth),
+    ToggleTag(String),
+    AddTag,
+    Import,
+    SaveHost,
+    HostSaved(Result<Option<String>, String>),
+    EditPassword(Secret),
+    ClearPassword,
+    Test,
+    Connect(i64),
+}
+
+pub(crate) struct Request {
+    pub(crate) endpoint: Endpoint,
+    pub(crate) title: String,
+    pub(crate) test: bool,
+    pub(crate) credential: Source,
+    target: Target,
+}
+
+struct Target {
+    saved: Option<(i64, i64)>,
+    draft: Option<u64>,
+}
+
+pub(crate) enum Effect {
+    Ui(Task<Message>),
+    Connect(Box<Request>),
+}
+
+impl Library {
+    pub(crate) fn new() -> Self {
+        let mut library = Self {
+            store: None,
+            inventory: Inventory::default(),
+            error: None,
+            scope: Scope::All,
+            search: String::new(),
+            dialog: None,
+            next_test: 0,
+            collapsed: HashSet::new(),
+            collapsed_sections: HashSet::new(),
+            display: HostDisplay::default(),
+            selected_hosts: HashSet::new(),
+        };
+        match Store::open() {
+            Ok(store) => {
+                library.store = Some(store);
+                library.reload();
+            }
+            Err(error) => library.error = Some(format!("无法打开主机库。{error}")),
+        }
+        library
+    }
+
+    pub(crate) fn update(&mut self, Message(event): Message) -> Effect {
+        if matches!(&self.dialog, Some(Dialog::Host(editor)) if editor.saving)
+            && !matches!(event, Event::HostSaved(_))
+        {
+            return Effect::Ui(Task::none());
+        }
+        match event {
+            Event::Select(scope) => {
+                if self.scope != scope {
+                    self.selected_hosts.clear();
+                    self.scope = scope;
+                }
+            }
+            Event::Search(query) => {
+                self.selected_hosts.clear();
+                self.search = query;
+            }
+            Event::ClearFilters => {
+                self.scope = Scope::All;
+                self.search.clear();
+                self.selected_hosts.clear();
+            }
+            Event::OpenHost(id) => {
+                let draft = match id {
+                    Some(id) => self.host(id).map(Draft::edit),
+                    None => {
+                        let group = match &self.scope {
+                            Scope::Group(group) => group.clone(),
+                            _ => Group::ungrouped(),
+                        };
+                        let tag = match &self.scope {
+                            Scope::Tag(tag) => Some(tag.as_str()),
+                            _ => None,
+                        };
+                        Some(Draft::new(group, tag))
+                    }
+                };
+                if let Some(draft) = draft {
+                    let focus = if id.is_some() {
+                        "host-name"
+                    } else {
+                        "host-address"
+                    };
+                    self.dialog = Some(Dialog::Host(Box::new(Editor {
+                        draft,
+                        error: None,
+                        pending: None,
+                        saving: false,
+                        result: None,
+                    })));
+                    return Effect::Ui(widget::operation::focus(widget::Id::new(focus)));
+                }
+            }
+            Event::CloseDialog => self.dismiss(),
+            Event::OpenHostActions => self.dialog = Some(Dialog::HostActions),
+            Event::OpenCategory(kind) => {
+                self.dialog = Some(Dialog::Category(CategoryEditor {
+                    kind,
+                    name: String::new(),
+                    parent: None,
+                    color: 0,
+                    error: None,
+                }));
+                return Effect::Ui(widget::operation::focus(widget::Id::new("category-name")));
+            }
+            Event::EditCategory(name) => {
+                if let Some(Dialog::Category(editor)) = &mut self.dialog {
+                    editor.name = name;
+                    editor.error = None;
+                }
+            }
+            Event::GroupParent(parent) => {
+                if let Some(Dialog::Category(editor)) = &mut self.dialog {
+                    editor.parent = parent;
+                    editor.error = None;
+                }
+            }
+            Event::GroupColor(color) => {
+                if let Some(Dialog::Category(editor)) = &mut self.dialog {
+                    editor.color = color;
+                }
+            }
+            Event::ToggleGroup(id) => {
+                if !self.collapsed.remove(&id) {
+                    self.collapsed.insert(id);
+                }
+            }
+            Event::ToggleSection(id) => {
+                if !self.collapsed_sections.remove(&id) {
+                    self.collapsed_sections.insert(id);
+                }
+            }
+            Event::ToggleSections(ids) => {
+                if ids.iter().all(|id| self.collapsed_sections.contains(id)) {
+                    for id in ids {
+                        self.collapsed_sections.remove(&id);
+                    }
+                } else {
+                    self.collapsed_sections.extend(ids);
+                }
+            }
+            Event::SetDisplay(display) => {
+                self.display = display;
+                if display == HostDisplay::Cards {
+                    self.selected_hosts.clear();
+                }
+            }
+            Event::SetHostSelected(id, selected) => {
+                if selected {
+                    self.selected_hosts.insert(id);
+                } else {
+                    self.selected_hosts.remove(&id);
+                }
+            }
+            Event::ToggleAllHosts(ids) => {
+                if ids.iter().all(|id| self.selected_hosts.contains(id)) {
+                    self.selected_hosts.clear();
+                } else {
+                    self.selected_hosts.extend(ids);
+                }
+            }
+            Event::ClearHostSelection => self.selected_hosts.clear(),
+            Event::SaveCategory => self.save_category(),
+            Event::SaveHost => return Effect::Ui(self.save_host()),
+            Event::HostSaved(result) => match result {
+                Ok(warning) => {
+                    self.dialog = None;
+                    self.selected_hosts.clear();
+                    self.search.clear();
+                    self.reload();
+                    if warning.is_some() {
+                        self.error = warning;
+                    }
+                }
+                Err(error) => {
+                    if let Some(Dialog::Host(editor)) = &mut self.dialog {
+                        editor.saving = false;
+                        editor.error = Some(error);
+                    }
+                }
+            },
+            Event::Connect(id) => {
+                if let Some(host) = self.host(id).cloned()
+                    && let Some(saved) =
+                        self.start_attempt(id, &host.endpoint, host.credential_id.as_deref())
+                {
+                    return Effect::Connect(Box::new(Request {
+                        endpoint: host.endpoint,
+                        title: host.name,
+                        test: false,
+                        credential: host.credential_id.map_or(Source::Prompt, Source::Saved),
+                        target: Target {
+                            saved: Some(saved),
+                            draft: None,
+                        },
+                    }));
+                }
+            }
+            Event::Test => {
+                if let Some(request) = self.test_request() {
+                    return Effect::Connect(Box::new(request));
+                }
+            }
+            event => {
+                if let Some(Dialog::Host(editor)) = &mut self.dialog
+                    && editor.pending.is_none()
+                {
+                    editor.update(event);
+                }
+            }
+        }
+        Effect::Ui(Task::none())
+    }
+
+    pub(crate) fn dismiss(&mut self) {
+        match &self.dialog {
+            Some(Dialog::Host(editor)) if editor.saving => {}
+            Some(_) => self.dialog = None,
+            None => self.selected_hosts.clear(),
+        }
+    }
+
+    pub(crate) fn dialog_open(&self) -> bool {
+        self.dialog.is_some()
+    }
+
+    pub(crate) fn focus_search(&self) -> Task<Message> {
+        widget::operation::focus(widget::Id::new("host-search"))
+    }
+
+    pub(crate) fn record(&mut self, request: &Request, result: ConnectionResult) {
+        let (status, detail) = match result {
+            ConnectionResult::Connected => (Some(Status::Online), "SSH 连接成功。".to_owned()),
+            ConnectionResult::Failed(error) => (Some(Status::Offline), error),
+            ConnectionResult::Cancelled => (None, String::new()),
+        };
+        if let (Some(status), Some((id, attempt)), Some(store)) =
+            (status, request.target.saved, &self.store)
+        {
+            match store.record_attempt(id, attempt, status) {
+                Ok(()) => self.reload(),
+                Err(error) => self.error = Some(format!("无法保存连接状态。{error}")),
+            }
+        }
+        if let Some(token) = request.target.draft
+            && let Some(Dialog::Host(editor)) = &mut self.dialog
+            && editor.pending == Some(token)
+        {
+            editor.pending = None;
+            editor.result = status.map(|status| (request.endpoint.clone(), status, detail));
+        }
+    }
+
+    fn host(&self, id: i64) -> Option<&Host> {
+        self.inventory.hosts.iter().find(|host| host.id == id)
+    }
+
+    fn reload(&mut self) {
+        if let Some(store) = &self.store {
+            match store.read() {
+                Ok(inventory) => {
+                    self.inventory = inventory;
+                    self.error = None;
+                }
+                Err(error) => self.error = Some(format!("无法读取主机库。{error}")),
+            }
+        }
+    }
+
+    fn start_attempt(
+        &mut self,
+        id: i64,
+        endpoint: &Endpoint,
+        credential: Option<&str>,
+    ) -> Option<(i64, i64)> {
+        match self.store.as_ref()?.start_attempt(id, endpoint, credential) {
+            Ok(Some(attempt)) => Some((id, attempt)),
+            Ok(None) => {
+                self.reload();
+                self.error = Some("主机连接设置已改变，请重新打开连接。".to_owned());
+                None
+            }
+            Err(error) => {
+                self.error = Some(format!("无法记录连接尝试。{error}"));
+                None
+            }
+        }
+    }
+
+    fn test_request(&mut self) -> Option<Request> {
+        let Some(Dialog::Host(editor)) = &mut self.dialog else {
+            return None;
+        };
+        if editor.pending.is_some() {
+            return None;
+        }
+        let endpoint = editor.endpoint()?;
+        self.next_test += 1;
+        let token = self.next_test;
+        editor.pending = Some(token);
+        editor.result = None;
+        let id = editor.draft.id;
+        let supplied = (endpoint.auth == Auth::Password
+            && !editor.draft.password.expose().is_empty())
+        .then(|| editor.draft.password.clone());
+        let reuse = supplied.is_none() && !editor.draft.clear_password;
+        let matching = id
+            .and_then(|id| self.host(id))
+            .filter(|host| host.endpoint == endpoint && reuse);
+        let saved_credential = matching.and_then(|host| host.credential_id.clone());
+        let saved = matching
+            .map(|host| host.id)
+            .and_then(|id| self.start_attempt(id, &endpoint, saved_credential.as_deref()));
+        let credential = if let Some(password) = supplied {
+            Source::Supplied(password)
+        } else {
+            saved_credential.map_or(Source::Prompt, Source::Saved)
+        };
+        Some(Request {
+            title: format!("测试 · {}", endpoint.address),
+            endpoint,
+            test: true,
+            credential,
+            target: Target {
+                saved,
+                draft: Some(token),
+            },
+        })
+    }
+
+    fn save_category(&mut self) {
+        let (Some(store), Some(Dialog::Category(editor))) = (&self.store, &mut self.dialog) else {
+            return;
+        };
+        let name = editor.name.trim();
+        if !valid_name(name) {
+            editor.error = Some("请输入 1–40 个字符。".to_owned());
+            return;
+        }
+        let scope = match editor.kind {
+            Category::Group
+                if name == Group::ungrouped().name
+                    || self
+                        .inventory
+                        .groups
+                        .iter()
+                        .any(|group| group.name.eq_ignore_ascii_case(name)) =>
+            {
+                editor.error = Some("该分组名称已存在。".to_owned());
+                return;
+            }
+            Category::Group => store
+                .create_group(name, editor.parent, editor.color)
+                .map(Scope::Group),
+            Category::Tag
+                if self
+                    .inventory
+                    .tags
+                    .iter()
+                    .any(|tag| tag.eq_ignore_ascii_case(name)) =>
+            {
+                editor.error = Some("该标签名称已存在。".to_owned());
+                return;
+            }
+            Category::Tag => store.create_tag(name).map(|()| Scope::Tag(name.to_owned())),
+        };
+        match scope {
+            Ok(scope) => {
+                if let Scope::Group(group) = &scope {
+                    for id in self.inventory.ancestors(group).filter_map(|entry| entry.id) {
+                        self.collapsed.remove(&id);
+                    }
+                }
+                self.dialog = None;
+                self.scope = scope;
+                self.selected_hosts.clear();
+                self.search.clear();
+                self.reload();
+            }
+            Err(error) => editor.error = Some(format!("保存失败。{error}")),
+        }
+    }
+
+    fn save_host(&mut self) -> Task<Message> {
+        let (Some(_), Some(Dialog::Host(editor))) = (&self.store, &mut self.dialog) else {
+            return Task::none();
+        };
+        if editor.pending.is_some()
+            || (!editor.draft.new_tag.trim().is_empty() && !editor.add_tag())
+        {
+            return Task::none();
+        }
+        let Some(endpoint) = editor.endpoint() else {
+            return Task::none();
+        };
+        let status = editor
+            .result
+            .as_ref()
+            .filter(|(tested, ..)| tested == &endpoint)
+            .map(|(_, status, _)| *status);
+        let draft = editor.draft.clone();
+        editor.saving = true;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || commit_host(draft, endpoint, status))
+                    .await
+                    .unwrap_or_else(|_| Err("主机保存任务异常退出。".to_owned()))
+            },
+            |result| Message(Event::HostSaved(result)),
+        )
+    }
+
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        let hosts = &self.inventory.hosts;
+        (
+            hosts.len(),
+            hosts
+                .iter()
+                .filter(|host| host.status == Status::Online)
+                .count(),
+        )
+    }
+
+    pub(crate) fn view(&self) -> Element<'_, Message> {
+        self.page()
+    }
+}
+
+fn commit_host(
+    draft: Draft,
+    endpoint: Endpoint,
+    status: Option<Status>,
+) -> Result<Option<String>, String> {
+    let mut store = Store::open().map_err(|error| format!("无法打开主机库。{error}"))?;
+    let credential = if endpoint.auth == Auth::Password && !draft.password.expose().is_empty() {
+        let id = Uuid::new_v4().to_string();
+        credentials::save(&id, &draft.password)
+            .map_err(|error| format!("无法保存密码到系统凭据库。{error}"))?;
+        Some(id)
+    } else {
+        None
+    };
+    match store.save(
+        draft.storage_update(),
+        &endpoint,
+        status,
+        credential.as_deref(),
+    ) {
+        Ok(removed) => Ok(removed
+            .and_then(|id| credentials::remove(&id).err())
+            .map(|error| format!("主机已保存，旧系统凭据清理失败。{error}"))),
+        Err(error) => {
+            if let Some(id) = credential {
+                let _ = credentials::remove(&id);
+            }
+            Err(format!("保存主机失败。{error}"))
+        }
+    }
+}
+
+impl Editor {
+    fn endpoint(&mut self) -> Option<Endpoint> {
+        match self.draft.endpoint() {
+            Ok(endpoint) => {
+                self.error = None;
+                Some(endpoint)
+            }
+            Err(error) => {
+                self.error = Some(error.to_owned());
+                None
+            }
+        }
+    }
+
+    fn add_tag(&mut self) -> bool {
+        let name = self.draft.new_tag.trim();
+        if !valid_name(name) {
+            self.error = Some("标签名称需要 1–40 个字符。".to_owned());
+            return false;
+        }
+        if !self
+            .draft
+            .tags
+            .iter()
+            .any(|tag| tag.eq_ignore_ascii_case(name))
+        {
+            self.draft.tags.push(name.to_owned());
+        }
+        self.draft.new_tag.clear();
+        true
+    }
+
+    fn update(&mut self, event: Event) {
+        self.error = None;
+        match event {
+            Event::EditField(field, value) => match field {
+                Field::Name => self.draft.name = value,
+                Field::Address => self.draft.address = value,
+                Field::Port => self.draft.port = value,
+                Field::User => self.draft.user = value,
+                Field::Notes => self.draft.notes = value,
+                Field::NewTag => self.draft.new_tag = value,
+                Field::KeyPath => self.draft.key_path = value,
+                Field::Command => self.draft.command = value,
+            },
+            Event::EditPassword(password) => {
+                if !password.expose().is_empty() {
+                    self.draft.clear_password = false;
+                }
+                self.draft.password = password;
+                self.result = None;
+            }
+            Event::ClearPassword => {
+                self.draft.clear_password = !self.draft.clear_password;
+                self.draft.password = Secret::default();
+                self.result = None;
+            }
+            Event::SelectGroup(group) => self.draft.group = group,
+            Event::SelectAuth(auth) => self.draft.auth = auth,
+            Event::ToggleTag(tag) => {
+                if let Some(index) = self
+                    .draft
+                    .tags
+                    .iter()
+                    .position(|value| value.eq_ignore_ascii_case(&tag))
+                {
+                    self.draft.tags.remove(index);
+                } else {
+                    self.draft.tags.push(tag);
+                }
+            }
+            Event::AddTag => {
+                self.add_tag();
+            }
+            Event::Import => {
+                if let Err(error) = self.draft.import_command() {
+                    self.error = Some(error.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod store_tests;

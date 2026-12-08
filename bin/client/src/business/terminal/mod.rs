@@ -1,0 +1,421 @@
+mod ssh_prompt;
+
+use std::time::Duration;
+
+use iced::{
+    Element, Fill, Subscription, Task,
+    widget::{Space, button, column, container, row, scrollable, sensor, text},
+};
+use iced_term::{BackendCommand, Command, Event, Terminal, TerminalView, actions::Action};
+
+use super::hosts::{Library, Request};
+use crate::{
+    style::{self, RED, SIDEBAR, SMALL_TEXT_SIZE, quiet, selected},
+    system::{
+        credentials::Secret,
+        ssh::{ConnectionResult, PromptKind, SshSession},
+        terminal::{color_palette, open_local},
+    },
+};
+
+pub(crate) struct Terminals {
+    sessions: Vec<Session>,
+    next_id: u64,
+    monitor_visible: bool,
+    terminal_error: Option<String>,
+    ssh_prompt: Option<ssh_prompt::Pending>,
+}
+
+struct Session {
+    terminal: Terminal,
+    title: String,
+    ssh: Option<(Box<Request>, SshSession)>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Message {
+    Open,
+    Select(u64),
+    Close(u64),
+    TerminalEvent(Event),
+    CheckConnections,
+    EditSshInput(Secret),
+    ConfirmSshPrompt,
+    CancelSshPrompt,
+    ToggleMonitor,
+    DismissTerminalError,
+}
+
+pub(crate) enum Navigation {
+    Stay,
+    Select(u64),
+    Hosts,
+}
+
+impl Terminals {
+    pub(crate) fn new() -> Self {
+        Self {
+            sessions: Vec::new(),
+            next_id: 1,
+            monitor_visible: false,
+            terminal_error: None,
+            ssh_prompt: None,
+        }
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    pub(crate) fn has_prompt(&self) -> bool {
+        self.ssh_prompt.is_some()
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        message: Message,
+        active: Option<u64>,
+        light: bool,
+        hosts: &mut Library,
+    ) -> (Navigation, Task<Message>) {
+        let navigation = match message {
+            Message::Open => match open_local(self.next_id) {
+                Ok(terminal) => {
+                    let title = format!("本地 {}", self.next_id);
+                    let id = self.add_terminal(terminal, title, None, light);
+                    Navigation::Select(id)
+                }
+                Err(error) => {
+                    self.terminal_error = Some(format!("无法打开本地终端。{error}"));
+                    Navigation::Stay
+                }
+            },
+            Message::Select(id) => Navigation::Select(id),
+            Message::Close(id) => self.close_terminal(id, true, active, hosts),
+            Message::TerminalEvent(Event::BackendCall(id, command)) => {
+                let ended = self
+                    .sessions
+                    .iter_mut()
+                    .find(|session| session.terminal.id == id)
+                    .is_some_and(|session| {
+                        session.terminal.handle(Command::ProxyToBackend(command))
+                            == Action::Shutdown
+                    });
+                if ended {
+                    self.close_terminal(id, false, active, hosts)
+                } else {
+                    Navigation::Stay
+                }
+            }
+            Message::CheckConnections => {
+                return (Navigation::Stay, self.check_connections(hosts));
+            }
+            Message::EditSshInput(input) => {
+                if let Some(prompt) = &mut self.ssh_prompt {
+                    prompt.input = input;
+                }
+                Navigation::Stay
+            }
+            Message::ConfirmSshPrompt => self.confirm_prompt(active),
+            Message::CancelSshPrompt => match self.ssh_prompt.take() {
+                Some(prompt) => self.close_terminal(prompt.session, true, active, hosts),
+                None => Navigation::Stay,
+            },
+            Message::ToggleMonitor => {
+                self.monitor_visible = !self.monitor_visible;
+                Navigation::Stay
+            }
+            Message::DismissTerminalError => {
+                self.terminal_error = None;
+                Navigation::Stay
+            }
+        };
+        (navigation, Task::none())
+    }
+
+    fn confirm_prompt(&mut self, active: Option<u64>) -> Navigation {
+        if self
+            .ssh_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.input.valid())
+            && let Some(pending) = self.ssh_prompt.take()
+        {
+            let value = match pending.prompt.kind {
+                PromptKind::HostKey { fingerprint, .. } => Secret::new(fingerprint),
+                PromptKind::Input(_) => pending.input,
+            };
+            let _ = pending.prompt.reply.send(value);
+            return active.map_or(Navigation::Stay, Navigation::Select);
+        }
+        Navigation::Stay
+    }
+
+    pub(crate) fn set_theme(&mut self, light: bool) {
+        for session in &mut self.sessions {
+            session
+                .terminal
+                .handle(Command::ChangeTheme(Box::new(color_palette(light))));
+        }
+    }
+
+    pub(crate) fn open_ssh(
+        &mut self,
+        mut request: Box<Request>,
+        light: bool,
+        hosts: &mut Library,
+    ) -> Navigation {
+        let credential = std::mem::take(&mut request.credential);
+        match SshSession::open(self.next_id, &request.endpoint, request.test, credential) {
+            Ok((terminal, ssh)) => {
+                let id =
+                    self.add_terminal(terminal, request.title.clone(), Some((request, ssh)), light);
+                Navigation::Select(id)
+            }
+            Err(error) => {
+                let error = format!("无法启动系统 OpenSSH。{error}");
+                hosts.record(&request, ConnectionResult::Failed(error.clone()));
+                if !request.test {
+                    self.terminal_error = Some(error);
+                }
+                Navigation::Stay
+            }
+        }
+    }
+
+    pub(crate) fn focus(&self, id: u64) -> Option<Task<Message>> {
+        let session = self
+            .sessions
+            .iter()
+            .find(|session| session.terminal.id == id)?;
+        Some(TerminalView::focus(session.terminal.widget_id().clone()))
+    }
+
+    fn check_connections(&mut self, hosts: &mut Library) -> Task<Message> {
+        let mut focus = false;
+        for session in &mut self.sessions {
+            if let Some((request, ssh)) = &mut session.ssh {
+                if let Some(result) = ssh.observe(false, false) {
+                    hosts.record(request, result);
+                }
+                if self.ssh_prompt.is_none()
+                    && let Some(prompt) = ssh.next_prompt()
+                {
+                    focus = matches!(prompt.kind, PromptKind::Input(_));
+                    self.ssh_prompt = Some(ssh_prompt::Pending {
+                        session: session.terminal.id,
+                        host: request.endpoint.address.clone(),
+                        prompt,
+                        input: Secret::default(),
+                    });
+                }
+            }
+        }
+        if focus {
+            iced::widget::operation::focus(iced::widget::Id::new(ssh_prompt::INPUT_ID))
+        } else {
+            Task::none()
+        }
+    }
+
+    fn add_terminal(
+        &mut self,
+        mut terminal: Terminal,
+        title: String,
+        ssh: Option<(Box<Request>, SshSession)>,
+        light: bool,
+    ) -> u64 {
+        let id = terminal.id;
+        if light {
+            terminal.handle(Command::ChangeTheme(Box::new(color_palette(true))));
+        }
+        self.next_id += 1;
+        self.terminal_error = None;
+        self.sessions.push(Session {
+            terminal,
+            title,
+            ssh,
+        });
+        id
+    }
+
+    fn close_terminal(
+        &mut self,
+        id: u64,
+        cancelled: bool,
+        active: Option<u64>,
+        hosts: &mut Library,
+    ) -> Navigation {
+        let Some(index) = self
+            .sessions
+            .iter()
+            .position(|session| session.terminal.id == id)
+        else {
+            return Navigation::Stay;
+        };
+        if self
+            .ssh_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.session == id)
+        {
+            self.ssh_prompt = None;
+        }
+        let Session {
+            terminal, mut ssh, ..
+        } = self.sessions.remove(index);
+        let mut return_to_hosts = false;
+        if let Some((request, ssh)) = &mut ssh {
+            return_to_hosts = request.test;
+            if let Some(result) = ssh.observe(true, cancelled) {
+                if let ConnectionResult::Failed(error) = &result
+                    && !request.test
+                {
+                    self.terminal_error = Some(error.clone());
+                    return_to_hosts = true;
+                }
+                hosts.record(request, result);
+            }
+        }
+        drop(terminal);
+        if active == Some(id) {
+            let neighbor = self.sessions.get(index).or_else(|| self.sessions.last());
+            if !return_to_hosts && let Some(neighbor) = neighbor {
+                return Navigation::Select(neighbor.terminal.id);
+            }
+            return Navigation::Hosts;
+        }
+        Navigation::Stay
+    }
+
+    pub(crate) fn subscription(&self) -> Subscription<Message> {
+        let mut subscriptions = self
+            .sessions
+            .iter()
+            .map(|session| session.terminal.subscription().map(Message::TerminalEvent))
+            .collect::<Vec<_>>();
+        if self
+            .sessions
+            .iter()
+            .any(|session| session.ssh.as_ref().is_some_and(|(_, ssh)| ssh.pending))
+        {
+            subscriptions.push(
+                iced::time::every(Duration::from_millis(200)).map(|_| Message::CheckConnections),
+            );
+        }
+        Subscription::batch(subscriptions)
+    }
+
+    pub(crate) fn error_view(&self) -> Option<Element<'_, Message>> {
+        let error = self.terminal_error.as_deref()?;
+        Some(
+            container(
+                row![
+                    text(error).style(RED.text_style()).size(13).width(Fill),
+                    button(text("关闭").size(SMALL_TEXT_SIZE))
+                        .style(button::text)
+                        .on_press(Message::DismissTerminalError),
+                ]
+                .align_y(iced::Center)
+                .spacing(8),
+            )
+            .width(Fill)
+            .padding([5, 16])
+            .style(|theme| style::surface(theme, SIDEBAR, 0))
+            .into(),
+        )
+    }
+
+    pub(crate) fn prompt_view(&self) -> Option<Element<'_, Message>> {
+        self.ssh_prompt.as_ref().map(ssh_prompt::Pending::view)
+    }
+
+    pub(crate) fn view(&self, id: u64) -> Option<Element<'_, Message>> {
+        let session = self
+            .sessions
+            .iter()
+            .find(|session| session.terminal.id == id)?;
+        let terminal = if self.ssh_prompt.is_some() {
+            Space::new().width(Fill).height(Fill).into()
+        } else {
+            self.terminal_view(&session.terminal)
+        };
+        let mut workspace = row![terminal].height(Fill);
+        if self.monitor_visible {
+            workspace = workspace.push(
+                container(
+                    column![text("监控").size(17), text("等待监控数据").size(13)].spacing(10),
+                )
+                .padding(14)
+                .width(180)
+                .height(Fill)
+                .style(container::rounded_box),
+            );
+        }
+        Some(
+            column![]
+                .push(
+                    container(
+                        row![
+                            text(&session.title).size(SMALL_TEXT_SIZE).width(Fill),
+                            button(text("监控").size(SMALL_TEXT_SIZE))
+                                .style(button::text)
+                                .on_press(Message::ToggleMonitor),
+                        ]
+                        .align_y(iced::Center),
+                    )
+                    .padding([2, 12]),
+                )
+                .push(workspace)
+                .into(),
+        )
+    }
+
+    pub(crate) fn tabs(&self, active: Option<u64>) -> Element<'_, Message> {
+        let items = self
+            .sessions
+            .iter()
+            .fold(row![].spacing(6), |tabs, session| {
+                let id = session.terminal.id;
+                let style = if active == Some(id) { selected } else { quiet };
+                let mut label = session.title.chars().take(24).collect::<String>();
+                if session.title.chars().count() > 24 {
+                    label.push('…');
+                }
+                tabs.push(
+                    row![
+                        button(text(label).size(SMALL_TEXT_SIZE))
+                            .style(style)
+                            .on_press(Message::Select(id)),
+                        button("×")
+                            .style(button::text)
+                            .padding([4, 6])
+                            .on_press(Message::Close(id)),
+                    ]
+                    .align_y(iced::Center),
+                )
+            });
+        container(
+            scrollable(items)
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::new().width(3).scroller_width(3),
+                ))
+                .width(Fill),
+        )
+        .padding([5, 8])
+        .style(|theme| style::surface(theme, SIDEBAR, 0))
+        .into()
+    }
+
+    fn terminal_view<'a>(&self, terminal: &'a Terminal) -> Element<'a, Message> {
+        let id = terminal.id;
+        // The widget can retain its last layout size across a tab switch.
+        sensor(TerminalView::show(terminal).map(Message::TerminalEvent))
+            .key(id)
+            .on_show(move |size| {
+                Message::TerminalEvent(Event::BackendCall(
+                    id,
+                    BackendCommand::Resize(Some(size), None),
+                ))
+            })
+            .into()
+    }
+}
