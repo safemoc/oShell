@@ -34,6 +34,7 @@ struct Session {
 
 #[derive(Debug, Clone)]
 pub(crate) enum Message {
+    #[allow(dead_code, reason = "Retain local shell support without a desktop navigation entry")]
     Open,
     Select(u64),
     Close(u64),
@@ -383,7 +384,7 @@ impl Terminals {
                         button(ui_text(label))
                             .style(style)
                             .on_press(Message::Select(id)),
-                        button("×")
+                        button(ui_text("×"))
                             .style(button::text)
                             .padding([4, 6])
                             .on_press(Message::Close(id)),

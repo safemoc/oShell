@@ -90,6 +90,7 @@ pub(crate) struct Message(Event);
 
 #[derive(Debug, Clone)]
 enum Event {
+    Noop,
     Select(Scope),
     Search(String),
     ClearFilters,
@@ -172,6 +173,7 @@ impl Library {
             return Effect::Ui(Task::none());
         }
         match event {
+            Event::Noop => {}
             Event::Select(scope) => {
                 if self.scope != scope {
                     self.selected_hosts.clear();

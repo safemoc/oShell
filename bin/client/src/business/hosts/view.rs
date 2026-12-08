@@ -162,15 +162,13 @@ impl Library {
         ]
         .spacing(8)
         .align_y(iced::Center);
-        match scope {
-            Some(scope) => button(content)
-                .padding([5, 8])
-                .width(Fill)
-                .style(if self.scope == scope { selected } else { quiet })
-                .on_press(Message(Event::Select(scope)))
-                .into(),
-            None => container(content).padding([5, 8]).width(Fill).into(),
-        }
+        let active = scope.as_ref() == Some(&self.scope);
+        button(content)
+            .padding([5, 8])
+            .width(Fill)
+            .style(if active { selected } else { quiet })
+            .on_press(Message(scope.map_or(Event::Noop, Event::Select)))
+            .into()
     }
 
     fn group_row(&self, group: &Group, depth: usize) -> View<'static> {
@@ -303,7 +301,11 @@ impl Library {
                     )
                     .padding([0, 14])
                     .style(primary)
-                    .on_press_maybe(self.store.as_ref().map(|_| Message(Event::OpenHost(None)))),
+                    .on_press(Message(if self.store.is_some() {
+                        Event::OpenHost(None)
+                    } else {
+                        Event::Noop
+                    })),
                 ]
                 .spacing(6)
                 .align_y(iced::Center)
@@ -433,25 +435,29 @@ impl Library {
                 controls = controls.push(control_icon(
                     glyph,
                     label,
-                    (!groups.is_empty()).then(|| Message(Event::ToggleSections(groups.clone()))),
+                    if groups.is_empty() {
+                        Event::Noop
+                    } else {
+                        Event::ToggleSections(groups.clone())
+                    },
                     false,
                 ));
             }
             let controls = controls
-                .push(control_icon(Icon::Sort, "排序", None, false))
+                .push(control_icon(Icon::Sort, "排序", Event::Noop, false))
                 .push(
                     container(
                         row![
                             control_icon(
                                 Icon::List,
                                 "列表展示",
-                                Some(Message(Event::SetDisplay(HostDisplay::List))),
+                                Event::SetDisplay(HostDisplay::List),
                                 self.display == HostDisplay::List
                             ),
                             control_icon(
                                 Icon::Grid,
                                 "卡片展示",
-                                Some(Message(Event::SetDisplay(HostDisplay::Cards))),
+                                Event::SetDisplay(HostDisplay::Cards),
                                 self.display == HostDisplay::Cards
                             ),
                         ]
@@ -460,7 +466,7 @@ impl Library {
                     .padding(2)
                     .style(|theme| surface(theme, FIELD, 7)),
                 )
-                .push(control_icon(Icon::Info, "性能指标监控", None, false));
+                .push(control_icon(Icon::Info, "性能指标监控", Event::Noop, false));
             if size.width >= 440.0 {
                 row![search, Space::new().width(Fill), controls]
                     .align_y(iced::Center)
@@ -697,6 +703,7 @@ impl Library {
         {
             body = body.push(ui_text(detail).style(status_color(*status).text_style()));
         }
+        let can_submit = editor.pending.is_none() && !editor.saving;
         let footer = row![
             button(ui_text(if editor.pending.is_some() {
                 "测试中…"
@@ -705,9 +712,7 @@ impl Library {
             }))
             .style(secondary)
             .padding([9, 12])
-            .on_press_maybe(
-                (editor.pending.is_none() && !editor.saving).then_some(Message(Event::Test))
-            ),
+            .on_press(Message(if can_submit { Event::Test } else { Event::Noop })),
             Space::new().width(Fill),
             button(ui_text("取消"))
                 .style(quiet)
@@ -722,9 +727,11 @@ impl Library {
             }))
             .style(primary)
             .padding([9, 13])
-            .on_press_maybe(
-                (editor.pending.is_none() && !editor.saving).then_some(Message(Event::SaveHost))
-            ),
+            .on_press(Message(if can_submit {
+                Event::SaveHost
+            } else {
+                Event::Noop
+            })),
         ]
         .align_y(iced::Center)
         .spacing(6);
@@ -1090,7 +1097,12 @@ fn host_selection_bar(count: usize, ids: Vec<i64>, all_selected: bool) -> View<'
         (Icon::Tag, "添加标签…", TEXT),
         (Icon::Trash, "删除", RED),
     ] {
-        actions = actions.push(container(labeled(glyph, label, color)).padding([4, 5]));
+        actions = actions.push(
+            button(labeled(glyph, label, color))
+                .padding([4, 5])
+                .style(quiet)
+                .on_press(Message(Event::Noop)),
+        );
     }
     let actions = actions
         .push(
@@ -1222,9 +1234,11 @@ fn host_actions_menu() -> View<'static> {
             menu = menu.push(container(rule::horizontal(1)).padding([4, 3]));
         }
         menu = menu.push(
-            container(labeled(glyph, label, TEXT))
+            button(labeled(glyph, label, TEXT))
                 .padding([6, 8])
-                .width(Fill),
+                .width(Fill)
+                .style(quiet)
+                .on_press(Message(Event::Noop)),
         );
     }
     container(scrollable(menu).height(Shrink))
@@ -1240,25 +1254,18 @@ fn host_actions_menu() -> View<'static> {
         .into()
 }
 
-fn control_icon(
-    glyph: Icon,
-    label: &'static str,
-    action: Option<Message>,
-    active: bool,
-) -> View<'static> {
+fn control_icon(glyph: Icon, label: &'static str, action: Event, active: bool) -> View<'static> {
     tooltip(
         button(icon(glyph, if active { TEXT } else { MUTED }, 15))
             .padding([5, 7])
             .style(move |theme, status| {
                 if active {
                     selected(theme, status)
-                } else if status == button::Status::Disabled {
-                    quiet(theme, button::Status::Active)
                 } else {
                     quiet(theme, status)
                 }
             })
-            .on_press_maybe(action),
+            .on_press(Message(action)),
         container(caption(label))
             .padding(5)
             .style(|theme| card(theme, SIDEBAR, 5)),
@@ -1273,12 +1280,16 @@ fn section_title(label: &'static str, kind: Category, enabled: bool) -> View<'st
         button(icon(Icon::Plus, MUTED, 14))
             .style(quiet)
             .padding(5)
-            .on_press_maybe(enabled.then_some(Message(Event::OpenCategory(kind))))
+            .on_press(Message(if enabled {
+                Event::OpenCategory(kind)
+            } else {
+                Event::Noop
+            }))
     ]
     .align_y(iced::Center)
     .padding([0, 7]);
     if matches!(kind, Category::Group) {
-        title = title.push(control_icon(Icon::Sliders, "分组管理", None, false));
+        title = title.push(control_icon(Icon::Sliders, "分组管理", Event::Noop, false));
     }
     title.into()
 }
