@@ -133,29 +133,31 @@ fn close_button(theme: &Theme, status: button::Status) -> button::Style {
 
 pub(super) fn navigation(page: Page, expanded: bool) -> Element<'static, Message> {
     let spacing = if expanded { 4 } else { 3 };
-    let modules = [
-        (
-            Icon::Server,
-            "主机库",
-            Some(Message::ShowHosts),
-            page == Page::Hosts,
-        ),
-        (
+    let page_button = |glyph, label, target| {
+        navigation_button(
+            glyph,
+            label,
+            Message::ShowPage(target),
+            page == target,
+            expanded,
+        )
+    };
+    let modules = column![
+        page_button(Icon::Server, "主机库", Page::Hosts),
+        navigation_button(
             Icon::Terminal,
             "终端工作区",
-            Some(Message::Terminal(crate::business::terminal::Message::Open)),
+            Message::Terminal(crate::business::terminal::Message::Open),
             matches!(page, Page::Terminal(_)),
+            expanded,
         ),
-        (Icon::Folder, "文件管理", None, false),
-        (Icon::Code, "命令库", None, false),
-        (Icon::Notebook, "笔记", None, false),
-        (Icon::Database, "SQL 管理", None, false),
-        (Icon::Sparkles, "AI 助手", None, false),
-        (Icon::Tools, "工具", None, false),
-    ];
-    let modules = column(modules.into_iter().map(|(glyph, label, action, active)| {
-        navigation_button(glyph, label, action, active, expanded)
-    }))
+        page_button(Icon::Folder, "文件管理", Page::Files),
+        page_button(Icon::Code, "命令库", Page::CommandTemplates),
+        page_button(Icon::Notebook, "笔记", Page::Notes),
+        page_button(Icon::Database, "SQL 管理", Page::Sql),
+        page_button(Icon::Sparkles, "AI 助手", Page::Ai),
+        page_button(Icon::Tools, "工具", Page::Plugins),
+    ]
     .spacing(spacing)
     .width(Fill)
     .align_x(iced::Center);
@@ -165,18 +167,12 @@ pub(super) fn navigation(page: Page, expanded: bool) -> Element<'static, Message
         (Icon::Chevron, "展开侧边栏")
     };
     let bottom = column![
-        navigation_button(Icon::Tasks, "运行任务", None, false, expanded),
-        navigation_button(
-            Icon::Settings,
-            "设置",
-            Some(Message::ShowSettings),
-            page == Page::Settings,
-            expanded,
-        ),
+        page_button(Icon::Tasks, "运行任务", Page::Tasks),
+        page_button(Icon::Settings, "设置", Page::Settings),
         navigation_button(
             toggle_icon,
             toggle_label,
-            Some(Message::ToggleNavigation),
+            Message::ToggleNavigation,
             false,
             expanded,
         ),
@@ -245,12 +241,12 @@ fn quick_open() -> Element<'static, Message> {
 fn navigation_button(
     glyph: Icon,
     label: &'static str,
-    action: Option<Message>,
+    action: Message,
     active: bool,
     expanded: bool,
 ) -> Element<'static, Message> {
-    let mut content = row![icon(glyph, if active { ACCENT } else { MUTED }, 22)]
-        .height(if expanded { 33 } else { 30 })
+    let mut content = row![icon(glyph, if active { ACCENT } else { MUTED }, 20)]
+        .height(if expanded { 31 } else { 28 })
         .align_y(iced::Center)
         .spacing(8);
     if expanded {
@@ -266,17 +262,15 @@ fn navigation_button(
         } else {
             Length::Shrink
         })
-        .padding([0, if expanded { 8 } else { 6 }])
+        .padding([1, if expanded { 9 } else { 7 }])
         .style(move |theme, status| {
             if active {
                 selected(theme, status)
-            } else if status == button::Status::Disabled {
-                quiet(theme, button::Status::Active)
             } else {
                 quiet(theme, status)
             }
         })
-        .on_press_maybe(action);
+        .on_press(action);
     if expanded {
         return entry.into();
     }

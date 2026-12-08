@@ -7,8 +7,11 @@ use iced::{
 
 use crate::{
     business::{
+        ai, command_templates, files,
         hosts::{self, Library},
+        notes, plugins,
         settings::{self, Settings},
+        sql, tasks,
         terminal::{self, Navigation, Terminals},
     },
     style,
@@ -42,15 +45,22 @@ struct Desktop {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
     Hosts,
-    Settings,
     Terminal(u64),
+    Files,
+    CommandTemplates,
+    Notes,
+    Sql,
+    Ai,
+    Plugins,
+    Tasks,
+    Settings,
 }
 
 impl Page {
     fn terminal(self) -> Option<u64> {
         match self {
             Self::Terminal(id) => Some(id),
-            Self::Hosts | Self::Settings => None,
+            _ => None,
         }
     }
 }
@@ -58,8 +68,7 @@ impl Page {
 #[derive(Debug, Clone)]
 enum Message {
     Hosts(hosts::Message),
-    ShowHosts,
-    ShowSettings,
+    ShowPage(Page),
     Settings(settings::Message),
     Window(WindowAction),
     Terminal(terminal::Message),
@@ -96,8 +105,7 @@ impl Desktop {
                     }
                 };
             }
-            Message::ShowHosts => self.page = Page::Hosts,
-            Message::ShowSettings => self.page = Page::Settings,
+            Message::ShowPage(page) => self.page = page,
             Message::Settings(message) => self.settings.update(message),
             Message::Window(action) => return action.run(),
             Message::Terminal(message) => {
@@ -189,6 +197,13 @@ impl Desktop {
                 || self.hosts.view().map(Message::Hosts),
                 |terminal| terminal.map(Message::Terminal),
             ),
+            Page::Files => files::view(),
+            Page::CommandTemplates => command_templates::view(),
+            Page::Notes => notes::view(),
+            Page::Sql => sql::view(),
+            Page::Ai => ai::view(),
+            Page::Plugins => plugins::view(),
+            Page::Tasks => tasks::view(),
         };
         let mut body = column![].width(Fill).height(Fill);
         if self.terminals.count() != 0 {
