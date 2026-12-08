@@ -2706,7 +2706,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "oshell"
+name = "oshell-client"
 version = "0.1.0"
 dependencies = [
  "iced",
@@ -2719,6 +2719,10 @@ dependencies = [
  "uuid",
  "zeroize",
 ]
+
+[[package]]
+name = "oshell-server"
+version = "0.1.0"
 
 [[package]]
 name = "ouroboros"

@@ -1,0 +1,6 @@
+[package]
+name = "oshell-server"
+version = "0.1.0"
+edition = "2024"
+description = "Server entry point for the oShell workspace"
+publish = false

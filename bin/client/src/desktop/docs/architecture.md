@@ -2,7 +2,7 @@
 
 ## 模块结构
 
-`src/main.rs` 启动 Iced。`src/desktop/mod.rs` 管理窗口布局、面板和终端标签，`src/desktop/terminal.rs` 负责创建本地 Shell 和系统 OpenSSH 的 PTY 并适配 `iced_term`。每个标签有独立的终端对象，使用单调递增的 ID 路由消息。切换标签时只绘制当前终端，后台标签仍接收 PTY 事件。
+`bin/client/src/main.rs` 启动 Iced。同一源码目录下的 `desktop/mod.rs` 管理窗口布局、面板和终端标签，`desktop/terminal.rs` 负责创建本地 Shell 和系统 OpenSSH 的 PTY 并适配 `iced_term`。每个标签有独立的终端对象，使用单调递增的 ID 路由消息。切换标签时只绘制当前终端，后台标签仍接收 PTY 事件。
 
 ```mermaid
 flowchart TB

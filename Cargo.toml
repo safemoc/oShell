@@ -1,24 +1,4 @@
-[package]
-name = "oshell"
-version = "0.1.0"
-edition = "2024"
-authors = ["oShell contributors"]
-description = "A local-first SSH desktop workspace"
-publish = false
-
-[dependencies]
-iced = { version = "0.14.0", features = ["svg", "tokio"] }
-iced_term = "0.8.0"
-keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "async-secret-service", "tokio", "crypto-rust"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
-shell-words = "1.1"
-tempfile = "3"
-tokio = { version = "1", features = ["rt"] }
-uuid = { version = "1", features = ["v4"] }
-zeroize = "1"
-
-[package.metadata.packager]
-product-name = "oShell"
-identifier = "com.safemoc.oshell"
-out-dir = "dist"
-category = "DeveloperTool"
+[workspace]
+members = ["bin/client", "bin/server"]
+default-members = ["bin/client"]
+resolver = "3"

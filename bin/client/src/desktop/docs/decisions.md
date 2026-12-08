@@ -11,7 +11,7 @@
 | 数据与偏好 | 主机库使用 SQLite | 主机、分组、标签和连接结果由 `hosts` 模块保存。界面偏好仍可后续用 JSON 保存。 |
 | 打包 | cargo-packager | Windows 用 NSIS `.exe`，macOS 用 `.dmg`，Debian / Ubuntu 用 `.deb`。 |
 
-应用使用同一 Cargo 包内的桌面模块和主机库模块。系统 OpenSSH 与本地 Shell 共用 PTY 和终端标签生命周期。
+桌面应用在 `bin/client` 中构建，保留同一 Cargo 包内的桌面、主机库和设置模块。根 Cargo workspace 将桌面包设为默认成员，并包含独立构建的 `bin/server`。服务端包可单独构建，桌面图形依赖留在桌面包中。系统 OpenSSH 与本地 Shell 共用 PTY 和终端标签生命周期。
 
 参考 [iced_term 依赖清单](https://docs.rs/crate/iced_term/0.8.0/source/Cargo.toml)、[cargo-packager 使用说明](https://docs.crabnebula.dev/packager/)。
 
