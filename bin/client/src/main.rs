@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod business;
+mod config;
 mod desktop;
 mod style;
 mod system;

@@ -1,11 +1,14 @@
 use iced::{
     Element, Fill,
-    widget::{Space, button, column, container, opaque, row, text, text_input},
+    widget::{Space, button, column, container, opaque, row, text},
 };
 
 use super::Message;
 use crate::{
-    style::{ACCENT, FIELD, PANEL, SCRIM, caption, card, heading, input, primary, quiet, surface},
+    style::{
+        ACCENT, FIELD, PANEL, SCRIM, caption, card, heading, input, primary, quiet, surface,
+        ui_input, ui_text,
+    },
     system::{
         credentials::Secret,
         ssh::{Prompt, PromptKind},
@@ -33,13 +36,11 @@ impl Pending {
                 "信任主机",
                 column![
                     caption("首次连接。请核对服务器指纹后确认。"),
-                    text(server).size(14).wrapping(text::Wrapping::WordOrGlyph),
+                    ui_text(server).wrapping(text::Wrapping::WordOrGlyph),
                     container(
                         column![
                             caption(algorithm),
-                            text(fingerprint)
-                                .font(iced::Font::MONOSPACE)
-                                .size(13)
+                            ui_text(fingerprint)
                                 .style(ACCENT.text_style())
                                 .wrapping(text::Wrapping::WordOrGlyph)
                         ]
@@ -55,11 +56,9 @@ impl Pending {
                 "SSH 认证",
                 "继续",
                 column![
-                    text(self.host.as_str())
-                        .size(14)
-                        .wrapping(text::Wrapping::WordOrGlyph),
+                    ui_text(self.host.as_str()).wrapping(text::Wrapping::WordOrGlyph),
                     caption(prompt).wrapping(text::Wrapping::WordOrGlyph),
-                    text_input("输入密码或认证回答", self.input.expose())
+                    ui_input("输入密码或认证回答", self.input.expose())
                         .id(INPUT_ID)
                         .secure(true)
                         .padding(10)
@@ -72,17 +71,17 @@ impl Pending {
         };
         let footer = row![
             Space::new().width(Fill),
-            button(text("取消").size(13))
+            button(ui_text("取消"))
                 .style(quiet)
                 .padding([8, 12])
                 .on_press(Message::CancelSshPrompt),
-            button(text(action).size(13))
+            button(ui_text(action))
                 .style(primary)
                 .padding([8, 13])
                 .on_press_maybe(self.input.valid().then_some(Message::ConfirmSshPrompt)),
         ]
         .spacing(7);
-        let panel = container(column![heading(title, 21), detail, footer].spacing(17))
+        let panel = container(column![heading(title), detail, footer].spacing(17))
             .padding(19)
             .width(Fill)
             .max_width(490)

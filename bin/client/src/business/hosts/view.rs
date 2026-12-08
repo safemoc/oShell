@@ -1,7 +1,7 @@
 use std::fmt;
 
 use iced::{
-    Border, Color, Element, Fill, Font, Length, Padding, Shadow, Shrink, Vector, color, mouse,
+    Border, Color, Element, Fill, Length, Padding, Shadow, Shrink, Vector, color, mouse,
     widget::{
         Space, button, checkbox, column, container, grid, mouse_area, opaque, pick_list,
         responsive, row, rule, scrollable, stack, text, text_input, tooltip,
@@ -13,10 +13,11 @@ use super::{
     Message, Scope, Status,
 };
 use crate::{
+    config,
     style::{
         ACCENT, ACCENT_SURFACE, BORDER, CANVAS, FIELD, GOLD, Icon, MUTED, ON_PRIMARY, PANEL, RED,
-        SCRIM, SIDEBAR, SMALL_TEXT_SIZE, SUCCESS, TEXT, UI_TEXT_SIZE, UiColor, caption, card,
-        heading, icon, input, primary, quiet, secondary, selected, surface,
+        SCRIM, SIDEBAR, SUCCESS, TEXT, UiColor, caption, card, heading, icon, input, line_height,
+        primary, quiet, secondary, selected, surface, ui_input, ui_text,
     },
     system::{credentials::Secret, ssh::Auth},
 };
@@ -93,7 +94,7 @@ impl Library {
             .filter(|host| host.status == Status::Offline)
             .count();
         let library = column![
-            container(heading("主机库", SMALL_TEXT_SIZE).style(MUTED.text_style())).padding([3, 8]),
+            container(heading("主机库").style(MUTED.text_style())).padding([3, 8]),
             self.scope_row(Icon::Server, "全部主机", all.len(), Some(Scope::All)),
             self.scope_row(Icon::Star, "收藏", 0, None),
             self.scope_row(Icon::Clock, "最近使用", 0, None),
@@ -154,7 +155,7 @@ impl Library {
     ) -> View<'a> {
         let content = row![
             icon(glyph, ACCENT, 15),
-            heading(label, UI_TEXT_SIZE)
+            heading(label)
                 .width(Fill)
                 .wrapping(text::Wrapping::WordOrGlyph),
             caption(count.to_string()),
@@ -194,7 +195,7 @@ impl Library {
                 "⌄"
             };
             items = items.push(
-                button(text(mark).size(13).align_x(iced::Center).width(Fill))
+                button(ui_text(mark).align_x(iced::Center).width(Fill))
                     .style(quiet)
                     .padding([2, 0])
                     .width(14)
@@ -206,7 +207,7 @@ impl Library {
                 button(
                     row![
                         container(dot(group_color(group.color))).center_x(15),
-                        heading(group.name.clone(), UI_TEXT_SIZE)
+                        heading(group.name.clone())
                             .width(Fill)
                             .wrapping(text::Wrapping::WordOrGlyph),
                         caption(total.to_string()),
@@ -269,7 +270,7 @@ impl Library {
         };
         let header = row![
             column![
-                heading(title, 30).wrapping(text::Wrapping::WordOrGlyph),
+                heading(title).wrapping(text::Wrapping::WordOrGlyph),
                 caption(format!("{} 台主机 · 状态取自上次 SSH 连接", scoped.len()))
             ]
             .spacing(5)
@@ -293,8 +294,8 @@ impl Library {
                     ),
                     button(
                         row![
-                            text("+").size(18).color(ON_PRIMARY),
-                            text("新增主机").size(13).color(ON_PRIMARY),
+                            icon(Icon::Plus, ON_PRIMARY, 15),
+                            ui_text("新增主机").color(ON_PRIMARY),
                         ]
                         .height(ACTION_HEIGHT)
                         .align_y(iced::Center)
@@ -324,7 +325,7 @@ impl Library {
         let mut body = column![self.workspace_toolbar(visible_groups)].spacing(15);
         if let Some(error) = &self.error {
             body = body.push(
-                container(text(error).style(RED.text_style()).size(13))
+                container(ui_text(error).style(RED.text_style()))
                     .padding(12)
                     .width(Fill)
                     .style(|theme| card(theme, PANEL, 8)),
@@ -333,15 +334,15 @@ impl Library {
         if visible.is_empty() {
             let empty = if !filter.is_empty() {
                 column![
-                    heading_small("没有匹配的主机"),
+                    heading("没有匹配的主机"),
                     caption("试试其他名称、地址或标签。"),
-                    button(text("清除筛选").size(13))
+                    button(ui_text("清除筛选"))
                         .style(secondary)
                         .on_press(Message(Event::ClearFilters))
                 ]
             } else if self.store.is_some() {
                 column![
-                    heading_small("这里还没有主机"),
+                    heading("这里还没有主机"),
                     caption("添加一台 SSH 主机，开始管理连接。"),
                     button(labeled(Icon::Plus, "新增第一台主机", ACCENT))
                         .style(secondary)
@@ -349,7 +350,7 @@ impl Library {
                         .on_press(Message(Event::OpenHost(None)))
                 ]
             } else {
-                column![heading_small("主机库不可用")]
+                column![heading("主机库不可用")]
             };
             body = body.push(
                 container(
@@ -410,10 +411,9 @@ impl Library {
         responsive(move |size| {
             let find = row![
                 icon(Icon::Search, MUTED, 16),
-                text_input("搜索名称、地址、标签", &self.search)
+                ui_input("搜索名称、地址、标签", &self.search)
                     .id("host-search")
                     .padding([8, 5])
-                    .size(UI_TEXT_SIZE)
                     .on_input(|value| Message(Event::Search(value)))
                     .style(input),
             ]
@@ -485,7 +485,7 @@ impl Library {
         let collapsed = collapsible && self.collapsed_sections.contains(&group.id);
         let label = row![
             dot(group_color(group.color)),
-            heading(self.inventory.path(group), 13).wrapping(text::Wrapping::WordOrGlyph),
+            heading(self.inventory.path(group)).wrapping(text::Wrapping::WordOrGlyph),
             caption(format!("{online}/{} 在线", hosts.len())),
         ]
         .spacing(7)
@@ -555,8 +555,7 @@ impl Library {
                 .iter()
                 .any(|value| value.eq_ignore_ascii_case(tag));
             button(
-                text(format!("{} {tag}", if active { "✓" } else { "#" }))
-                    .size(SMALL_TEXT_SIZE)
+                ui_text(format!("{} {tag}", if active { "✓" } else { "#" }))
                     .wrapping(text::Wrapping::WordOrGlyph),
             )
             .padding([5, 7])
@@ -568,7 +567,7 @@ impl Library {
         .wrap();
         let tag_input = row![
             entry(Field::NewTag, "输入标签名", &draft.new_tag).on_submit(Message(Event::AddTag)),
-            button(text("添加").size(SMALL_TEXT_SIZE))
+            button(ui_text("添加"))
                 .style(secondary)
                 .padding([8, 10])
                 .on_press(Message(Event::AddTag)),
@@ -588,7 +587,8 @@ impl Library {
                         choice.group
                     )))
                     .width(Fill)
-                    .text_size(13)
+                    .text_line_height(line_height())
+                    .text_shaping(text::Shaping::Advanced)
                     .padding(8)
                 ),
                 field("标签", column![tag_input, chips].spacing(6)),
@@ -620,7 +620,8 @@ impl Library {
                     Event::SelectAuth(auth)
                 ))
                 .width(Fill)
-                .text_size(13)
+                .text_line_height(line_height())
+                .text_shaping(text::Shaping::Advanced)
                 .padding(8)
             ),
         ]
@@ -645,10 +646,9 @@ impl Library {
             let mut password = column![
                 field(
                     "密码",
-                    text_input(placeholder, draft.password.expose())
+                    ui_input(placeholder, draft.password.expose())
                         .id("host-password")
                         .secure(true)
-                        .size(13)
                         .padding(8)
                         .style(input)
                         .on_input(|value| Message(Event::EditPassword(Secret::new(value))))
@@ -658,14 +658,11 @@ impl Library {
             .spacing(7);
             if saved {
                 password = password.push(
-                    button(
-                        text(if draft.clear_password {
-                            "撤销移除密码"
-                        } else {
-                            "移除已保存密码"
-                        })
-                        .size(SMALL_TEXT_SIZE),
-                    )
+                    button(ui_text(if draft.clear_password {
+                        "撤销移除密码"
+                    } else {
+                        "移除已保存密码"
+                    }))
                     .style(quiet)
                     .padding([4, 6])
                     .on_press(Message(Event::ClearPassword)),
@@ -683,7 +680,7 @@ impl Library {
                     &draft.command
                 )
                 .on_submit(Message(Event::Import)),
-                button(text("填充").size(13))
+                button(ui_text("填充"))
                     .style(secondary)
                     .padding([8, 13])
                     .on_press(Message(Event::Import)),
@@ -694,45 +691,35 @@ impl Library {
         .spacing(6);
         let mut body = column![paste, row![basic, connection].spacing(12)].spacing(15);
         if let Some(error) = &editor.error {
-            body = body.push(text(error).size(13).style(RED.text_style()));
+            body = body.push(ui_text(error).style(RED.text_style()));
         } else if let Some((endpoint, status, detail)) = &editor.result
             && draft.endpoint().is_ok_and(|current| current == *endpoint)
         {
-            body = body.push(
-                text(detail)
-                    .size(13)
-                    .style(status_color(*status).text_style()),
-            );
+            body = body.push(ui_text(detail).style(status_color(*status).text_style()));
         }
         let footer = row![
-            button(
-                text(if editor.pending.is_some() {
-                    "测试中…"
-                } else {
-                    "测试连接"
-                })
-                .size(13)
-            )
+            button(ui_text(if editor.pending.is_some() {
+                "测试中…"
+            } else {
+                "测试连接"
+            }))
             .style(secondary)
             .padding([9, 12])
             .on_press_maybe(
                 (editor.pending.is_none() && !editor.saving).then_some(Message(Event::Test))
             ),
             Space::new().width(Fill),
-            button(text("取消").size(13))
+            button(ui_text("取消"))
                 .style(quiet)
                 .padding([9, 12])
                 .on_press(Message(Event::CloseDialog)),
-            button(
-                text(if editor.saving {
-                    "保存中…"
-                } else if draft.id.is_some() {
-                    "保存修改"
-                } else {
-                    "创建主机"
-                })
-                .size(13)
-            )
+            button(ui_text(if editor.saving {
+                "保存中…"
+            } else if draft.id.is_some() {
+                "保存修改"
+            } else {
+                "创建主机"
+            }))
             .style(primary)
             .padding([9, 13])
             .on_press_maybe(
@@ -755,10 +742,9 @@ impl Library {
         };
         let mut body = column![field(
             "名称",
-            text_input(placeholder, &editor.name)
+            ui_input(placeholder, &editor.name)
                 .id("category-name")
                 .style(input)
-                .size(14)
                 .padding(10)
                 .on_input(|value| Message(Event::EditCategory(value)))
                 .on_submit(Message(Event::SaveCategory))
@@ -805,7 +791,8 @@ impl Library {
                         Message(Event::GroupParent(choice.group.id))
                     })
                     .width(Fill)
-                    .text_size(13)
+                    .text_line_height(line_height())
+                    .text_shaping(text::Shaping::Advanced)
                     .padding(8),
                 ))
                 .push(field("颜色", swatches))
@@ -820,15 +807,15 @@ impl Library {
                 );
         }
         if let Some(error) = &editor.error {
-            body = body.push(text(error).size(13).style(RED.text_style()));
+            body = body.push(ui_text(error).style(RED.text_style()));
         }
         let footer = row![
             Space::new().width(Fill),
-            button(text("取消").size(13))
+            button(ui_text("取消"))
                 .style(quiet)
                 .padding([8, 12])
                 .on_press(Message(Event::CloseDialog)),
-            button(text("创建").size(13))
+            button(ui_text("创建"))
                 .style(primary)
                 .padding([8, 12])
                 .on_press(Message(Event::SaveCategory)),
@@ -922,10 +909,10 @@ fn host_list_header(ids: Vec<i64>, all_selected: bool, some_selected: bool) -> V
             });
             if some_selected && !all_selected {
                 select = select.icon(checkbox::Icon {
-                    font: Font::DEFAULT,
+                    font: config::typography().font(),
                     code_point: '-',
                     size: None,
-                    line_height: text::LineHeight::default(),
+                    line_height: line_height(),
                     shaping: text::Shaping::Basic,
                 });
             }
@@ -995,7 +982,7 @@ fn host_list_row(host: &Host, alternate: bool, checked: bool) -> View<'_> {
                 tooltip::Position::Top,
             ),
             column![
-                heading(host.name.as_str(), 13)
+                heading(host.name.as_str())
                     .style(foreground.text_style())
                     .wrapping(text::Wrapping::WordOrGlyph),
                 caption(if wide {
@@ -1011,17 +998,12 @@ fn host_list_row(host: &Host, alternate: bool, checked: bool) -> View<'_> {
         .align_y(iced::Center)
         .spacing(8);
         let actions = row![
+            button(ui_text("编辑").style(subdued.text_style()))
+                .style(quiet)
+                .padding([4, 6])
+                .on_press(Message(Event::OpenHost(Some(host.id)))),
             button(
-                text("编辑")
-                    .size(SMALL_TEXT_SIZE)
-                    .style(subdued.text_style())
-            )
-            .style(quiet)
-            .padding([4, 6])
-            .on_press(Message(Event::OpenHost(Some(host.id)))),
-            button(
-                text("连接")
-                    .size(SMALL_TEXT_SIZE)
+                ui_text("连接")
                     .style(if checked { ON_PRIMARY.into() } else { ACCENT }.text_style())
             )
             .style(quiet)
@@ -1054,8 +1036,7 @@ fn host_list_row(host: &Host, alternate: bool, checked: bool) -> View<'_> {
             .wrap();
             host_list_columns([
                 name.into(),
-                text(identity)
-                    .size(SMALL_TEXT_SIZE)
+                ui_text(identity)
                     .style(foreground.text_style())
                     .wrapping(text::Wrapping::WordOrGlyph)
                     .into(),
@@ -1099,10 +1080,9 @@ fn host_list_row(host: &Host, alternate: bool, checked: bool) -> View<'_> {
 }
 
 fn host_selection_bar(count: usize, ids: Vec<i64>, all_selected: bool) -> View<'static> {
-    let mut actions =
-        row![container(heading(format!("已选择 {count} 台"), SMALL_TEXT_SIZE)).padding([3, 5]),]
-            .align_y(iced::Center)
-            .spacing(4);
+    let mut actions = row![container(heading(format!("已选择 {count} 台"))).padding([3, 5]),]
+        .align_y(iced::Center)
+        .spacing(4);
     for (glyph, label, color) in [
         (Icon::Terminal, "连接", TEXT),
         (Icon::Star, "收藏", TEXT),
@@ -1148,8 +1128,7 @@ fn host_selection_bar(count: usize, ids: Vec<i64>, all_selected: bool) -> View<'
 fn host_card(host: &Host) -> View<'_> {
     let mut labels = vec![
         container(
-            text(host.group.name.as_str())
-                .size(SMALL_TEXT_SIZE)
+            ui_text(host.group.name.as_str())
                 .style(MUTED.text_style())
                 .wrapping(text::Wrapping::WordOrGlyph),
         )
@@ -1159,8 +1138,7 @@ fn host_card(host: &Host) -> View<'_> {
     ];
     labels.extend(host.tags.iter().map(|tag| {
         container(
-            text(format!("# {tag}"))
-                .size(SMALL_TEXT_SIZE)
+            ui_text(format!("# {tag}"))
                 .style(ACCENT.text_style())
                 .wrapping(text::Wrapping::WordOrGlyph),
         )
@@ -1176,19 +1154,15 @@ fn host_card(host: &Host) -> View<'_> {
             Space::new().width(Fill),
             row![
                 dot(status_color(host.status)),
-                text(host.status.label())
-                    .size(SMALL_TEXT_SIZE)
-                    .style(status_color(host.status).text_style())
+                ui_text(host.status.label()).style(status_color(host.status).text_style())
             ]
             .spacing(5)
             .align_y(iced::Center),
         ]
         .align_y(iced::Center),
         column![
-            heading(host.name.as_str(), 16).wrapping(text::Wrapping::WordOrGlyph),
-            text(host_address(host))
-                .size(SMALL_TEXT_SIZE)
-                .font(Font::MONOSPACE)
+            heading(host.name.as_str()).wrapping(text::Wrapping::WordOrGlyph),
+            ui_text(host_address(host))
                 .style(MUTED.text_style())
                 .wrapping(text::Wrapping::WordOrGlyph),
         ]
@@ -1209,7 +1183,7 @@ fn host_card(host: &Host) -> View<'_> {
                 snap: true
             }),
             row![
-                button(text("编辑").size(SMALL_TEXT_SIZE))
+                button(ui_text("编辑"))
                     .style(quiet)
                     .padding([6, 9])
                     .on_press(Message(Event::OpenHost(Some(host.id)))),
@@ -1295,9 +1269,7 @@ fn control_icon(
 
 fn section_title(label: &'static str, kind: Category, enabled: bool) -> View<'static> {
     let mut title = row![
-        heading(label, SMALL_TEXT_SIZE)
-            .style(MUTED.text_style())
-            .width(Fill),
+        heading(label).style(MUTED.text_style()).width(Fill),
         button(icon(Icon::Plus, MUTED, 14))
             .style(quiet)
             .padding(5)
@@ -1319,7 +1291,7 @@ fn dialog<'a>(
     height: u32,
 ) -> View<'a> {
     let heading = row![
-        heading(title, 21).width(Fill),
+        heading(title).width(Fill),
         button(icon(Icon::Close, MUTED, 16))
             .style(quiet)
             .padding(6)
@@ -1348,7 +1320,7 @@ fn dialog<'a>(
 }
 
 fn section<'a>(title: &'static str, content: impl Into<View<'a>>) -> View<'a> {
-    container(column![heading(title, 14), content.into()].spacing(11))
+    container(column![heading(title), content.into()].spacing(11))
         .padding(12)
         .width(Fill)
         .style(|theme| card(theme, SIDEBAR, 8))
@@ -1363,15 +1335,10 @@ fn field<'a>(title: &'static str, content: impl Into<View<'a>>) -> View<'a> {
 }
 
 fn entry<'a>(field: Field, placeholder: &str, value: &str) -> text_input::TextInput<'a, Message> {
-    text_input(placeholder, value)
-        .size(13)
+    ui_input(placeholder, value)
         .padding(8)
         .style(input)
         .on_input(move |value| Message(Event::EditField(field, value)))
-}
-
-fn heading_small(value: &'static str) -> text::Text<'static> {
-    heading(value, 19)
 }
 
 fn dot<'a>(color: impl Into<UiColor>) -> View<'a> {
@@ -1394,7 +1361,7 @@ fn status_color(status: Status) -> UiColor {
 fn labeled(kind: Icon, label: &'static str, color: UiColor) -> View<'static> {
     row![
         icon(kind, color, 15),
-        text(label).size(13).style(color.text_style())
+        ui_text(label).style(color.text_style())
     ]
     .spacing(6)
     .align_y(iced::Center)

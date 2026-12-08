@@ -18,3 +18,22 @@
 SSH 主机校验继续由 OpenSSH 完成。应用使用 `StrictHostKeyChecking=ask` 让新指纹经用户选择，已知主机指纹变更保持拒绝。应用弹窗使用 askpass 通道，密码和指纹确认不经终端文本输入。
 
 客户端按桌面层、业务层和系统层组织。桌面层负责窗口与导航，业务层负责交互和用例，系统层提供本地数据、系统凭据、OpenSSH 和 PTY。共用界面样式放在源码根目录，供桌面和业务页面调用。
+
+## 字体配置
+
+启动时读取本地 TOML 文件。文件缺失时写入以下默认配置，已有配置文件保留。配置无效时使用内置默认值。修改后重启生效。
+
+```toml
+[font]
+family = "JetBrains Mono"
+size = 13.0
+line_height = 1.2
+```
+
+| 平台 | 配置文件 |
+| --- | --- |
+| Linux | `$XDG_CONFIG_HOME/oShell/config.toml`，未设置时用 `~/.config/oShell/config.toml` |
+| Windows | `%APPDATA%\oShell\config.toml` |
+| macOS | `~/Library/Application Support/oShell/config.toml` |
+
+界面和终端共用字体配置，标题保留半粗字重。JetBrains Mono 随客户端提供，中文由系统字体补齐。自定义字体可填写系统已安装的等宽字体族名称，以便终端按等宽网格显示。

@@ -1,7 +1,10 @@
 mod chrome;
 
 use iced::{
-    Element, Fill, Size, Subscription, Task, Theme, keyboard,
+    Element, Fill, Pixels, Size, Subscription, Task, Theme,
+    animation::{Animation, Easing},
+    keyboard,
+    time::{Duration, Instant},
     widget::{column, row, stack},
 };
 
@@ -14,14 +17,28 @@ use crate::{
         sql, tasks,
         terminal::{self, Navigation, Terminals},
     },
-    style,
+    config, style,
 };
 use chrome::WindowAction;
 
+const BUNDLED_FONTS: &[&[u8]] = &[
+    include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf"),
+    include_bytes!("../../assets/fonts/JetBrainsMono-SemiBold.ttf"),
+    include_bytes!("../../assets/fonts/JetBrainsMono-Bold.ttf"),
+    include_bytes!("../../assets/fonts/JetBrainsMono-Italic.ttf"),
+    include_bytes!("../../assets/fonts/JetBrainsMono-BoldItalic.ttf"),
+];
+
 pub(crate) fn run() -> iced::Result {
+    let font = config::typography();
     iced::application(Desktop::new, Desktop::update, Desktop::view)
         .title("oShell")
-        .default_font(style::UI_FONT)
+        .settings(iced::Settings {
+            default_font: font.font(),
+            default_text_size: Pixels(font.size),
+            fonts: BUNDLED_FONTS.iter().map(|&font| font.into()).collect(),
+            ..iced::Settings::default()
+        })
         .theme(|desktop: &Desktop| desktop.theme.clone())
         .subscription(Desktop::subscription)
         .window(iced::window::Settings {
@@ -39,7 +56,8 @@ struct Desktop {
     terminals: Terminals,
     settings: Settings,
     page: Page,
-    navigation_expanded: bool,
+    navigation: Animation<bool>,
+    navigation_frame: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +93,7 @@ enum Message {
     FocusSearch,
     Escape,
     ToggleNavigation,
+    NavigationFrame(Instant),
     ToggleTheme,
 }
 
@@ -86,7 +105,10 @@ impl Desktop {
             terminals: Terminals::new(),
             settings: Settings::default(),
             page: Page::Hosts,
-            navigation_expanded: false,
+            navigation: Animation::new(false)
+                .duration(Duration::from_millis(360))
+                .easing(Easing::Custom(navigation_spring)),
+            navigation_frame: Instant::now(),
         }
     }
 
@@ -137,7 +159,14 @@ impl Desktop {
             Message::Escape if self.page == Page::Settings => {
                 self.settings.update(settings::Message::Back)
             }
-            Message::ToggleNavigation => self.navigation_expanded = !self.navigation_expanded,
+            Message::ToggleNavigation => {
+                self.navigation_frame = Instant::now();
+                self.navigation
+                    .go_mut(!self.navigation.value(), self.navigation_frame);
+            }
+            Message::NavigationFrame(at) => {
+                self.navigation_frame = self.navigation_frame.max(at);
+            }
             Message::ToggleTheme => {
                 let light = !style::is_light(&self.theme);
                 self.theme = style::theme(light);
@@ -164,6 +193,10 @@ impl Desktop {
 
     fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![self.terminals.subscription().map(Message::Terminal)];
+        if self.navigation.is_animating(self.navigation_frame) {
+            subscriptions
+                .push(iced::time::every(Duration::from_millis(16)).map(Message::NavigationFrame));
+        }
         if !matches!(self.page, Page::Terminal(_)) || self.terminals.has_prompt() {
             subscriptions.push(iced::event::listen_with(|event, _, _| match event {
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
@@ -217,7 +250,11 @@ impl Desktop {
             layout
                 .push(
                     row![
-                        chrome::navigation(self.page, self.navigation_expanded),
+                        chrome::navigation(
+                            self.page,
+                            self.navigation.value(),
+                            self.navigation.interpolate(0.0, 1.0, self.navigation_frame),
+                        ),
                         body.push(page),
                     ]
                     .height(Fill),
@@ -235,4 +272,10 @@ impl Desktop {
             shell
         }
     }
+}
+
+fn navigation_spring(progress: f32) -> f32 {
+    // Unit step response of a critically damped spring (damping ratio = 1).
+    let response = |time: f32| 1.0 - (1.0 + time) * (-time).exp();
+    response(progress * 7.0) / response(7.0)
 }

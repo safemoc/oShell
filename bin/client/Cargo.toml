@@ -11,9 +11,11 @@ iced = { version = "0.14.0", features = ["svg", "tokio"] }
 iced_term = "0.8.0"
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "async-secret-service", "tokio", "crypto-rust"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
 shell-words = "1.1"
 tempfile = "3"
 tokio = { version = "1", features = ["rt"] }
+toml = "1"
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
 
@@ -22,3 +24,4 @@ product-name = "oShell"
 identifier = "com.safemoc.oshell"
 out-dir = "../../dist"
 category = "DeveloperTool"
+resources = [{ src = "assets/fonts/OFL.txt", target = "licenses/JetBrainsMono-OFL.txt" }]

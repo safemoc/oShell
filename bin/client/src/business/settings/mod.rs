@@ -1,11 +1,11 @@
 use iced::{
     Element, Fill, Task,
-    widget::{button, column, container, operation, row, rule, scrollable, text, text_input},
+    widget::{button, column, container, operation, row, rule, scrollable},
 };
 
 use crate::style::{
-    ACCENT, ACCENT_SURFACE, BORDER, CANVAS, FIELD, Icon, MUTED, PANEL, SIDEBAR, TEXT, UI_TEXT_SIZE,
-    caption, card, heading, icon, input, quiet, secondary, selected, surface,
+    ACCENT, ACCENT_SURFACE, BORDER, CANVAS, FIELD, Icon, MUTED, PANEL, SIDEBAR, TEXT, caption,
+    card, heading, icon, input, quiet, secondary, selected, surface, ui_input, ui_text,
 };
 
 const SEARCH_ID: &str = "settings-search";
@@ -147,7 +147,7 @@ impl Settings {
             button(
                 row![
                     icon(section.glyph(), if active { ACCENT } else { MUTED }, 16),
-                    text(section.name()).size(UI_TEXT_SIZE).width(Fill),
+                    ui_text(section.name()).width(Fill),
                 ]
                 .align_y(iced::Center)
                 .spacing(9),
@@ -161,12 +161,11 @@ impl Settings {
         .spacing(2);
         container(
             column![
-                container(heading("设置", 18)).padding([0, 7]),
-                text_input("搜索设置", &self.search)
+                container(heading("设置")).padding([0, 7]),
+                ui_input("搜索设置", &self.search)
                     .id(SEARCH_ID)
                     .on_input(Message::Search)
                     .padding([8, 10])
-                    .size(UI_TEXT_SIZE)
                     .style(input),
                 scrollable(navigation).height(Fill),
             ]
@@ -200,7 +199,7 @@ impl Settings {
                 container(icon(glyph, ACCENT, 23))
                     .padding(11)
                     .style(|theme| surface(theme, ACCENT_SURFACE, 9)),
-                column![heading(title, 26)]
+                column![heading(title)]
                     .extend(subtitle.map(Into::into))
                     .spacing(4),
             ]
@@ -214,9 +213,9 @@ impl Settings {
             content = content.push(
                 container(
                     column![
-                        heading(entry, 19),
+                        heading(entry),
                         caption("此选项待接入。"),
-                        button(text("返回基础设置").size(13))
+                        button(ui_text("返回基础设置"))
                             .padding([7, 10])
                             .style(secondary)
                             .on_press(Message::Back),
@@ -320,10 +319,7 @@ fn option_panel(
 fn option_row(label: &'static str, message: Message) -> Element<'static, Message> {
     button(
         row![
-            text(label)
-                .size(UI_TEXT_SIZE)
-                .style(TEXT.text_style())
-                .width(Fill),
+            ui_text(label).style(TEXT.text_style()).width(Fill),
             icon(Icon::Chevron, MUTED, 15)
         ]
         .spacing(9)

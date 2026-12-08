@@ -1,14 +1,16 @@
 use iced::{
-    Element, Fill, Length, Task, Theme, mouse,
+    Element, Fill, Length, Task, Theme, color, mouse,
     widget::{Space, button, column, container, mouse_area, row, scrollable, tooltip},
     window::{self, Direction},
 };
 
+use crate::config;
+
 use super::{
     Message, Page,
     style::{
-        ACCENT, BORDER, CLOSE_HOVER, FIELD, GOLD, Icon, MUTED, SIDEBAR, SUCCESS, TEXT,
-        UI_TEXT_SIZE, caption, card, heading, icon, quiet, selected, surface,
+        BORDER, CLOSE_HOVER, FIELD, GOLD, Icon, MUTED, SIDEBAR, SUCCESS, TEXT, caption, card,
+        heading, icon, is_light, quiet, surface,
     },
 };
 
@@ -38,7 +40,7 @@ pub(super) fn titlebar(page: Page) -> Element<'static, Message> {
         container(icon(Icon::Logo, TEXT, 17))
             .padding(5)
             .style(|theme| surface(theme, FIELD, 6)),
-        heading("oShell", 14),
+        heading("oShell"),
     ]
     .align_y(iced::Center)
     .spacing(8);
@@ -50,7 +52,7 @@ pub(super) fn titlebar(page: Page) -> Element<'static, Message> {
     let search = button(
         row![
             icon(Icon::Search, MUTED, 15),
-            caption(search_label).size(UI_TEXT_SIZE).width(Fill),
+            caption(search_label).width(Fill),
             container(caption(search_shortcut()))
                 .padding([1, 5])
                 .style(|theme| surface(theme, SIDEBAR, 4)),
@@ -131,15 +133,15 @@ fn close_button(theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
-pub(super) fn navigation(page: Page, expanded: bool) -> Element<'static, Message> {
-    let spacing = if expanded { 4 } else { 3 };
+pub(super) fn navigation(page: Page, expanded: bool, progress: f32) -> Element<'static, Message> {
+    let spacing = 3.0 + progress;
     let page_button = |glyph, label, target| {
         navigation_button(
             glyph,
             label,
             Message::ShowPage(target),
             page == target,
-            expanded,
+            progress,
         )
     };
     let modules = column![
@@ -149,7 +151,7 @@ pub(super) fn navigation(page: Page, expanded: bool) -> Element<'static, Message
             "终端工作区",
             Message::Terminal(crate::business::terminal::Message::Open),
             matches!(page, Page::Terminal(_)),
-            expanded,
+            progress,
         ),
         page_button(Icon::Folder, "文件管理", Page::Files),
         page_button(Icon::Code, "命令库", Page::CommandTemplates),
@@ -174,15 +176,24 @@ pub(super) fn navigation(page: Page, expanded: bool) -> Element<'static, Message
             toggle_label,
             Message::ToggleNavigation,
             false,
-            expanded,
+            progress,
         ),
     ]
     .spacing(spacing)
     .width(Fill)
     .align_x(iced::Center);
-    let mut items = column![].spacing(8).width(Fill);
-    if expanded {
-        items = items.push(quick_open());
+    let mut items = column![].width(Fill);
+    if progress > 0.0 {
+        let font = config::typography();
+        let quick_open_height = (font.size * font.line_height).max(16.0) + 16.0;
+        let quick_open = if progress == 1.0 {
+            quick_open()
+        } else {
+            Space::new().height(quick_open_height * progress).into()
+        };
+        items = items
+            .push(quick_open)
+            .push(Space::new().height(8.0 * progress));
     }
     items = items
         .push(
@@ -193,12 +204,13 @@ pub(super) fn navigation(page: Page, expanded: bool) -> Element<'static, Message
                 .width(Fill)
                 .height(Fill),
         )
+        .push(Space::new().height(8))
         .push(bottom);
 
     row![
         container(items)
-            .padding(8)
-            .width(if expanded { 219 } else { 51 })
+            .padding([8.0, 6.0 + 2.0 * progress])
+            .width(51.0 + (219.0 - 51.0) * progress)
             .height(Fill)
             .style(|theme| surface(theme, SIDEBAR, 0)),
         container(Space::new())
@@ -223,7 +235,7 @@ fn quick_open() -> Element<'static, Message> {
         button(
             row![
                 icon(Icon::Search, MUTED, 16),
-                caption("快速打开").size(UI_TEXT_SIZE).width(Fill),
+                caption("快速打开").width(Fill),
                 caption(search_shortcut()),
             ]
             .align_y(iced::Center)
@@ -243,18 +255,15 @@ fn navigation_button(
     label: &'static str,
     action: Message,
     active: bool,
-    expanded: bool,
+    progress: f32,
 ) -> Element<'static, Message> {
-    let mut content = row![icon(glyph, if active { ACCENT } else { MUTED }, 20)]
-        .height(if expanded { 31 } else { 28 })
+    let expanded = progress > 0.0;
+    let mut content = row![icon(glyph, MUTED, 20)]
+        .height(28.0 + 3.0 * progress)
         .align_y(iced::Center)
         .spacing(8);
-    if expanded {
-        content = content.push(if active {
-            heading(label, UI_TEXT_SIZE)
-        } else {
-            caption(label).size(UI_TEXT_SIZE)
-        });
+    if progress == 1.0 {
+        content = content.push(caption(label));
     }
     let entry = button(content)
         .width(if expanded {
@@ -262,13 +271,20 @@ fn navigation_button(
         } else {
             Length::Shrink
         })
-        .padding([1, if expanded { 9 } else { 7 }])
+        .padding([5.0, 9.0 + 2.0 * progress])
         .style(move |theme, status| {
-            if active {
-                selected(theme, status)
-            } else {
-                quiet(theme, status)
+            let style = quiet(theme, status);
+            if !active {
+                return style;
             }
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            let background = match (is_light(theme), hovered) {
+                (false, false) => color!(0x303135),
+                (false, true) => color!(0x37383c),
+                (true, false) => color!(0xe5e6e9),
+                (true, true) => color!(0xdfe0e3),
+            };
+            style.with_background(background)
         })
         .on_press(action);
     if expanded {

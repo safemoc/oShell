@@ -2,8 +2,10 @@ use std::{collections::HashMap, env, io};
 
 use iced_term::{
     ColorPalette, Terminal,
-    settings::{BackendSettings, Settings, ThemeSettings},
+    settings::{BackendSettings, FontSettings, Settings, ThemeSettings},
 };
+
+use crate::config;
 
 pub(crate) fn open_local(id: u64) -> io::Result<Terminal> {
     let (shell_variable, fallback_shell) = if cfg!(windows) {
@@ -29,9 +31,15 @@ pub(super) fn open(
         ("TERM".into(), "xterm-256color".into()),
         ("COLORTERM".into(), "truecolor".into()),
     ]);
+    let font = config::typography();
     Terminal::new(
         id,
         Settings {
+            font: FontSettings {
+                size: font.size,
+                scale_factor: font.line_height,
+                font_type: font.font(),
+            },
             backend: BackendSettings {
                 program,
                 working_directory: env::home_dir(),
@@ -39,7 +47,6 @@ pub(super) fn open(
                 args,
             },
             theme: ThemeSettings::new(Box::new(color_palette(false))),
-            ..Settings::default()
         },
     )
 }

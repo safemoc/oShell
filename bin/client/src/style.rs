@@ -4,6 +4,8 @@ use iced::{
     widget::{button, container, svg, text, text_input},
 };
 
+use crate::config;
+
 #[derive(Clone, Copy)]
 pub(crate) struct UiColor {
     dark: Color,
@@ -60,17 +62,6 @@ pub(crate) const SCRIM: UiColor = UiColor::new(
         ..color!(0x252d39)
     },
 );
-#[cfg(target_os = "windows")]
-pub(super) const UI_FONT: Font = Font::with_name("Microsoft YaHei UI");
-#[cfg(not(target_os = "windows"))]
-pub(super) const UI_FONT: Font = Font::DEFAULT;
-pub(crate) const UI_TEXT_SIZE: u32 = 14;
-pub(crate) const SMALL_TEXT_SIZE: u32 = 13;
-const STRONG: Font = Font {
-    weight: font::Weight::Semibold,
-    ..UI_FONT
-};
-
 pub(super) fn is_light(theme: &Theme) -> bool {
     !theme.extended_palette().is_dark
 }
@@ -107,12 +98,34 @@ pub(crate) fn input(theme: &Theme, status: text_input::Status) -> text_input::St
     style
 }
 
-pub(crate) fn heading<'a>(value: impl text::IntoFragment<'a>, size: u32) -> text::Text<'a> {
-    text(value).size(size).font(STRONG).style(TEXT.text_style())
+pub(crate) fn line_height() -> text::LineHeight {
+    text::LineHeight::Relative(config::typography().line_height)
+}
+
+pub(crate) fn ui_text<'a>(value: impl text::IntoFragment<'a>) -> text::Text<'a> {
+    text(value)
+        .line_height(line_height())
+        .shaping(text::Shaping::Advanced)
+}
+
+pub(crate) fn ui_input<'a, Message: Clone>(
+    placeholder: &str,
+    value: &str,
+) -> text_input::TextInput<'a, Message> {
+    text_input(placeholder, value).line_height(line_height())
+}
+
+pub(crate) fn heading<'a>(value: impl text::IntoFragment<'a>) -> text::Text<'a> {
+    ui_text(value)
+        .font(Font {
+            weight: font::Weight::Semibold,
+            ..config::typography().font()
+        })
+        .style(TEXT.text_style())
 }
 
 pub(crate) fn caption<'a>(value: impl text::IntoFragment<'a>) -> text::Text<'a> {
-    text(value).size(SMALL_TEXT_SIZE).style(MUTED.text_style())
+    ui_text(value).style(MUTED.text_style())
 }
 
 pub(crate) fn surface(theme: &Theme, color: impl Into<UiColor>, radius: u8) -> container::Style {

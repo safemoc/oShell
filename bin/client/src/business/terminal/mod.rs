@@ -4,13 +4,13 @@ use std::time::Duration;
 
 use iced::{
     Element, Fill, Subscription, Task,
-    widget::{Space, button, column, container, row, scrollable, sensor, text},
+    widget::{Space, button, column, container, row, scrollable, sensor},
 };
 use iced_term::{BackendCommand, Command, Event, Terminal, TerminalView, actions::Action};
 
 use super::hosts::{Library, Request};
 use crate::{
-    style::{self, RED, SIDEBAR, SMALL_TEXT_SIZE, quiet, selected},
+    style::{self, RED, SIDEBAR, quiet, selected, ui_text},
     system::{
         credentials::Secret,
         ssh::{ConnectionResult, PromptKind, SshSession},
@@ -309,8 +309,8 @@ impl Terminals {
         Some(
             container(
                 row![
-                    text(error).style(RED.text_style()).size(13).width(Fill),
-                    button(text("关闭").size(SMALL_TEXT_SIZE))
+                    ui_text(error).style(RED.text_style()).width(Fill),
+                    button(ui_text("关闭"))
                         .style(button::text)
                         .on_press(Message::DismissTerminalError),
                 ]
@@ -341,13 +341,11 @@ impl Terminals {
         let mut workspace = row![terminal].height(Fill);
         if self.monitor_visible {
             workspace = workspace.push(
-                container(
-                    column![text("监控").size(17), text("等待监控数据").size(13)].spacing(10),
-                )
-                .padding(14)
-                .width(180)
-                .height(Fill)
-                .style(container::rounded_box),
+                container(column![ui_text("监控"), ui_text("等待监控数据")].spacing(10))
+                    .padding(14)
+                    .width(180)
+                    .height(Fill)
+                    .style(container::rounded_box),
             );
         }
         Some(
@@ -355,8 +353,8 @@ impl Terminals {
                 .push(
                     container(
                         row![
-                            text(&session.title).size(SMALL_TEXT_SIZE).width(Fill),
-                            button(text("监控").size(SMALL_TEXT_SIZE))
+                            ui_text(&session.title).width(Fill),
+                            button(ui_text("监控"))
                                 .style(button::text)
                                 .on_press(Message::ToggleMonitor),
                         ]
@@ -382,7 +380,7 @@ impl Terminals {
                 }
                 tabs.push(
                     row![
-                        button(text(label).size(SMALL_TEXT_SIZE))
+                        button(ui_text(label))
                             .style(style)
                             .on_press(Message::Select(id)),
                         button("×")
