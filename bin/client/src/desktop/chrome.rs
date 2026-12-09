@@ -37,11 +37,14 @@ impl WindowAction {
 
 pub(super) fn titlebar(page: Page) -> Element<'static, Message> {
     let brand = row![
-        svg(svg::Handle::from_memory(
-            include_bytes!("../../assets/icons/mo.svg").as_slice()
-        ))
-        .width(26)
-        .height(26),
+        container(
+            svg(svg::Handle::from_memory(
+                include_bytes!("../../assets/icons/mo.svg").as_slice()
+            ))
+            .width(26)
+            .height(26),
+        )
+        .padding(iced::padding::bottom(8)),
         heading("oShell"),
     ]
     .align_y(iced::Center)

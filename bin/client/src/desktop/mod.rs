@@ -218,7 +218,17 @@ impl Desktop {
             .width(Fill)
             .height(Fill);
         if self.background_preview {
-            return chrome::window_frame(layout.push(Space::new().height(Fill)).into(), light);
+            let navigation = chrome::navigation(
+                self.page,
+                self.navigation.value(),
+                self.navigation.interpolate(0.0, 1.0, self.navigation_frame),
+            );
+            return chrome::window_frame(
+                layout
+                    .push(row![navigation, Space::new().width(Fill)].height(Fill))
+                    .into(),
+                light,
+            );
         }
 
         if let Some(error) = self.terminals.error_view() {
