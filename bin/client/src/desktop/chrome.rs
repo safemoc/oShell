@@ -37,6 +37,7 @@ impl WindowAction {
 
 const TITLEBAR_HORIZONTAL_PADDING: f32 = 6.0;
 const TITLEBAR_LOGO_SIZE: u32 = 26;
+const TITLEBAR_HEIGHT: f32 = 35.0;
 
 pub(super) fn titlebar(page: Page) -> Element<'static, Message> {
     let brand = row![
@@ -72,26 +73,17 @@ pub(super) fn titlebar(page: Page) -> Element<'static, Message> {
     .width(308)
     .style(quiet)
     .on_press(Message::FocusSearch);
-    let controls = row![
-        window_button(Icon::Minimize, "最小化", WindowAction::Minimize),
-        window_button(Icon::Maximize, "最大化 / 还原", WindowAction::Maximize),
-        window_button(Icon::Close, "关闭窗口", WindowAction::Close),
-    ]
-    .spacing(3)
-    .align_y(iced::Center);
     container(
         row![
             drag_region(brand.into()),
             container(search).style(|theme| card(theme, FIELD, 7)),
-            row![drag_region(Space::new().into()), controls]
-                .width(Fill)
-                .align_y(iced::Center),
+            drag_region(Space::new().into()),
         ]
         .align_y(iced::Center)
         .spacing(5),
     )
     .padding([0.0, TITLEBAR_HORIZONTAL_PADDING])
-    .height(35)
+    .height(TITLEBAR_HEIGHT)
     .width(Fill)
     .into()
 }
@@ -105,6 +97,23 @@ fn drag_region(content: Element<'static, Message>) -> Element<'static, Message> 
     )
     .on_press(Message::Window(WindowAction::Drag))
     .on_double_click(Message::Window(WindowAction::Maximize))
+    .into()
+}
+
+fn window_controls() -> Element<'static, Message> {
+    container(
+        row![
+            window_button(Icon::Minimize, "最小化", WindowAction::Minimize),
+            window_button(Icon::Maximize, "最大化 / 还原", WindowAction::Maximize),
+            window_button(Icon::Close, "关闭窗口", WindowAction::Close),
+        ]
+        .spacing(3)
+        .align_y(iced::Center),
+    )
+    .width(Fill)
+    .height(TITLEBAR_HEIGHT)
+    .align_x(iced::alignment::Horizontal::Right)
+    .align_y(iced::Center)
     .into()
 }
 
@@ -144,15 +153,13 @@ const NAVIGATION_ICON_SIZE: u32 = 20;
 
 pub(super) fn navigation(page: Page, expanded: bool, progress: f32) -> Element<'static, Message> {
     let spacing = 3.0 + progress;
-    let collapsed_width = 51.0;
-    let expanded_width = 219.0;
     let header_left = 4.0;
-    let header_right = 6.0;
+    let right_inset = 6.0;
     let button_inset = 8.0;
     let logo_center = TITLEBAR_HORIZONTAL_PADDING + TITLEBAR_LOGO_SIZE as f32 / 2.0;
     let button_left = logo_center - NAVIGATION_ICON_SIZE as f32 / 2.0 - button_inset;
     let collapsed_button_width = NAVIGATION_ICON_SIZE as f32 + 2.0 * button_inset;
-    let expanded_button_width = expanded_width - header_left - header_right;
+    let expanded_button_width = 209.0;
     let button_width =
         collapsed_button_width + (expanded_button_width - collapsed_button_width) * progress;
     let button_padding = iced::Padding::from([5.0, button_inset]);
@@ -231,10 +238,11 @@ pub(super) fn navigation(page: Page, expanded: bool, progress: f32) -> Element<'
     container(items)
         .padding(
             iced::Padding::new(8.0)
+                .top(2.0)
                 .left(button_left)
-                .right(header_left + (header_right - header_left) * progress),
+                .right(right_inset),
         )
-        .width(collapsed_width + (expanded_width - collapsed_width) * progress)
+        .width(button_left + button_width + right_inset)
         .height(Fill)
         .into()
 }
@@ -372,7 +380,8 @@ pub(super) fn window_frame(content: Element<'_, Message>, light: bool) -> Elemen
     .content_fit(ContentFit::Fill)
     .opacity(if light { 0.3_f32 } else { 1.0 });
     let content = container(content).padding(1).width(Fill).height(Fill);
-    stack![glow, resizable(content.into())].into()
+    let frame = stack![content, window_controls()];
+    stack![glow, resizable(frame.into())].into()
 }
 
 fn resizable(content: Element<'_, Message>) -> Element<'_, Message> {

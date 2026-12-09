@@ -4,7 +4,7 @@ use iced::{
 };
 
 use super::Message;
-use crate::style::SIDEBAR;
+use crate::style::HOSTS_PANEL;
 
 pub(super) fn view(content: Element<'_, Message>) -> Element<'_, Message> {
     stack![canvas(PanelBackground).width(Fill).height(Fill), content]
@@ -82,7 +82,7 @@ impl canvas::Program<Message> for PanelBackground {
             );
             path.close();
         });
-        frame.fill(&path, SIDEBAR.resolve(theme));
+        frame.fill(&path, HOSTS_PANEL.resolve(theme));
         vec![frame.into_geometry()]
     }
 }

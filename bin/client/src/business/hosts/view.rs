@@ -9,8 +9,8 @@ use iced::{
 };
 
 use super::{
-    Category, CategoryEditor, Dialog, Editor, Event, Field, Group, Host, HostDisplay, Library,
-    Message, Scope, Status, panel,
+    Category, CategoryEditor, Collection, Dialog, Editor, Event, Field, Group, Host, HostDisplay,
+    Library, Message, Scope, Status, panel,
 };
 use crate::{
     config,
@@ -23,6 +23,8 @@ use crate::{
 };
 
 const PAGE_INSET: u32 = 10;
+const PAGE_TOP_INSET: u32 = 4;
+const PAGE_LEFT_INSET: u32 = 2;
 const PAGE_GAP: u32 = 8;
 const CONTENT_INSET: u32 = 26;
 const HEADER_TOP: u32 = 24;
@@ -68,13 +70,17 @@ impl Library {
     pub(super) fn page(&self) -> View<'_> {
         let layout = responsive(move |size| {
             let sidebar_width = if size.width < 510.0 { 174 } else { 204 };
-            container(
-                row![self.sidebar(sidebar_width), self.workspace()]
-                    .spacing(PAGE_GAP)
-                    .height(Fill),
-            )
-            .padding(iced::padding::all(PAGE_INSET))
-            .into()
+            let content = row![self.sidebar(sidebar_width), self.workspace()]
+                .spacing(PAGE_GAP)
+                .width(Fill)
+                .height(Fill);
+            container(content)
+                .padding(
+                    iced::padding::all(PAGE_INSET)
+                        .top(PAGE_TOP_INSET)
+                        .left(PAGE_LEFT_INSET),
+                )
+                .into()
         });
         match &self.dialog {
             Some(Dialog::Host(editor)) => stack![layout, self.host_dialog(editor)].into(),
@@ -87,7 +93,7 @@ impl Library {
                     .align_right(Fill)
                     .padding(
                         Padding::ZERO
-                            .top(PAGE_INSET + HEADER_TOP + ACTION_TOP + ACTION_HEIGHT + 6)
+                            .top(PAGE_TOP_INSET + HEADER_TOP + ACTION_TOP + ACTION_HEIGHT + 6)
                             .right(PAGE_INSET + CONTENT_INSET)
                             .bottom(PAGE_INSET + 8)
                     ),
@@ -101,14 +107,23 @@ impl Library {
         let all = &self.inventory.hosts;
         let offline = all
             .iter()
-            .filter(|host| host.status == Status::Offline)
+            .filter(|host| Collection::Offline.includes(host))
             .count();
+        let collection_row = |glyph, collection: Collection, count| {
+            Self::navigation_row(
+                glyph,
+                collection.title(),
+                count,
+                self.collection == collection,
+                Event::SelectCollection(collection),
+            )
+        };
         let library = column![
             container(section_heading("主机库")).padding([5, 10]),
-            self.scope_row(Icon::Server, "全部主机", all.len(), Some(Scope::All)),
-            self.scope_row(Icon::Star, "收藏", 0, None),
-            self.scope_row(Icon::Clock, "最近使用", 0, None),
-            self.scope_row(Icon::Offline, "离线", offline, None),
+            collection_row(Icon::Server, Collection::All, all.len()),
+            collection_row(Icon::Star, Collection::Favorites, 0),
+            collection_row(Icon::Clock, Collection::Recent, 0),
+            collection_row(Icon::Offline, Collection::Offline, offline),
         ]
         .spacing(3);
         let mut groups =
@@ -134,7 +149,14 @@ impl Library {
             column![section_title("标签", Category::Tag, self.store.is_some())].spacing(3);
         for tag in &self.inventory.tags {
             let count = all.iter().filter(|host| host.tags.contains(tag)).count();
-            tags = tags.push(self.scope_row(Icon::Tag, tag, count, Some(Scope::Tag(tag.clone()))));
+            let scope = Scope::Tag(tag.clone());
+            tags = tags.push(Self::navigation_row(
+                Icon::Tag,
+                tag,
+                count,
+                self.scope == scope,
+                Event::Select(scope),
+            ));
         }
         if self.inventory.tags.is_empty() {
             tags = tags.push(container(caption("暂无标签")).padding([8, 10]));
@@ -152,12 +174,12 @@ impl Library {
         .into()
     }
 
-    fn scope_row<'a>(
-        &self,
+    fn navigation_row<'a>(
         glyph: Icon,
         label: impl text::IntoFragment<'a>,
         count: usize,
-        scope: Option<Scope>,
+        active: bool,
+        event: Event,
     ) -> View<'a> {
         let content = row![
             icon(glyph, ACCENT, 15),
@@ -168,12 +190,11 @@ impl Library {
         ]
         .spacing(8)
         .align_y(iced::Center);
-        let active = scope.as_ref() == Some(&self.scope);
         button(content)
             .padding([8, 11])
             .width(Fill)
             .style(if active { selected } else { quiet })
-            .on_press(Message(scope.map_or(Event::Noop, Event::Select)))
+            .on_press(Message(event))
             .into()
     }
 
@@ -249,6 +270,7 @@ impl Library {
             .inventory
             .hosts
             .iter()
+            .filter(|host| self.collection.includes(host))
             .filter(|host| match &self.scope {
                 Scope::All => true,
                 Scope::Group(group) => self.inventory.in_group(host, group),
@@ -267,14 +289,16 @@ impl Library {
                         .any(|value| value.to_lowercase().contains(&filter))
             })
             .collect::<Vec<_>>();
-        let title = match &self.scope {
-            Scope::All => "全部主机".to_owned(),
-            Scope::Group(group) => self.inventory.path(group),
-            Scope::Tag(tag) => format!("# {tag}"),
-        };
+        let typography = config::typography();
         let header = row![
             column![
-                heading(title).wrapping(text::Wrapping::WordOrGlyph),
+                heading(self.collection.title())
+                    .font(iced::Font {
+                        weight: iced::font::Weight::Bold,
+                        ..typography.font()
+                    })
+                    .size(typography.size + 5.0)
+                    .wrapping(text::Wrapping::WordOrGlyph),
                 caption(format!("{} 台主机 · 状态取自上次 SSH 连接", scoped.len()))
             ]
             .spacing(5)
@@ -349,14 +373,19 @@ impl Library {
                         .on_press(Message(Event::ClearFilters))
                 ]
             } else if self.store.is_some() {
-                column![
-                    heading("这里还没有主机"),
-                    caption("添加一台 SSH 主机，开始管理连接。"),
-                    button(labeled(Icon::Plus, "新增第一台主机", ACCENT))
-                        .style(secondary)
-                        .padding([8, 12])
-                        .on_press(Message(Event::OpenHost(None)))
-                ]
+                match self.collection {
+                    Collection::All => column![
+                        heading("这里还没有主机"),
+                        caption("添加一台 SSH 主机，开始管理连接。"),
+                        button(labeled(Icon::Plus, "新增第一台主机", ACCENT))
+                            .style(secondary)
+                            .padding([8, 12])
+                            .on_press(Message(Event::OpenHost(None)))
+                    ],
+                    Collection::Favorites => column![heading("暂无收藏的主机")],
+                    Collection::Recent => column![heading("暂无最近使用的主机")],
+                    Collection::Offline => column![heading("暂无离线主机")],
+                }
             } else {
                 column![heading("主机库不可用")]
             };
@@ -419,14 +448,18 @@ impl Library {
     fn workspace_toolbar(&self, groups: Vec<Option<i64>>) -> View<'_> {
         let all_collapsed =
             !groups.is_empty() && groups.iter().all(|id| self.collapsed_sections.contains(id));
-        responsive(move |size| {
+        let toolbar = responsive(move |size| {
             let find = row![
                 icon(Icon::Search, MUTED, 16),
                 ui_input("搜索名称、地址、标签", &self.search)
                     .id("host-search")
                     .padding([8, 5])
                     .on_input(|value| Message(Event::Search(value)))
-                    .style(input),
+                    .style(|theme, status| {
+                        let mut style = input(theme, status);
+                        style.border.width = 0.0;
+                        style
+                    }),
             ]
             .align_y(iced::Center)
             .spacing(4);
@@ -487,8 +520,24 @@ impl Library {
                     .into()
             }
         })
-        .height(Shrink)
-        .into()
+        .height(Shrink);
+        let mut content = column![toolbar].spacing(8);
+        if let Scope::Group(group) = &self.scope {
+            content = content.push(
+                button(
+                    row![
+                        icon(Icon::Close, MUTED, 12),
+                        caption(self.inventory.path(group)).wrapping(text::Wrapping::WordOrGlyph),
+                    ]
+                    .spacing(6)
+                    .align_y(iced::Center),
+                )
+                .style(secondary)
+                .padding([4, 8])
+                .on_press(Message(Event::Select(Scope::All))),
+            );
+        }
+        content.into()
     }
 
     fn host_section<'a>(&self, group: &Group, hosts: Vec<&'a Host>) -> View<'a> {
@@ -538,7 +587,15 @@ impl Library {
 
     fn host_results<'a>(&self, hosts: Vec<&'a Host>) -> View<'a> {
         match self.display {
-            HostDisplay::Cards => host_grid(hosts),
+            HostDisplay::Cards => grid(
+                hosts
+                    .into_iter()
+                    .map(|host| host_card(host, self.selected_hosts.contains(&host.id))),
+            )
+            .fluid(315)
+            .spacing(12)
+            .height(Shrink)
+            .into(),
             HostDisplay::List => column(hosts.into_iter().enumerate().map(|(index, host)| {
                 host_list_row(host, index % 2 != 0, self.selected_hosts.contains(&host.id))
             }))
@@ -851,15 +908,7 @@ impl Library {
     }
 }
 
-fn host_grid(hosts: Vec<&Host>) -> View<'_> {
-    grid(hosts.into_iter().map(host_card))
-        .fluid(315)
-        .spacing(12)
-        .height(Shrink)
-        .into()
-}
-
-fn host_address(host: &Host) -> String {
+fn host_address(host: &Host, show_default_port: bool) -> String {
     let endpoint = &host.endpoint;
     let address = if endpoint.address.contains(':') {
         format!("[{}]", endpoint.address)
@@ -871,7 +920,11 @@ fn host_address(host: &Host) -> String {
     } else {
         format!("{}@", endpoint.user)
     };
-    format!("{user}{address}:{}", endpoint.port)
+    if show_default_port || endpoint.port != 22 {
+        format!("{user}{address}:{}", endpoint.port)
+    } else {
+        format!("{user}{address}")
+    }
 }
 
 fn host_list_columns<'a>(cells: [View<'a>; 6]) -> View<'a> {
@@ -978,7 +1031,7 @@ fn host_list_header(ids: Vec<i64>, all_selected: bool, some_selected: bool) -> V
 fn host_list_row(host: &Host, alternate: bool, checked: bool) -> View<'_> {
     responsive(move |size| {
         let wide = size.width >= 640.0;
-        let identity = host_address(host);
+        let identity = host_address(host, true);
         let foreground = if checked { ON_PRIMARY.into() } else { TEXT };
         let subdued = if checked {
             color!(0xd9edff).into()
@@ -1146,82 +1199,65 @@ fn host_selection_bar(count: usize, ids: Vec<i64>, all_selected: bool) -> View<'
     .into()
 }
 
-fn host_card(host: &Host) -> View<'_> {
-    let mut labels = vec![
-        container(
-            ui_text(host.group.name.as_str())
-                .style(MUTED.text_style())
-                .wrapping(text::Wrapping::WordOrGlyph),
-        )
-        .padding([3, 6])
-        .style(|theme| surface(theme, FIELD, 4))
-        .into(),
-    ];
-    labels.extend(host.tags.iter().map(|tag| {
-        container(
-            ui_text(format!("# {tag}"))
-                .style(ACCENT.text_style())
-                .wrapping(text::Wrapping::WordOrGlyph),
-        )
-        .padding([3, 6])
-        .style(|theme| surface(theme, ACCENT_SURFACE, 4))
-        .into()
-    }));
-    let mut details = column![
-        row![
-            container(icon(Icon::Server, MUTED, 17))
-                .padding(8)
-                .style(|theme| surface(theme, FIELD, 8)),
-            Space::new().width(Fill),
-            row![
-                dot(status_color(host.status)),
-                ui_text(host.status.label()).style(status_color(host.status).text_style())
-            ]
-            .spacing(5)
-            .align_y(iced::Center),
-        ]
-        .align_y(iced::Center),
+fn host_card(host: &Host, checked: bool) -> View<'_> {
+    let id = host.id;
+    let status = status_color(host.status);
+    let content = container(
         column![
-            heading(host.name.as_str()).wrapping(text::Wrapping::WordOrGlyph),
-            ui_text(host_address(host))
-                .style(MUTED.text_style())
-                .wrapping(text::Wrapping::WordOrGlyph),
-        ]
-        .spacing(3),
-        row(labels).spacing(5).wrap(),
-    ]
-    .spacing(10);
-    if !host.notes.is_empty() {
-        details = details.push(caption(host.notes.as_str()).wrapping(text::Wrapping::WordOrGlyph));
-    }
-    container(
-        column![
-            details,
-            rule::horizontal(1).style(|theme| rule::Style {
-                color: BORDER.resolve(theme),
-                radius: 0.0.into(),
-                fill_mode: rule::FillMode::Full,
-                snap: true
-            }),
             row![
-                button(ui_text("编辑"))
-                    .style(quiet)
-                    .padding([6, 9])
-                    .on_press(Message(Event::OpenHost(Some(host.id)))),
+                container(icon(Icon::Server, MUTED, 16))
+                    .padding(9)
+                    .style(|theme| surface(theme, FIELD, 9)),
                 Space::new().width(Fill),
-                button(labeled(Icon::Arrow, "连接", ACCENT))
-                    .style(secondary)
-                    .padding([6, 9])
-                    .on_press(Message(Event::Connect(host.id))),
+                control_icon(Icon::Sliders, "编辑主机", Event::OpenHost(Some(id)), false),
+                selection_checkbox(checked, false, move |value| {
+                    Message(Event::SetHostSelected(id, value))
+                }),
             ]
+            .spacing(6)
+            .align_y(iced::Center),
+            column![
+                heading(host.name.as_str())
+                    .font(iced::Font {
+                        weight: iced::font::Weight::Bold,
+                        ..config::typography().font()
+                    })
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                caption(host_address(host, false)).wrapping(text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(2),
+            row![
+                dot(status),
+                caption(host.status.label()),
+                Space::new().width(Fill),
+                button(caption("连接").style(ACCENT.text_style()))
+                    .padding([3, 10])
+                    .style(|theme, status| {
+                        let mut style = secondary(theme, status);
+                        style.border.radius = 12.0.into();
+                        style
+                    })
+                    .on_press(Message(Event::Connect(id))),
+            ]
+            .spacing(6)
             .align_y(iced::Center),
         ]
-        .spacing(9),
+        .spacing(8),
     )
     .padding(13)
     .width(Fill)
-    .style(|theme| card(theme, PANEL, 10))
-    .into()
+    .style(move |theme| {
+        let mut style = card(theme, PANEL, 10);
+        if checked {
+            style.border.color = ACCENT.resolve(theme);
+            style.border.width = 2.0;
+        }
+        style
+    });
+    mouse_area(content)
+        .on_press(Message(Event::SetHostSelected(id, !checked)))
+        .interaction(mouse::Interaction::Pointer)
+        .into()
 }
 
 fn host_actions_menu() -> View<'static> {

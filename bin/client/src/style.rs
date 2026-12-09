@@ -38,8 +38,9 @@ impl From<Color> for UiColor {
     }
 }
 
-pub(crate) const CANVAS: UiColor = UiColor::new(color!(0x1e1f22), color!(0xffffff));
+pub(crate) const CANVAS: UiColor = UiColor::new(color!(0x222326), color!(0xffffff));
 pub(crate) const SIDEBAR: UiColor = UiColor::new(color!(0x25262a), color!(0xf0f1f4));
+pub(crate) const HOSTS_PANEL: UiColor = UiColor::new(color!(0x1c1d21), color!(0xf0f1f4));
 pub(crate) const PANEL: UiColor = UiColor::new(color!(0x2b2d30), color!(0xf8f9fb));
 pub(crate) const FIELD: UiColor = UiColor::new(color!(0x303237), color!(0xffffff));
 pub(crate) const BORDER: UiColor = UiColor::new(color!(0x3d4046), color!(0xd4d8e0));
@@ -244,7 +245,6 @@ pub(crate) enum Icon {
     ChevronDown,
     Search,
     Close,
-    Arrow,
     Terminal,
     Folder,
     Code,
@@ -290,7 +290,6 @@ pub(crate) fn icon<'a, M: 'a>(kind: Icon, color: impl Into<UiColor>, size: u32) 
         Icon::ChevronDown => "m6 9 6 6 6-6",
         Icon::Search => "M15.5 15.5 21 21M17 10.5a6.5 6.5 0 1 1-13 0 6.5 6.5 0 0 1 13 0z",
         Icon::Close => "M6 6l12 12M18 6 6 18",
-        Icon::Arrow => "M5 12h14m-5-5 5 5-5 5",
         Icon::Terminal => "M4 5h16v14H4zM8 9l3 3-3 3m6 0h3",
         Icon::Folder => {
             "M3 19V6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"

@@ -18,6 +18,7 @@ pub(crate) struct Library {
     store: Option<Store>,
     inventory: Inventory,
     error: Option<String>,
+    collection: Collection,
     scope: Scope,
     search: String,
     dialog: Option<Dialog>,
@@ -33,6 +34,33 @@ enum HostDisplay {
     #[default]
     Cards,
     List,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Collection {
+    All,
+    Favorites,
+    Recent,
+    Offline,
+}
+
+impl Collection {
+    fn title(self) -> &'static str {
+        match self {
+            Self::All => "全部主机",
+            Self::Favorites => "收藏",
+            Self::Recent => "最近使用",
+            Self::Offline => "离线",
+        }
+    }
+
+    fn includes(self, host: &Host) -> bool {
+        match self {
+            Self::All => true,
+            Self::Favorites | Self::Recent => false,
+            Self::Offline => host.status == Status::Offline,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -92,6 +120,7 @@ pub(crate) struct Message(Event);
 #[derive(Debug, Clone)]
 enum Event {
     Noop,
+    SelectCollection(Collection),
     Select(Scope),
     Search(String),
     ClearFilters,
@@ -148,6 +177,7 @@ impl Library {
             store: None,
             inventory: Inventory::default(),
             error: None,
+            collection: Collection::All,
             scope: Scope::All,
             search: String::new(),
             dialog: None,
@@ -175,6 +205,13 @@ impl Library {
         }
         match event {
             Event::Noop => {}
+            Event::SelectCollection(collection) => {
+                if self.collection != collection || self.scope != Scope::All {
+                    self.collection = collection;
+                    self.scope = Scope::All;
+                    self.selected_hosts.clear();
+                }
+            }
             Event::Select(scope) => {
                 if self.scope != scope {
                     self.selected_hosts.clear();
@@ -270,13 +307,16 @@ impl Library {
                 }
             }
             Event::SetDisplay(display) => {
-                self.display = display;
-                if display == HostDisplay::Cards {
+                if self.display != display {
                     self.selected_hosts.clear();
+                    self.display = display;
                 }
             }
             Event::SetHostSelected(id, selected) => {
                 if selected {
+                    if self.display == HostDisplay::Cards {
+                        self.selected_hosts.clear();
+                    }
                     self.selected_hosts.insert(id);
                 } else {
                     self.selected_hosts.remove(&id);

@@ -113,6 +113,7 @@ impl Desktop {
                 return match self.hosts.update(message) {
                     hosts::Effect::Ui(task) => task.map(Message::Hosts),
                     hosts::Effect::Connect(request) => {
+                        self.background_preview = false;
                         let navigation = self.terminals.open_ssh(
                             request,
                             style::is_light(&self.theme),
@@ -147,7 +148,13 @@ impl Desktop {
                     return self.hosts.focus_search().map(Message::Hosts);
                 }
             }
-            Message::Escape if self.background_preview => self.background_preview = false,
+            Message::Escape if self.background_preview => {
+                if self.page == Page::Hosts && self.hosts.dialog_open() {
+                    self.hosts.dismiss();
+                } else {
+                    self.background_preview = false;
+                }
+            }
             Message::Escape if self.terminals.has_prompt() => {
                 return self.update(Message::Terminal(terminal::Message::CancelSshPrompt));
             }
@@ -223,10 +230,13 @@ impl Desktop {
                 self.navigation.value(),
                 self.navigation.interpolate(0.0, 1.0, self.navigation_frame),
             );
+            let page = if self.page == Page::Hosts {
+                self.hosts.view().map(Message::Hosts)
+            } else {
+                Space::new().width(Fill).into()
+            };
             return chrome::window_frame(
-                layout
-                    .push(row![navigation, Space::new().width(Fill)].height(Fill))
-                    .into(),
+                layout.push(row![navigation, page].height(Fill)).into(),
                 light,
             );
         }
