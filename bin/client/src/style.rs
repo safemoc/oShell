@@ -253,7 +253,6 @@ pub(crate) enum Icon {
     Sparkles,
     Tools,
     Tasks,
-    Logo,
     Settings,
     Sliders,
     Keyboard,
@@ -310,7 +309,6 @@ pub(crate) fn icon<'a, M: 'a>(kind: Icon, color: impl Into<UiColor>, size: u32) 
             "M12 3 3.5 7.5v9L12 21l8.5-4.5v-9zM3.5 7.5 12 12l8.5-4.5M12 12v9M8 5l8.5 4.5"
         }
         Icon::Tasks => "m3 6 2 2 4-4m3 2h9M3 13h5m4 0h9M3 19h5m4 0h9",
-        Icon::Logo => "M4 8l5 4-5 4m8 0h8",
         Icon::Settings => {
             "M9.5 3h5l.6 2.1 2 .9 2-.8 2.5 4.3-1.5 1.5v2l1.5 1.5-2.5 4.3-2-.8-2 .9-.6 2.1h-5l-.6-2.1-2-.9-2 .8-2.5-4.3 1.5-1.5v-2L2.4 9.5l2.5-4.3 2 .8 2-.9zM15 12a3 3 0 1 0-6 0 3 3 0 1 0 6 0z"
         }

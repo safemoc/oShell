@@ -10,7 +10,7 @@ use iced::{
 
 use super::{
     Category, CategoryEditor, Dialog, Editor, Event, Field, Group, Host, HostDisplay, Library,
-    Message, Scope, Status,
+    Message, Scope, Status, panel,
 };
 use crate::{
     config,
@@ -22,6 +22,8 @@ use crate::{
     system::{credentials::Secret, ssh::Auth},
 };
 
+const PAGE_INSET: u32 = 10;
+const PAGE_GAP: u32 = 8;
 const CONTENT_INSET: u32 = 26;
 const HEADER_TOP: u32 = 24;
 const ACTION_TOP: u32 = 6;
@@ -64,8 +66,16 @@ type View<'a> = Element<'a, Message>;
 
 impl Library {
     pub(super) fn page(&self) -> View<'_> {
-        let layout = container(row![self.sidebar(), self.workspace()].height(Fill))
-            .style(|theme| surface(theme, CANVAS, 0));
+        let layout = responsive(move |size| {
+            let sidebar_width = if size.width < 510.0 { 174 } else { 204 };
+            container(
+                row![self.sidebar(sidebar_width), self.workspace()]
+                    .spacing(PAGE_GAP)
+                    .height(Fill),
+            )
+            .padding(iced::padding::all(PAGE_INSET))
+            .into()
+        });
         match &self.dialog {
             Some(Dialog::Host(editor)) => stack![layout, self.host_dialog(editor)].into(),
             Some(Dialog::Category(editor)) => stack![layout, self.category_dialog(editor)].into(),
@@ -77,9 +87,9 @@ impl Library {
                     .align_right(Fill)
                     .padding(
                         Padding::ZERO
-                            .top(HEADER_TOP + ACTION_TOP + ACTION_HEIGHT + 6)
-                            .right(CONTENT_INSET)
-                            .bottom(8)
+                            .top(PAGE_INSET + HEADER_TOP + ACTION_TOP + ACTION_HEIGHT + 6)
+                            .right(PAGE_INSET + CONTENT_INSET)
+                            .bottom(PAGE_INSET + 8)
                     ),
             ]
             .into(),
@@ -87,7 +97,7 @@ impl Library {
         }
     }
 
-    fn sidebar(&self) -> View<'_> {
+    fn sidebar(&self, width: u32) -> View<'_> {
         let all = &self.inventory.hosts;
         let offline = all
             .iter()
@@ -130,20 +140,16 @@ impl Library {
             tags = tags.push(container(caption("暂无标签")).padding([8, 10]));
         }
         let navigation = column![library, groups, tags].spacing(15);
-        container(scrollable(navigation).height(Fill))
-            .padding([10, 10])
-            .width(204)
-            .height(Fill)
-            .style(|theme| {
-                container::Style::default()
-                    .background(SIDEBAR.resolve(theme))
-                    .border(Border {
-                        color: BORDER.resolve(theme),
-                        width: 1.0,
-                        ..Border::default()
-                    })
-            })
-            .into()
+        container(panel::view(
+            container(scrollable(navigation).height(Fill))
+                .padding([10, 10])
+                .width(Fill)
+                .height(Fill)
+                .into(),
+        ))
+        .width(width)
+        .height(Fill)
+        .into()
     }
 
     fn scope_row<'a>(
@@ -393,9 +399,12 @@ impl Library {
         let inset = iced::padding::horizontal(CONTENT_INSET);
         let mut workspace = column![
             container(header).padding(inset.top(HEADER_TOP).bottom(16)),
-            scrollable(container(body).padding(inset.bottom(24)).width(Fill))
-                .width(Fill)
-                .height(Fill),
+            container(
+                scrollable(container(body).padding(inset.bottom(24)).width(Fill))
+                    .width(Fill)
+                    .height(Fill),
+            )
+            .padding(Padding::ZERO.right(4).bottom(8)),
         ]
         .width(Fill)
         .height(Fill);
@@ -404,7 +413,7 @@ impl Library {
         {
             workspace = workspace.push(host_selection_bar(self.selected_hosts.len(), ids, all));
         }
-        workspace.into()
+        panel::view(workspace.into())
     }
 
     fn workspace_toolbar(&self, groups: Vec<Option<i64>>) -> View<'_> {

@@ -1,4 +1,5 @@
 mod model;
+mod panel;
 mod view;
 
 use std::collections::HashSet;

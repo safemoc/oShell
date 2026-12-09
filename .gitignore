@@ -1,3 +1,7 @@
 /target/
 /dist/
 .idea
+.agents
+.aws
+.codex
+.qoder

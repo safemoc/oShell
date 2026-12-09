@@ -7,7 +7,7 @@ description = "A local-first SSH desktop workspace"
 publish = false
 
 [dependencies]
-iced = { version = "0.14.0", features = ["svg", "tokio"] }
+iced = { version = "0.14.0", features = ["advanced", "svg", "tokio"] }
 iced_term = "0.8.0"
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "async-secret-service", "tokio", "crypto-rust"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
@@ -16,6 +16,7 @@ shell-words = "1.1"
 tempfile = "3"
 tokio = { version = "1", features = ["rt"] }
 toml = "1"
+unicode-script = "0.5"
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
 
@@ -24,4 +25,7 @@ product-name = "oShell"
 identifier = "com.safemoc.oshell"
 out-dir = "../../dist"
 category = "DeveloperTool"
-resources = [{ src = "assets/fonts/OFL.txt", target = "licenses/JetBrainsMono-OFL.txt" }]
+resources = [
+    { src = "assets/fonts/OFL.txt", target = "licenses/JetBrainsMono-OFL.txt" },
+    { src = "assets/fonts/NotoSansCJK-OFL.txt", target = "licenses/NotoSansCJK-OFL.txt" },
+]

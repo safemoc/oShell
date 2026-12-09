@@ -1,11 +1,12 @@
 mod chrome;
+mod fonts;
 
 use iced::{
     Element, Fill, Pixels, Size, Subscription, Task, Theme,
     animation::{Animation, Easing},
     keyboard,
     time::{Duration, Instant},
-    widget::{column, row, stack},
+    widget::{Space, column, row, stack},
 };
 
 use crate::{
@@ -21,22 +22,14 @@ use crate::{
 };
 use chrome::WindowAction;
 
-const BUNDLED_FONTS: &[&[u8]] = &[
-    include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf"),
-    include_bytes!("../../assets/fonts/JetBrainsMono-SemiBold.ttf"),
-    include_bytes!("../../assets/fonts/JetBrainsMono-Bold.ttf"),
-    include_bytes!("../../assets/fonts/JetBrainsMono-Italic.ttf"),
-    include_bytes!("../../assets/fonts/JetBrainsMono-BoldItalic.ttf"),
-];
-
 pub(crate) fn run() -> iced::Result {
     let font = config::typography();
+    fonts::configure(font.cjk_family());
     iced::application(Desktop::new, Desktop::update, Desktop::view)
         .title("oShell")
         .settings(iced::Settings {
             default_font: font.font(),
             default_text_size: Pixels(font.size),
-            fonts: BUNDLED_FONTS.iter().map(|&font| font.into()).collect(),
             ..iced::Settings::default()
         })
         .theme(|desktop: &Desktop| desktop.theme.clone())
@@ -52,6 +45,7 @@ pub(crate) fn run() -> iced::Result {
 
 struct Desktop {
     theme: Theme,
+    background_preview: bool,
     hosts: Library,
     terminals: Terminals,
     settings: Settings,
@@ -101,6 +95,7 @@ impl Desktop {
     fn new() -> Self {
         Self {
             theme: style::theme(false),
+            background_preview: true,
             hosts: Library::new(),
             terminals: Terminals::new(),
             settings: Settings::default(),
@@ -152,6 +147,7 @@ impl Desktop {
                     return self.hosts.focus_search().map(Message::Hosts);
                 }
             }
+            Message::Escape if self.background_preview => self.background_preview = false,
             Message::Escape if self.terminals.has_prompt() => {
                 return self.update(Message::Terminal(terminal::Message::CancelSshPrompt));
             }
@@ -217,9 +213,14 @@ impl Desktop {
     }
 
     fn view(&self) -> Element<'_, Message> {
+        let light = style::is_light(&self.theme);
         let mut layout = column![chrome::titlebar(self.page)]
             .width(Fill)
             .height(Fill);
+        if self.background_preview {
+            return chrome::window_frame(layout.push(Space::new().height(Fill)).into(), light);
+        }
+
         if let Some(error) = self.terminals.error_view() {
             layout = layout.push(error.map(Message::Terminal));
         }
@@ -239,7 +240,7 @@ impl Desktop {
             Page::Tasks => tasks::view(),
         };
         let body = column![page].width(Fill).height(Fill);
-        let shell = chrome::resizable(
+        let shell = chrome::window_frame(
             layout
                 .push(
                     row![
@@ -255,9 +256,10 @@ impl Desktop {
                 .push(chrome::footer(
                     self.hosts.counts(),
                     self.terminals.count(),
-                    style::is_light(&self.theme),
+                    light,
                 ))
                 .into(),
+            light,
         );
         if let Some(prompt) = self.terminals.prompt_view() {
             stack![shell, prompt.map(Message::Terminal)].into()

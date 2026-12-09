@@ -1,6 +1,6 @@
 use iced::{
-    Element, Fill, Length, Task, Theme, color, mouse,
-    widget::{Space, button, column, container, mouse_area, row, scrollable, tooltip},
+    ContentFit, Element, Fill, Length, Task, Theme, color, mouse,
+    widget::{Space, button, column, container, mouse_area, row, scrollable, stack, svg, tooltip},
     window::{self, Direction},
 };
 
@@ -9,8 +9,8 @@ use crate::config;
 use super::{
     Message, Page,
     style::{
-        BORDER, CLOSE_HOVER, FIELD, GOLD, Icon, MUTED, SIDEBAR, SUCCESS, TEXT, caption, card,
-        heading, icon, is_light, quiet, surface,
+        BORDER, CLOSE_HOVER, FIELD, GOLD, Icon, MUTED, SIDEBAR, SUCCESS, caption, card, heading,
+        icon, is_light, quiet, surface,
     },
 };
 
@@ -37,13 +37,15 @@ impl WindowAction {
 
 pub(super) fn titlebar(page: Page) -> Element<'static, Message> {
     let brand = row![
-        container(icon(Icon::Logo, TEXT, 17))
-            .padding(5)
-            .style(|theme| surface(theme, FIELD, 6)),
+        svg(svg::Handle::from_memory(
+            include_bytes!("../../assets/icons/mo.svg").as_slice()
+        ))
+        .width(26)
+        .height(26),
         heading("oShell"),
     ]
     .align_y(iced::Center)
-    .spacing(8);
+    .spacing(4);
     let search_label = if page == Page::Settings {
         "搜索设置"
     } else {
@@ -85,7 +87,6 @@ pub(super) fn titlebar(page: Page) -> Element<'static, Message> {
     .padding([0, 6])
     .height(35)
     .width(Fill)
-    .style(|theme| surface(theme, SIDEBAR, 0))
     .into()
 }
 
@@ -207,19 +208,11 @@ pub(super) fn navigation(page: Page, expanded: bool, progress: f32) -> Element<'
         .push(Space::new().height(8))
         .push(bottom);
 
-    row![
-        container(items)
-            .padding([8.0, 6.0 + 2.0 * progress])
-            .width(51.0 + (219.0 - 51.0) * progress)
-            .height(Fill)
-            .style(|theme| surface(theme, SIDEBAR, 0)),
-        container(Space::new())
-            .width(1)
-            .height(Fill)
-            .style(|theme| surface(theme, BORDER, 0)),
-    ]
-    .height(Fill)
-    .into()
+    container(items)
+        .padding([8.0, 6.0 + 2.0 * progress])
+        .width(51.0 + (219.0 - 51.0) * progress)
+        .height(Fill)
+        .into()
 }
 
 fn search_shortcut() -> &'static str {
@@ -327,7 +320,6 @@ pub(super) fn footer(
     )
     .padding([2, 10])
     .width(Fill)
-    .style(|theme| surface(theme, SIDEBAR, 0))
     .into()
 }
 
@@ -350,7 +342,18 @@ fn theme_button(light: bool) -> Element<'static, Message> {
     .into()
 }
 
-pub(super) fn resizable(content: Element<'_, Message>) -> Element<'_, Message> {
+pub(super) fn window_frame(content: Element<'_, Message>, light: bool) -> Element<'_, Message> {
+    let glow = svg(svg::Handle::from_memory(
+        include_bytes!("../../assets/window-glow.svg").as_slice(),
+    ))
+    .width(Fill)
+    .height(Fill)
+    .content_fit(ContentFit::Fill)
+    .opacity(if light { 0.3_f32 } else { 1.0 });
+    stack![glow, resizable(content)].into()
+}
+
+fn resizable(content: Element<'_, Message>) -> Element<'_, Message> {
     use Direction::{East, North, NorthEast, NorthWest, South, SouthEast, SouthWest, West};
     use mouse::Interaction as Cursor;
     const HANDLE: Length = Length::Fixed(5.0);
@@ -382,7 +385,6 @@ pub(super) fn resizable(content: Element<'_, Message>) -> Element<'_, Message> {
     ])
     .width(Fill)
     .height(Fill)
-    .style(|theme| surface(theme, SIDEBAR, 0))
     .into()
 }
 

@@ -26,6 +26,7 @@ SSH 主机校验继续由 OpenSSH 完成。应用使用 `StrictHostKeyChecking=a
 ```toml
 [font]
 family = "JetBrains Mono"
+cjk_family = "Noto Sans CJK SC"
 size = 13.0
 line_height = 1.2
 ```
@@ -36,4 +37,8 @@ line_height = 1.2
 | Windows | `%APPDATA%\oShell\config.toml` |
 | macOS | `~/Library/Application Support/oShell/config.toml` |
 
-界面和终端共用字体配置，标题保留半粗字重。JetBrains Mono 随客户端提供，中文由系统字体补齐。自定义字体可填写系统已安装的等宽字体族名称，以便终端按等宽网格显示。
+界面和终端共用字体配置。JetBrains Mono 用于英文和数字，Noto Sans CJK SC 用于中文，两套字体均编入客户端。启动时，`desktop/fonts.rs` 将字体注册到 Iced 的共享渲染器，覆盖界面文字、输入框和终端输出。同名字体已在系统安装时，客户端仍使用内置版本。
+
+已有配置缺少 `cjk_family` 或指定旧版的微软雅黑系列时，运行时使用 Noto Sans CJK SC。其它自定义字体继续从配置读取。自定义 `family` 时可填写系统已安装的等宽字体族名称，以便终端按等宽网格显示。
+
+内置 Noto Sans CJK SC 采用官方 2.004 的简体中文可变 TTF，单文件包含多个字重。两套字体的版权与许可文件随安装包分发。[Noto Sans CJK 2.004](https://github.com/notofonts/noto-cjk/releases/tag/Sans2.004)

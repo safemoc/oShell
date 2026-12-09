@@ -4,8 +4,8 @@ use iced::{
 };
 
 use crate::style::{
-    ACCENT, ACCENT_SURFACE, BORDER, CANVAS, FIELD, Icon, MUTED, PANEL, SIDEBAR, TEXT, caption,
-    card, heading, icon, input, quiet, secondary, selected, surface, ui_input, ui_text,
+    ACCENT, ACCENT_SURFACE, BORDER, FIELD, Icon, MUTED, PANEL, SIDEBAR, TEXT, caption, card,
+    heading, icon, input, quiet, secondary, selected, surface, ui_input, ui_text,
 };
 
 const SEARCH_ID: &str = "settings-search";
@@ -244,7 +244,6 @@ impl Settings {
         )
         .width(Fill)
         .height(Fill)
-        .style(|theme| surface(theme, CANVAS, 0))
         .into()
     }
 }

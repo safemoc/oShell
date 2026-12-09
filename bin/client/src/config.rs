@@ -10,6 +10,9 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
+pub(crate) const DEFAULT_LATIN_FAMILY: &str = "JetBrains Mono";
+pub(crate) const DEFAULT_CJK_FAMILY: &str = "Noto Sans CJK SC";
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Config {
@@ -20,6 +23,7 @@ struct Config {
 #[serde(default)]
 pub(crate) struct Typography {
     family: String,
+    cjk_family: String,
     pub(crate) size: f32,
     pub(crate) line_height: f32,
 }
@@ -27,7 +31,8 @@ pub(crate) struct Typography {
 impl Default for Typography {
     fn default() -> Self {
         Self {
-            family: "JetBrains Mono".into(),
+            family: DEFAULT_LATIN_FAMILY.into(),
+            cjk_family: DEFAULT_CJK_FAMILY.into(),
             size: 13.0,
             line_height: 1.2,
         }
@@ -37,6 +42,17 @@ impl Default for Typography {
 impl Typography {
     pub(crate) fn font(&'static self) -> iced::Font {
         iced::Font::with_name(self.family.trim())
+    }
+
+    pub(crate) fn cjk_family(&self) -> &str {
+        let family = self.cjk_family.trim();
+        if family.eq_ignore_ascii_case("Microsoft YaHei")
+            || family.eq_ignore_ascii_case("Microsoft YaHei UI")
+            || matches!(family, "微软雅黑" | "微软雅黑 UI")
+        {
+            return DEFAULT_CJK_FAMILY;
+        }
+        family
     }
 }
 
@@ -99,6 +115,7 @@ fn parse(source: &str) -> Result<Config, Box<dyn Error>> {
     let config: Config = toml::from_str(source)?;
     let font = &config.font;
     if font.family.trim().is_empty()
+        || font.cjk_family().is_empty()
         || !font.size.is_finite()
         || font.size <= 0.0
         || !font.line_height.is_finite()
@@ -108,4 +125,24 @@ fn parse(source: &str) -> Result<Config, Box<dyn Error>> {
         return Err(io::Error::other("字体名称不能为空，字号和行高须为有限正数").into());
     }
     Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_yahei_config_resolves_to_bundled_noto() {
+        let config = parse(
+            r#"
+            [font]
+            cjk_family = "Microsoft YaHei"
+            size = 15.0
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(config.font.cjk_family(), DEFAULT_CJK_FAMILY);
+        assert_eq!(config.font.size, 15.0);
+    }
 }

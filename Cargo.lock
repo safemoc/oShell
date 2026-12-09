@@ -2718,6 +2718,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "unicode-script",
  "uuid",
  "zeroize",
 ]
