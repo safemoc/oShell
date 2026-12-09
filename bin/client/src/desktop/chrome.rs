@@ -212,7 +212,11 @@ pub(super) fn navigation(page: Page, expanded: bool, progress: f32) -> Element<'
         .push(bottom);
 
     container(items)
-        .padding([8.0, 6.0 + 2.0 * progress])
+        .padding(
+            iced::Padding::new(8.0)
+                .left(2.0 + 2.0 * progress)
+                .right(6.0 + 2.0 * progress),
+        )
         .width(51.0 + (219.0 - 51.0) * progress)
         .height(Fill)
         .into()
@@ -262,12 +266,9 @@ fn navigation_button(
         content = content.push(caption(label));
     }
     let entry = button(content)
-        .width(if expanded {
-            Length::Fill
-        } else {
-            Length::Shrink
-        })
-        .padding([5.0, 9.0 + 2.0 * progress])
+        .width(Length::Fill)
+        // 图标 x = 2 + 2·progress + padding，起止两端需分别落在折叠态的 13.5 px 与展开态的 15 px。
+        .padding([5.0, 11.5 - 0.5 * progress])
         .style(move |theme, status| {
             let style = quiet(theme, status);
             if !active {
