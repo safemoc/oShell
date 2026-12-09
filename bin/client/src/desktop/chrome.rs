@@ -347,7 +347,7 @@ pub(super) fn footer(
         .spacing(8)
         .align_y(iced::Center),
     )
-    .padding([2, 10])
+    .padding([0, 10])
     .width(Fill)
     .into()
 }
@@ -359,8 +359,8 @@ fn theme_button(light: bool) -> Element<'static, Message> {
         (Icon::Bulb, MUTED, "切换到浅色模式")
     };
     tooltip(
-        button(icon(glyph, color, 22))
-            .padding([3, 6])
+        button(icon(glyph, color, 18))
+            .padding([0, 7])
             .style(quiet)
             .on_press(Message::ToggleTheme),
         container(caption(label))

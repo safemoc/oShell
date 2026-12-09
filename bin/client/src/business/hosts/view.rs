@@ -109,6 +109,7 @@ impl Library {
                 .padding(
                     iced::padding::all(PAGE_INSET)
                         .top(PAGE_TOP_INSET)
+                        .bottom(PAGE_TOP_INSET)
                         .left(PAGE_LEFT_INSET),
                 )
                 .into()
