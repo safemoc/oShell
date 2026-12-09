@@ -35,14 +35,17 @@ impl WindowAction {
     }
 }
 
+const TITLEBAR_HORIZONTAL_PADDING: f32 = 6.0;
+const TITLEBAR_LOGO_SIZE: u32 = 26;
+
 pub(super) fn titlebar(page: Page) -> Element<'static, Message> {
     let brand = row![
         container(
             svg(svg::Handle::from_memory(
                 include_bytes!("../../assets/icons/mo.svg").as_slice()
             ))
-            .width(26)
-            .height(26),
+            .width(TITLEBAR_LOGO_SIZE)
+            .height(TITLEBAR_LOGO_SIZE),
         )
         .padding(iced::padding::bottom(8)),
         heading("oShell"),
@@ -87,7 +90,7 @@ pub(super) fn titlebar(page: Page) -> Element<'static, Message> {
         .align_y(iced::Center)
         .spacing(5),
     )
-    .padding([0, 6])
+    .padding([0.0, TITLEBAR_HORIZONTAL_PADDING])
     .height(35)
     .width(Fill)
     .into()
@@ -137,8 +140,22 @@ fn close_button(theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+const NAVIGATION_ICON_SIZE: u32 = 20;
+
 pub(super) fn navigation(page: Page, expanded: bool, progress: f32) -> Element<'static, Message> {
     let spacing = 3.0 + progress;
+    let collapsed_width = 51.0;
+    let expanded_width = 219.0;
+    let header_left = 4.0;
+    let header_right = 6.0;
+    let button_inset = 8.0;
+    let logo_center = TITLEBAR_HORIZONTAL_PADDING + TITLEBAR_LOGO_SIZE as f32 / 2.0;
+    let button_left = logo_center - NAVIGATION_ICON_SIZE as f32 / 2.0 - button_inset;
+    let collapsed_button_width = NAVIGATION_ICON_SIZE as f32 + 2.0 * button_inset;
+    let expanded_button_width = expanded_width - header_left - header_right;
+    let button_width =
+        collapsed_button_width + (expanded_button_width - collapsed_button_width) * progress;
+    let button_padding = iced::Padding::from([5.0, button_inset]);
     let page_button = |glyph, label, target| {
         navigation_button(
             glyph,
@@ -146,6 +163,7 @@ pub(super) fn navigation(page: Page, expanded: bool, progress: f32) -> Element<'
             Message::ShowPage(target),
             page == target,
             progress,
+            button_padding,
         )
     };
     let modules = column![
@@ -156,6 +174,7 @@ pub(super) fn navigation(page: Page, expanded: bool, progress: f32) -> Element<'
             Message::Terminal(crate::business::terminal::Message::Open),
             matches!(page, Page::Terminal(_)),
             progress,
+            button_padding,
         ),
         page_button(Icon::Folder, "文件管理", Page::Files),
         page_button(Icon::Code, "命令库", Page::CommandTemplates),
@@ -181,43 +200,41 @@ pub(super) fn navigation(page: Page, expanded: bool, progress: f32) -> Element<'
             Message::ToggleNavigation,
             false,
             progress,
+            button_padding,
         ),
     ]
     .spacing(spacing)
-    .width(Fill)
+    .width(button_width)
     .align_x(iced::Center);
-    let mut items = column![].width(Fill);
-    if progress > 0.0 {
+    let quick_open = if progress == 1.0 {
+        quick_open()
+    } else {
         let font = config::typography();
         let quick_open_height = (font.size * font.line_height).max(16.0) + 16.0;
-        let quick_open = if progress == 1.0 {
-            quick_open()
-        } else {
-            Space::new().height(quick_open_height * progress).into()
-        };
-        items = items
-            .push(quick_open)
-            .push(Space::new().height(8.0 * progress));
-    }
-    items = items
-        .push(
-            scrollable(modules)
-                .direction(scrollable::Direction::Vertical(
-                    scrollable::Scrollbar::new().width(3).scroller_width(3),
-                ))
-                .width(Fill)
-                .height(Fill),
-        )
-        .push(Space::new().height(8))
-        .push(bottom);
+        Space::new().height(quick_open_height * progress).into()
+    };
+    // Keep the header slot even at zero height so the scrollable retains its state.
+    let items = column![
+        container(quick_open)
+            .padding(iced::padding::left(header_left - button_left).bottom(8.0 * progress),),
+        scrollable(modules)
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new().width(3).scroller_width(3),
+            ))
+            .width(button_width)
+            .height(Fill),
+        Space::new().height(8),
+        bottom,
+    ]
+    .width(Fill);
 
     container(items)
         .padding(
             iced::Padding::new(8.0)
-                .left(2.0 + 2.0 * progress)
-                .right(6.0 + 2.0 * progress),
+                .left(button_left)
+                .right(header_left + (header_right - header_left) * progress),
         )
-        .width(51.0 + (219.0 - 51.0) * progress)
+        .width(collapsed_width + (expanded_width - collapsed_width) * progress)
         .height(Fill)
         .into()
 }
@@ -242,7 +259,7 @@ fn quick_open() -> Element<'static, Message> {
             .spacing(8),
         )
         .width(Fill)
-        .padding([8, 9])
+        .padding(iced::Padding::new(8.0).left(7.0).right(9.0))
         .style(quiet)
         .on_press(Message::FocusSearch),
     )
@@ -256,9 +273,10 @@ fn navigation_button(
     action: Message,
     active: bool,
     progress: f32,
+    padding: iced::Padding,
 ) -> Element<'static, Message> {
     let expanded = progress > 0.0;
-    let mut content = row![icon(glyph, MUTED, 20)]
+    let mut content = row![icon(glyph, MUTED, NAVIGATION_ICON_SIZE)]
         .height(28.0 + 3.0 * progress)
         .align_y(iced::Center)
         .spacing(8);
@@ -266,9 +284,8 @@ fn navigation_button(
         content = content.push(caption(label));
     }
     let entry = button(content)
-        .width(Length::Fill)
-        // 图标 x = 2 + 2·progress + padding，起止两端需分别落在折叠态的 13.5 px 与展开态的 15 px。
-        .padding([5.0, 11.5 - 0.5 * progress])
+        .width(Fill)
+        .padding(padding)
         .style(move |theme, status| {
             let style = quiet(theme, status);
             if !active {
@@ -354,7 +371,8 @@ pub(super) fn window_frame(content: Element<'_, Message>, light: bool) -> Elemen
     .height(Fill)
     .content_fit(ContentFit::Fill)
     .opacity(if light { 0.3_f32 } else { 1.0 });
-    stack![glow, resizable(content)].into()
+    let content = container(content).padding(1).width(Fill).height(Fill);
+    stack![glow, resizable(content.into())].into()
 }
 
 fn resizable(content: Element<'_, Message>) -> Element<'_, Message> {
