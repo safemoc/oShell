@@ -87,7 +87,7 @@ enum Message {
     FocusSearch,
     Escape,
     ToggleNavigation,
-    SidebarFrame(Instant),
+    AnimationFrame(Instant),
     ToggleTheme,
 }
 
@@ -167,9 +167,9 @@ impl Desktop {
                 self.navigation
                     .go_mut(!self.navigation.value(), self.navigation_frame);
             }
-            Message::SidebarFrame(at) => {
+            Message::AnimationFrame(at) => {
                 self.navigation_frame = self.navigation_frame.max(at);
-                self.hosts.advance_details_animation(at);
+                self.hosts.advance_animations(at);
             }
             Message::ToggleTheme => {
                 let light = !style::is_light(&self.theme);
@@ -198,10 +198,10 @@ impl Desktop {
     fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![self.terminals.subscription().map(Message::Terminal)];
         if self.navigation.is_animating(self.navigation_frame)
-            || (self.page == Page::Hosts && self.hosts.details_animating())
+            || (self.page == Page::Hosts && self.hosts.animations_running())
         {
             subscriptions
-                .push(iced::time::every(Duration::from_millis(16)).map(Message::SidebarFrame));
+                .push(iced::time::every(Duration::from_millis(16)).map(Message::AnimationFrame));
         }
         if !matches!(self.page, Page::Terminal(_)) || self.terminals.has_prompt() {
             subscriptions.push(iced::event::listen_with(|event, _, _| match event {

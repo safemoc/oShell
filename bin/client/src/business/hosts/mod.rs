@@ -4,7 +4,12 @@ mod view;
 
 use std::collections::HashSet;
 
-use iced::{Element, Point, Task, animation::Animation, time::Instant, widget};
+use iced::{
+    Element, Point, Task,
+    animation::{Animation, Easing},
+    time::{Duration, Instant},
+    widget,
+};
 use model::{Draft, valid_name};
 
 use crate::style::sidebar_animation;
@@ -27,10 +32,12 @@ pub(crate) struct Library {
     collapsed: HashSet<i64>,
     collapsed_sections: HashSet<Option<i64>>,
     display: HostDisplay,
-    selected_hosts: HashSet<i64>,
+    selected_host: Option<i64>,
+    checked_hosts: HashSet<i64>,
     details_host: Option<i64>,
     details_visibility: Animation<bool>,
-    details_frame: Instant,
+    batch_bar_entry: Animation<bool>,
+    animation_frame: Instant,
     context_position: Point,
 }
 
@@ -212,10 +219,12 @@ impl Library {
             collapsed: HashSet::new(),
             collapsed_sections: HashSet::new(),
             display: HostDisplay::default(),
-            selected_hosts: HashSet::new(),
+            selected_host: None,
+            checked_hosts: HashSet::new(),
             details_host: None,
             details_visibility: sidebar_animation(),
-            details_frame: Instant::now(),
+            batch_bar_entry: Animation::new(false),
+            animation_frame: Instant::now(),
             context_position: Point::ORIGIN,
         };
         match Store::open() {
@@ -307,7 +316,7 @@ impl Library {
                 }
             }
             Event::SetHostDetailsOpen(open) => {
-                self.set_details_open(open && !self.selected_hosts.is_empty());
+                self.set_details_open(open && self.has_selected_host());
             }
             Event::OpenCategoryManager(kind) => {
                 let group = match &self.scope {
@@ -434,19 +443,21 @@ impl Library {
             }
             Event::SelectHost(id) => self.select_host(id),
             Event::SetHostSelected(id, selected) => {
+                self.selected_host = None;
                 if selected {
-                    self.selected_hosts.insert(id);
+                    self.check_hosts([id]);
                 } else {
-                    self.selected_hosts.remove(&id);
+                    self.checked_hosts.remove(&id);
                 }
-                self.update_details_selection(selected);
+                self.set_details_open(false);
             }
             Event::ToggleAllHosts(ids) => {
-                if ids.iter().all(|id| self.selected_hosts.contains(id)) {
+                if ids.iter().all(|id| self.checked_hosts.contains(id)) {
                     self.clear_host_selection();
                 } else {
-                    self.selected_hosts.extend(ids);
-                    self.update_details_selection(true);
+                    self.selected_host = None;
+                    self.check_hosts(ids);
+                    self.set_details_open(false);
                 }
             }
             Event::ClearHostSelection => self.clear_host_selection(),
@@ -515,37 +526,46 @@ impl Library {
     }
 
     fn select_host(&mut self, id: i64) {
-        self.selected_hosts.clear();
-        self.selected_hosts.insert(id);
-        self.details_host = Some(id);
+        self.checked_hosts.clear();
+        self.selected_host = Some(id);
         self.set_details_open(true);
     }
 
-    fn clear_host_selection(&mut self) {
-        self.selected_hosts.clear();
-        self.set_details_open(false);
-    }
-
-    fn update_details_selection(&mut self, reveal: bool) {
-        if let Some(host) = self
-            .inventory
-            .hosts
-            .iter()
-            .find(|host| self.selected_hosts.contains(&host.id))
-        {
-            self.details_host = Some(host.id);
-            if reveal {
-                self.set_details_open(true);
-            }
-        } else {
-            self.set_details_open(false);
+    fn check_hosts(&mut self, ids: impl IntoIterator<Item = i64>) {
+        let was_empty = self.checked_hosts.is_empty();
+        self.checked_hosts.extend(ids);
+        if was_empty && !self.checked_hosts.is_empty() {
+            self.animation_frame = Instant::now();
+            self.batch_bar_entry = Animation::new(false)
+                .duration(Duration::from_millis(280))
+                .easing(Easing::EaseOutCubic)
+                .go(true, self.animation_frame);
         }
     }
 
+    fn has_selected_host(&self) -> bool {
+        self.selected_host.is_some() || !self.checked_hosts.is_empty()
+    }
+
+    fn clear_host_selection(&mut self) {
+        self.selected_host = None;
+        self.checked_hosts.clear();
+        self.set_details_open(false);
+    }
+
     fn set_details_open(&mut self, open: bool) {
+        if open {
+            self.details_host = self.selected_host.or_else(|| {
+                self.inventory
+                    .hosts
+                    .iter()
+                    .find(|host| self.checked_hosts.contains(&host.id))
+                    .map(|host| host.id)
+            });
+        }
         if self.details_open() != open {
-            self.details_frame = Instant::now();
-            self.details_visibility.go_mut(open, self.details_frame);
+            self.animation_frame = Instant::now();
+            self.details_visibility.go_mut(open, self.animation_frame);
         }
     }
 
@@ -553,12 +573,14 @@ impl Library {
         self.details_visibility.value()
     }
 
-    pub(crate) fn details_animating(&self) -> bool {
-        self.details_visibility.is_animating(self.details_frame)
+    pub(crate) fn animations_running(&self) -> bool {
+        self.details_visibility.is_animating(self.animation_frame)
+            || (!self.checked_hosts.is_empty()
+                && self.batch_bar_entry.is_animating(self.animation_frame))
     }
 
-    pub(crate) fn advance_details_animation(&mut self, at: Instant) {
-        self.details_frame = self.details_frame.max(at);
+    pub(crate) fn advance_animations(&mut self, at: Instant) {
+        self.animation_frame = self.animation_frame.max(at);
     }
 
     fn show_popup(&mut self, dialog: Dialog) -> Effect {

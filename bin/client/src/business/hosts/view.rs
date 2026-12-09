@@ -1,6 +1,7 @@
 use std::fmt;
 
 mod overlays;
+mod slide_in;
 
 use iced::{
     Border, Color, Element, Fill, Length, Padding, Point, Rectangle, Renderer, Shadow, Shrink,
@@ -77,7 +78,7 @@ impl Library {
         let host = self.details_host.and_then(|id| self.host(id));
         let progress = if host.is_some() {
             self.details_visibility
-                .interpolate(0.0, 1.0, self.details_frame)
+                .interpolate(0.0, 1.0, self.animation_frame)
         } else {
             0.0
         };
@@ -413,7 +414,7 @@ impl Library {
         }
         let visible_groups = by_group.keys().copied().collect::<Vec<_>>();
         let ids = visible.iter().map(|host| host.id).collect::<Vec<_>>();
-        let all_selected = ids.iter().all(|id| self.selected_hosts.contains(id));
+        let all_checked = ids.iter().all(|id| self.checked_hosts.contains(id));
         let mut body = column![self.workspace_toolbar(visible_groups)].spacing(15);
         if let Some(error) = &self.error {
             body = body.push(
@@ -469,8 +470,8 @@ impl Library {
             if self.display == HostDisplay::List {
                 body = body.push(host_list_header(
                     ids.clone(),
-                    all_selected,
-                    !self.selected_hosts.is_empty(),
+                    all_checked,
+                    !self.checked_hosts.is_empty(),
                 ));
             }
             if matches!(&self.scope, Scope::Group(group) if visible.iter().all(|host| host.group.id == group.id))
@@ -496,9 +497,15 @@ impl Library {
         ]
         .width(Fill)
         .height(Fill);
-        let selected_count = self.selected_hosts.len();
-        if selected_count > 1 || (selected_count == 1 && self.display == HostDisplay::List) {
-            workspace = workspace.push(host_selection_bar(selected_count, ids, all_selected));
+        let checked_count = self.checked_hosts.len();
+        if checked_count > 0 {
+            let progress = self
+                .batch_bar_entry
+                .interpolate(0.0, 1.0, self.animation_frame);
+            workspace = workspace.push(slide_in::view(
+                host_selection_bar(checked_count, ids, all_checked),
+                progress,
+            ));
         }
         panel::view(workspace.into())
     }
@@ -571,7 +578,7 @@ impl Library {
                 .padding(2)
                 .style(|theme| surface(theme, FIELD, 7)),
             );
-            if !self.selected_hosts.is_empty() {
+            if self.has_selected_host() {
                 controls = controls.push(control(
                     Icon::Activity,
                     Event::SetHostDetailsOpen(!self.details_open()),
@@ -661,17 +668,24 @@ impl Library {
 
     fn host_results<'a>(&self, hosts: Vec<&'a Host>) -> View<'a> {
         match self.display {
-            HostDisplay::Cards => grid(
-                hosts
-                    .into_iter()
-                    .map(|host| host_card(host, self.selected_hosts.contains(&host.id))),
-            )
+            HostDisplay::Cards => grid(hosts.into_iter().map(|host| {
+                host_card(
+                    host,
+                    self.selected_host == Some(host.id),
+                    self.checked_hosts.contains(&host.id),
+                )
+            }))
             .fluid(315)
             .spacing(12)
             .height(Shrink)
             .into(),
             HostDisplay::List => column(hosts.into_iter().enumerate().map(|(index, host)| {
-                host_list_row(host, index % 2 != 0, self.selected_hosts.contains(&host.id))
+                host_list_row(
+                    host,
+                    index % 2 != 0,
+                    self.selected_host == Some(host.id),
+                    self.checked_hosts.contains(&host.id),
+                )
             }))
             .into(),
         }
@@ -1127,7 +1141,7 @@ fn host_list_header(ids: Vec<i64>, all_selected: bool, some_selected: bool) -> V
     .into()
 }
 
-fn host_list_row(host: &Host, alternate: bool, checked: bool) -> View<'_> {
+fn host_list_row(host: &Host, alternate: bool, active: bool, checked: bool) -> View<'_> {
     responsive(move |size| {
         let wide = size.width >= 640.0;
         let identity = host_address(host, true);
@@ -1198,7 +1212,7 @@ fn host_list_row(host: &Host, alternate: bool, checked: bool) -> View<'_> {
         .padding([6, 10])
         .width(Fill)
         .style(move |theme| {
-            if checked {
+            if active || checked {
                 surface(theme, ACCENT_SURFACE, 5)
             } else if alternate {
                 surface(theme, PANEL, 5)
@@ -1271,7 +1285,7 @@ fn host_selection_bar(count: usize, ids: Vec<i64>, all_selected: bool) -> View<'
     .into()
 }
 
-fn host_card(host: &Host, checked: bool) -> View<'_> {
+fn host_card(host: &Host, active: bool, checked: bool) -> View<'_> {
     let id = host.id;
     let status = status_color(host.status);
     let content = container(
@@ -1318,7 +1332,7 @@ fn host_card(host: &Host, checked: bool) -> View<'_> {
     .width(Fill)
     .style(move |theme| {
         let mut style = card(theme, PANEL, 10);
-        if checked {
+        if active || checked {
             style.border.color = HOST_SELECTION;
             style.border.width = 2.0;
         }
