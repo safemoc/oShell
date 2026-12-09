@@ -1,10 +1,13 @@
 use std::fmt;
 
+mod overlays;
+
 use iced::{
-    Border, Color, Element, Fill, Length, Padding, Shadow, Shrink, Vector, color, mouse,
+    Border, Color, Element, Fill, Length, Padding, Point, Rectangle, Renderer, Shadow, Shrink,
+    Theme, Vector, color, keyboard, mouse,
     widget::{
-        Space, button, checkbox, column, container, grid, mouse_area, opaque, pick_list,
-        responsive, row, rule, scrollable, stack, text, text_input, tooltip,
+        Space, button, canvas, checkbox, column, container, grid, hover, mouse_area, opaque,
+        pick_list, pin, responsive, row, rule, scrollable, stack, text, text_input, tooltip,
     },
 };
 
@@ -30,7 +33,10 @@ const CONTENT_INSET: u32 = 26;
 const HEADER_TOP: u32 = 24;
 const ACTION_TOP: u32 = 6;
 const ACTION_HEIGHT: u32 = 38;
-const HOST_SELECTION: Color = color!(0x076fce);
+const HOST_SELECTION: Color = color!(0x24588d);
+const CHECKBOX_SIZE: u32 = 16;
+const CONTEXT_MENU_WIDTH: u32 = 224;
+const CONTEXT_MENU_MAX_HEIGHT: u32 = 350;
 
 const GROUP_COLORS: [(&str, Color); 10] = [
     ("灰色", color!(0x94a5ad)),
@@ -68,12 +74,36 @@ type View<'a> = Element<'a, Message>;
 
 impl Library {
     pub(super) fn page(&self) -> View<'_> {
-        let layout = responsive(move |size| {
-            let sidebar_width = if size.width < 510.0 { 174 } else { 204 };
-            let content = row![self.sidebar(sidebar_width), self.workspace()]
+        let host = self.details_host.and_then(|id| self.host(id));
+        let progress = if host.is_some() {
+            self.details_visibility
+                .interpolate(0.0, 1.0, self.details_frame)
+        } else {
+            0.0
+        };
+        let content = responsive(move |size| {
+            let (sidebar, workspace, details) = pane_widths(size.width, progress);
+            let work_area = row![self.sidebar(sidebar), self.workspace(workspace)]
                 .spacing(PAGE_GAP)
                 .width(Fill)
                 .height(Fill);
+            let mut content = row![work_area]
+                .height(Fill)
+                .spacing(PAGE_GAP as f32 * progress);
+            if let Some(host) = host.filter(|_| progress > 0.0) {
+                // Reveal a fixed-width panel so its content doesn't reflow during the slide.
+                let drawer = scrollable(
+                    container(self.host_details(host))
+                        .width(details)
+                        .height(Fill),
+                )
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::hidden(),
+                ))
+                .width(details * progress)
+                .height(Fill);
+                content = content.push(drawer);
+            }
             container(content)
                 .padding(
                     iced::padding::all(PAGE_INSET)
@@ -82,28 +112,51 @@ impl Library {
                 )
                 .into()
         });
+        let context_host = match self.dialog {
+            Some(Dialog::HostContext(id, _)) => Some(id),
+            _ => None,
+        };
+        let layout = stack![
+            content,
+            canvas(ContextInput(context_host)).width(Fill).height(Fill)
+        ];
         match &self.dialog {
-            Some(Dialog::Host(editor)) => stack![layout, self.host_dialog(editor)].into(),
-            Some(Dialog::Category(editor)) => stack![layout, self.category_dialog(editor)].into(),
-            Some(Dialog::HostActions) => stack![
-                layout,
-                mouse_area(Space::new().width(Fill).height(Fill))
-                    .on_press(Message(Event::CloseDialog)),
-                container(opaque(host_actions_menu()))
-                    .align_right(Fill)
-                    .padding(
-                        Padding::ZERO
-                            .top(PAGE_TOP_INSET + HEADER_TOP + ACTION_TOP + ACTION_HEIGHT + 6)
-                            .right(PAGE_INSET + CONTENT_INSET)
-                            .bottom(PAGE_INSET + 8)
-                    ),
-            ]
-            .into(),
+            Some(Dialog::Host(editor)) => layout.push(self.host_dialog(editor)).into(),
+            Some(Dialog::Category(editor)) => layout.push(self.category_dialog(editor)).into(),
+            Some(Dialog::CategoryManager(manager)) => {
+                layout.push(self.category_manager(manager)).into()
+            }
+            Some(Dialog::HostContext(id, position)) => {
+                layout.push(host_context(*id, *position)).into()
+            }
+            Some(Dialog::HostActions) => layout
+                .push(
+                    mouse_area(Space::new().width(Fill).height(Fill))
+                        .on_press(Message(Event::CloseDialog)),
+                )
+                .push(responsive(move |size| {
+                    let (_, workspace, details) = pane_widths(size.width, progress);
+                    container(opaque(host_actions_menu()))
+                        .align_right(Fill)
+                        .padding(
+                            Padding::ZERO
+                                .top(PAGE_TOP_INSET + HEADER_TOP + ACTION_TOP + ACTION_HEIGHT + 6)
+                                .right(
+                                    PAGE_INSET as f32
+                                        + workspace_inset(workspace)
+                                        + (details + PAGE_GAP as f32) * progress,
+                                )
+                                .bottom(PAGE_INSET + 8),
+                        )
+                        .into()
+                }))
+                .into(),
             None => layout.into(),
         }
     }
 
-    fn sidebar(&self, width: u32) -> View<'_> {
+    fn sidebar(&self, width: f32) -> View<'_> {
+        let compact = width < 150.0;
         let all = &self.inventory.hosts;
         let offline = all
             .iter()
@@ -116,6 +169,7 @@ impl Library {
                 count,
                 self.collection == collection,
                 Event::SelectCollection(collection),
+                compact,
             )
         };
         let library = column![
@@ -143,7 +197,7 @@ impl Library {
             {
                 continue;
             }
-            groups = groups.push(self.group_row(group, depth));
+            groups = groups.push(self.group_row(group, depth, compact));
         }
         let mut tags =
             column![section_title("标签", Category::Tag, self.store.is_some())].spacing(3);
@@ -156,15 +210,17 @@ impl Library {
                 count,
                 self.scope == scope,
                 Event::Select(scope),
+                compact,
             ));
         }
         if self.inventory.tags.is_empty() {
             tags = tags.push(container(caption("暂无标签")).padding([8, 10]));
         }
         let navigation = column![library, groups, tags].spacing(15);
+        let navigation = panel_scroll(navigation, compact);
         container(panel::view(
-            container(scrollable(navigation).height(Fill))
-                .padding([10, 10])
+            container(navigation)
+                .padding([10, if compact { 4 } else { 10 }])
                 .width(Fill)
                 .height(Fill)
                 .into(),
@@ -180,6 +236,7 @@ impl Library {
         count: usize,
         active: bool,
         event: Event,
+        compact: bool,
     ) -> View<'a> {
         let content = row![
             icon(glyph, ACCENT, 15),
@@ -188,17 +245,17 @@ impl Library {
                 .wrapping(text::Wrapping::WordOrGlyph),
             caption(count.to_string()),
         ]
-        .spacing(8)
+        .spacing(if compact { 5 } else { 8 })
         .align_y(iced::Center);
         button(content)
-            .padding([8, 11])
+            .padding([8, if compact { 5 } else { 11 }])
             .width(Fill)
             .style(if active { selected } else { quiet })
             .on_press(Message(event))
             .into()
     }
 
-    fn group_row(&self, group: &Group, depth: usize) -> View<'static> {
+    fn group_row(&self, group: &Group, depth: usize, compact: bool) -> View<'static> {
         let active = self.scope == Scope::Group(group.clone());
         let total = self
             .inventory
@@ -206,7 +263,9 @@ impl Library {
             .iter()
             .filter(|host| self.inventory.in_group(host, group))
             .count();
-        let mut items = row![Space::new().width((depth.min(7) * 12) as u32)].align_y(iced::Center);
+        let indent = if compact { 8 } else { 12 };
+        let mut items =
+            row![Space::new().width((depth.min(7) * indent) as u32)].align_y(iced::Center);
         if let Some(id) = group.id
             && self
                 .inventory
@@ -238,10 +297,10 @@ impl Library {
                         caption(total.to_string()),
                     ]
                     .align_y(iced::Center)
-                    .spacing(8),
+                    .spacing(if compact { 5 } else { 8 }),
                 )
                 .width(Fill)
-                .padding([8, 11])
+                .padding([8, if compact { 5 } else { 11 }])
                 .style(if active { selected } else { quiet })
                 .on_press(Message(Event::Select(Scope::Group(group.clone())))),
             )
@@ -265,7 +324,7 @@ impl Library {
         .collect()
     }
 
-    fn workspace(&self) -> View<'_> {
+    fn workspace(&self, width: f32) -> View<'_> {
         let scoped = self
             .inventory
             .hosts
@@ -290,6 +349,19 @@ impl Library {
             })
             .collect::<Vec<_>>();
         let typography = config::typography();
+        let compact = width < 270.0;
+        let summary = if compact {
+            format!("{} 台主机", scoped.len())
+        } else {
+            format!("{} 台主机 · 状态取自上次 SSH 连接", scoped.len())
+        };
+        let mut add_host = row![icon(Icon::Plus, ON_PRIMARY, 15)]
+            .height(ACTION_HEIGHT)
+            .align_y(iced::Center)
+            .spacing(7);
+        if !compact {
+            add_host = add_host.push(ui_text("新增主机").color(ON_PRIMARY));
+        }
         let header = row![
             column![
                 heading(self.collection.title())
@@ -299,7 +371,7 @@ impl Library {
                     })
                     .size(typography.size + 5.0)
                     .wrapping(text::Wrapping::WordOrGlyph),
-                caption(format!("{} 台主机 · 状态取自上次 SSH 连接", scoped.len()))
+                caption(summary)
             ]
             .spacing(5)
             .width(Fill),
@@ -320,40 +392,28 @@ impl Library {
                             .style(|theme| card(theme, SIDEBAR, 5)),
                         tooltip::Position::Top,
                     ),
-                    button(
-                        row![
-                            icon(Icon::Plus, ON_PRIMARY, 15),
-                            ui_text("新增主机").color(ON_PRIMARY),
-                        ]
-                        .height(ACTION_HEIGHT)
-                        .align_y(iced::Center)
-                        .spacing(7),
-                    )
-                    .padding([0, 14])
-                    .style(primary)
-                    .on_press(Message(if self.store.is_some() {
-                        Event::OpenHost(None)
-                    } else {
-                        Event::Noop
-                    })),
+                    button(add_host)
+                        .padding([0, if compact { 10 } else { 14 }])
+                        .style(primary)
+                        .on_press(Message(if self.store.is_some() {
+                            Event::OpenHost(None)
+                        } else {
+                            Event::Noop
+                        })),
                 ]
                 .spacing(6)
                 .align_y(iced::Center)
             )
             .padding(Padding::ZERO.top(ACTION_TOP)),
         ]
-        .spacing(12);
+        .spacing(if compact { 6 } else { 12 });
         let mut by_group = std::collections::HashMap::<_, Vec<_>>::new();
         for host in visible.iter().copied() {
             by_group.entry(host.group.id).or_default().push(host);
         }
         let visible_groups = by_group.keys().copied().collect::<Vec<_>>();
-        let list_selection =
-            (self.display == HostDisplay::List && !visible.is_empty()).then(|| {
-                let ids = visible.iter().map(|host| host.id).collect::<Vec<_>>();
-                let all = ids.iter().all(|id| self.selected_hosts.contains(id));
-                (ids, all)
-            });
+        let ids = visible.iter().map(|host| host.id).collect::<Vec<_>>();
+        let all_selected = ids.iter().all(|id| self.selected_hosts.contains(id));
         let mut body = column![self.workspace_toolbar(visible_groups)].spacing(15);
         if let Some(error) = &self.error {
             body = body.push(
@@ -406,10 +466,10 @@ impl Library {
                 .style(|theme| card(theme, CANVAS, 12)),
             );
         } else {
-            if let Some((ids, all)) = &list_selection {
+            if self.display == HostDisplay::List {
                 body = body.push(host_list_header(
                     ids.clone(),
-                    *all,
+                    all_selected,
                     !self.selected_hosts.is_empty(),
                 ));
             }
@@ -420,27 +480,25 @@ impl Library {
                 let ungrouped = Group::ungrouped();
                 for group in self.inventory.groups.iter().chain([&ungrouped]) {
                     if let Some(hosts) = by_group.remove(&group.id) {
-                        body = body.push(self.host_section(group, hosts));
+                        body = body.push(self.host_section(group, hosts, compact));
                     }
                 }
             }
         }
-        let inset = iced::padding::horizontal(CONTENT_INSET);
+        let inset = iced::padding::horizontal(workspace_inset(width));
+        let results = panel_scroll(
+            container(body).padding(inset.bottom(24)).width(Fill),
+            compact,
+        );
         let mut workspace = column![
             container(header).padding(inset.top(HEADER_TOP).bottom(16)),
-            container(
-                scrollable(container(body).padding(inset.bottom(24)).width(Fill))
-                    .width(Fill)
-                    .height(Fill),
-            )
-            .padding(Padding::ZERO.right(4).bottom(8)),
+            container(results.width(Fill)).padding(Padding::ZERO.right(4).bottom(8)),
         ]
         .width(Fill)
         .height(Fill);
-        if let Some((ids, all)) = list_selection
-            && !self.selected_hosts.is_empty()
-        {
-            workspace = workspace.push(host_selection_bar(self.selected_hosts.len(), ids, all));
+        let selected_count = self.selected_hosts.len();
+        if selected_count > 1 || (selected_count == 1 && self.display == HostDisplay::List) {
+            workspace = workspace.push(host_selection_bar(selected_count, ids, all_selected));
         }
         panel::view(workspace.into())
     }
@@ -449,68 +507,79 @@ impl Library {
         let all_collapsed =
             !groups.is_empty() && groups.iter().all(|id| self.collapsed_sections.contains(id));
         let toolbar = responsive(move |size| {
+            let control = |glyph, action, active| {
+                icon_button(glyph, action, active)
+                    .padding([5, if size.width < 185.0 { 4 } else { 7 }])
+            };
             let find = row![
                 icon(Icon::Search, MUTED, 16),
-                ui_input("搜索名称、地址、标签", &self.search)
-                    .id("host-search")
-                    .padding([8, 5])
-                    .on_input(|value| Message(Event::Search(value)))
-                    .style(|theme, status| {
-                        let mut style = input(theme, status);
-                        style.border.width = 0.0;
-                        style
-                    }),
+                ui_input(
+                    if size.width < 210.0 {
+                        "搜索主机"
+                    } else {
+                        "搜索名称、地址、标签"
+                    },
+                    &self.search,
+                )
+                .id("host-search")
+                .padding([8, 5])
+                .on_input(|value| Message(Event::Search(value)))
+                .style(|theme, status| {
+                    let mut style = input(theme, status);
+                    style.border.width = 0.0;
+                    style
+                }),
             ]
             .align_y(iced::Center)
             .spacing(4);
             let search = container(find)
                 .padding([0, 7])
-                .width(265)
+                .width(Fill)
+                .max_width(265)
                 .style(|theme| surface(theme, FIELD, 7));
             let mut controls = row![].spacing(6).align_y(iced::Center);
-            if self.scope == Scope::All {
-                let (glyph, label) = if all_collapsed {
-                    (Icon::Unfold, "全部展开")
-                } else {
-                    (Icon::Fold, "全部折叠")
-                };
-                controls = controls.push(control_icon(
-                    glyph,
-                    label,
-                    if groups.is_empty() {
-                        Event::Noop
+            if self.collection == Collection::All
+                && self.scope == Scope::All
+                && self.search.trim().is_empty()
+            {
+                controls = controls.push(control(
+                    if all_collapsed {
+                        Icon::Unfold
                     } else {
-                        Event::ToggleSections(groups.clone())
+                        Icon::Fold
                     },
+                    Event::ToggleSections(groups.clone()),
                     false,
                 ));
             }
-            let controls = controls
-                .push(control_icon(Icon::Sort, "排序", Event::Noop, false))
-                .push(
-                    container(
-                        row![
-                            control_icon(
-                                Icon::List,
-                                "列表展示",
-                                Event::SetDisplay(HostDisplay::List),
-                                self.display == HostDisplay::List
-                            ),
-                            control_icon(
-                                Icon::Grid,
-                                "卡片展示",
-                                Event::SetDisplay(HostDisplay::Cards),
-                                self.display == HostDisplay::Cards
-                            ),
-                        ]
-                        .spacing(2),
-                    )
-                    .padding(2)
-                    .style(|theme| surface(theme, FIELD, 7)),
+            let mut controls = controls.push(control(Icon::Sort, Event::Noop, false)).push(
+                container(
+                    row![
+                        control(
+                            Icon::List,
+                            Event::SetDisplay(HostDisplay::List),
+                            self.display == HostDisplay::List
+                        ),
+                        control(
+                            Icon::Grid,
+                            Event::SetDisplay(HostDisplay::Cards),
+                            self.display == HostDisplay::Cards
+                        ),
+                    ]
+                    .spacing(2),
                 )
-                .push(control_icon(Icon::Info, "性能指标监控", Event::Noop, false));
+                .padding(2)
+                .style(|theme| surface(theme, FIELD, 7)),
+            );
+            if !self.selected_hosts.is_empty() {
+                controls = controls.push(control(
+                    Icon::Activity,
+                    Event::SetHostDetailsOpen(!self.details_open()),
+                    self.details_open(),
+                ));
+            }
             if size.width >= 440.0 {
-                row![search, Space::new().width(Fill), controls]
+                row![container(search).width(Fill), controls]
                     .align_y(iced::Center)
                     .spacing(8)
                     .into()
@@ -540,17 +609,22 @@ impl Library {
         content.into()
     }
 
-    fn host_section<'a>(&self, group: &Group, hosts: Vec<&'a Host>) -> View<'a> {
+    fn host_section<'a>(&self, group: &Group, hosts: Vec<&'a Host>, compact: bool) -> View<'a> {
         let online = hosts
             .iter()
             .filter(|host| host.status == Status::Online)
             .count();
         let collapsible = self.scope == Scope::All;
         let collapsed = collapsible && self.collapsed_sections.contains(&group.id);
+        let summary = if compact {
+            format!("{online}/{}", hosts.len())
+        } else {
+            format!("{online}/{} 在线", hosts.len())
+        };
         let label = row![
             dot(group_color(group.color)),
             heading(self.inventory.path(group)).wrapping(text::Wrapping::WordOrGlyph),
-            caption(format!("{online}/{} 在线", hosts.len())),
+            caption(summary),
         ]
         .spacing(7)
         .align_y(iced::Center);
@@ -908,6 +982,41 @@ impl Library {
     }
 }
 
+fn pane_widths(page: f32, progress: f32) -> (f32, f32, f32) {
+    let available = page - (PAGE_LEFT_INSET + PAGE_INSET + PAGE_GAP) as f32;
+    let details = (page * 0.25).clamp(168.0, 268.0);
+    let sidebar = if page < 510.0 { 174.0_f32 } else { 204.0 };
+    let compact_sidebar = sidebar.min((available - details - PAGE_GAP as f32 - 194.0).max(114.0));
+    let sidebar = sidebar + (compact_sidebar - sidebar) * progress;
+    let workspace = available - sidebar - (details + PAGE_GAP as f32) * progress;
+    (sidebar, workspace, details)
+}
+
+fn workspace_inset(width: f32) -> f32 {
+    if width < 270.0 {
+        10.0
+    } else {
+        CONTENT_INSET as f32
+    }
+}
+
+fn panel_scroll<'a>(
+    content: impl Into<View<'a>>,
+    compact: bool,
+) -> scrollable::Scrollable<'a, Message> {
+    let scroll = scrollable(content).height(Fill);
+    if compact {
+        scroll.direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width(4)
+                .scroller_width(4)
+                .spacing(4),
+        ))
+    } else {
+        scroll
+    }
+}
+
 fn host_address(host: &Host, show_default_port: bool) -> String {
     let endpoint = &host.endpoint;
     let address = if endpoint.address.contains(':') {
@@ -940,16 +1049,13 @@ fn host_list_columns<'a>(cells: [View<'a>; 6]) -> View<'a> {
 
 fn selection_checkbox<'a>(
     checked: bool,
-    on_blue: bool,
     on_toggle: impl Fn(bool) -> Message + 'a,
 ) -> checkbox::Checkbox<'a, Message> {
     checkbox(checked)
-        .size(16)
+        .size(CHECKBOX_SIZE)
         .on_toggle(on_toggle)
         .style(move |theme, status| {
-            let (background, border) = if on_blue {
-                (Color::TRANSPARENT, Color::TRANSPARENT)
-            } else if checked {
+            let (background, border) = if checked {
                 (HOST_SELECTION, HOST_SELECTION)
             } else if matches!(status, checkbox::Status::Hovered { .. }) {
                 (FIELD.resolve(theme), MUTED.resolve(theme))
@@ -973,7 +1079,7 @@ fn host_list_header(ids: Vec<i64>, all_selected: bool, some_selected: bool) -> V
     column![
         responsive(move |size| {
             let ids = ids.clone();
-            let mut select = selection_checkbox(all_selected || some_selected, false, move |_| {
+            let mut select = selection_checkbox(all_selected || some_selected, move |_| {
                 Message(Event::ToggleAllHosts(ids.clone()))
             });
             if some_selected && !all_selected {
@@ -985,17 +1091,6 @@ fn host_list_header(ids: Vec<i64>, all_selected: bool, some_selected: bool) -> V
                     shaping: text::Shaping::Basic,
                 });
             }
-            let select = tooltip(
-                select,
-                container(caption(if all_selected {
-                    "取消全选"
-                } else {
-                    "全选当前结果"
-                }))
-                .padding(5)
-                .style(|theme| card(theme, SIDEBAR, 5)),
-                tooltip::Position::Top,
-            );
             let header = if size.width >= 640.0 {
                 host_list_columns([
                     container(caption("名称"))
@@ -1012,18 +1107,22 @@ fn host_list_header(ids: Vec<i64>, all_selected: bool, some_selected: bool) -> V
                     .padding(Padding::ZERO.left(15))
                     .into()
             };
-            container(row![select, header].spacing(12).align_y(iced::Center))
+            hover(
+                container(
+                    row![Space::new().width(CHECKBOX_SIZE), header]
+                        .spacing(12)
+                        .align_y(iced::Center),
+                )
                 .padding([4, 10])
-                .width(Fill)
-                .into()
+                .width(Fill),
+                container(select)
+                    .padding([0, 10])
+                    .height(Fill)
+                    .align_y(iced::Center),
+            )
         })
         .height(Shrink),
-        rule::horizontal(1).style(|theme| rule::Style {
-            color: BORDER.resolve(theme),
-            radius: 0.0.into(),
-            fill_mode: rule::FillMode::Full,
-            snap: true,
-        }),
+        divider(),
     ]
     .into()
 }
@@ -1032,34 +1131,21 @@ fn host_list_row(host: &Host, alternate: bool, checked: bool) -> View<'_> {
     responsive(move |size| {
         let wide = size.width >= 640.0;
         let identity = host_address(host, true);
-        let foreground = if checked { ON_PRIMARY.into() } else { TEXT };
-        let subdued = if checked {
-            color!(0xd9edff).into()
-        } else {
-            MUTED
-        };
         let name = row![
             tooltip(
-                dot(if checked {
-                    ON_PRIMARY.into()
-                } else {
-                    status_color(host.status)
-                }),
+                dot(status_color(host.status)),
                 container(caption(host.status.label()))
                     .padding(5)
                     .style(|theme| card(theme, SIDEBAR, 5)),
                 tooltip::Position::Top,
             ),
             column![
-                heading(host.name.as_str())
-                    .style(foreground.text_style())
-                    .wrapping(text::Wrapping::WordOrGlyph),
+                heading(host.name.as_str()).wrapping(text::Wrapping::WordOrGlyph),
                 caption(if wide {
                     "SSH".to_owned()
                 } else {
                     identity.clone()
                 })
-                .style(subdued.text_style())
                 .wrapping(text::Wrapping::WordOrGlyph),
             ]
             .width(Fill),
@@ -1067,82 +1153,68 @@ fn host_list_row(host: &Host, alternate: bool, checked: bool) -> View<'_> {
         .align_y(iced::Center)
         .spacing(8);
         let actions = row![
-            button(ui_text("编辑").style(subdued.text_style()))
+            button(caption("编辑"))
                 .style(quiet)
                 .padding([4, 6])
                 .on_press(Message(Event::OpenHost(Some(host.id)))),
-            button(
-                ui_text("连接")
-                    .style(if checked { ON_PRIMARY.into() } else { ACCENT }.text_style())
-            )
-            .style(quiet)
-            .padding([4, 6])
-            .on_press(Message(Event::Connect(host.id))),
+            button(ui_text("连接").style(ACCENT.text_style()))
+                .style(quiet)
+                .padding([4, 6])
+                .on_press(Message(Event::Connect(host.id))),
         ]
         .spacing(2);
         let line = if wide {
             let tags = row(host.tags.iter().map(|tag| {
-                container(
-                    caption(tag.as_str())
-                        .style(subdued.text_style())
-                        .wrapping(text::Wrapping::WordOrGlyph),
-                )
-                .padding([2, 6])
-                .style(move |theme| {
-                    surface(
-                        theme,
-                        if checked {
-                            color!(0x125ea8).into()
-                        } else {
-                            FIELD
-                        },
-                        4,
-                    )
-                })
-                .into()
+                container(caption(tag.as_str()).wrapping(text::Wrapping::WordOrGlyph))
+                    .padding([2, 6])
+                    .style(|theme| surface(theme, FIELD, 4))
+                    .into()
             }))
             .spacing(4)
             .wrap();
             host_list_columns([
                 name.into(),
                 ui_text(identity)
-                    .style(foreground.text_style())
                     .wrapping(text::Wrapping::WordOrGlyph)
                     .into(),
                 tags.into(),
-                caption("—").style(subdued.text_style()).into(),
-                caption("—").style(subdued.text_style()).into(),
+                caption("—").into(),
+                caption("—").into(),
                 actions.into(),
             ])
         } else {
             row![name, actions].align_y(iced::Center).spacing(6).into()
         };
         let id = host.id;
-        let select = selection_checkbox(checked, checked, move |value| {
+        let select = selection_checkbox(checked, move |value| {
             Message(Event::SetHostSelected(id, value))
         });
-        mouse_area(
-            container(
-                row![select, line]
-                    .spacing(12)
-                    .align_y(iced::Center)
-                    .width(Fill),
-            )
-            .padding([6, 10])
-            .width(Fill)
-            .style(move |theme| {
-                if checked {
-                    surface(theme, HOST_SELECTION, 5)
-                } else if alternate {
-                    surface(theme, PANEL, 5)
-                } else {
-                    container::Style::default()
-                }
-            }),
+        let content = container(
+            row![Space::new().width(CHECKBOX_SIZE), line]
+                .spacing(12)
+                .align_y(iced::Center)
+                .width(Fill),
         )
-        .on_press(Message(Event::SetHostSelected(id, !checked)))
-        .interaction(mouse::Interaction::Pointer)
-        .into()
+        .padding([6, 10])
+        .width(Fill)
+        .style(move |theme| {
+            if checked {
+                surface(theme, ACCENT_SURFACE, 5)
+            } else if alternate {
+                surface(theme, PANEL, 5)
+            } else {
+                container::Style::default()
+            }
+        });
+        host_interaction(
+            id,
+            content.into(),
+            container(select)
+                .padding([0, 10])
+                .height(Fill)
+                .align_y(iced::Center)
+                .into(),
+        )
     })
     .height(Shrink)
     .into()
@@ -1210,9 +1282,7 @@ fn host_card(host: &Host, checked: bool) -> View<'_> {
                     .style(|theme| surface(theme, FIELD, 9)),
                 Space::new().width(Fill),
                 control_icon(Icon::Sliders, "编辑主机", Event::OpenHost(Some(id)), false),
-                selection_checkbox(checked, false, move |value| {
-                    Message(Event::SetHostSelected(id, value))
-                }),
+                Space::new().width(CHECKBOX_SIZE),
             ]
             .spacing(6)
             .align_y(iced::Center),
@@ -1249,14 +1319,167 @@ fn host_card(host: &Host, checked: bool) -> View<'_> {
     .style(move |theme| {
         let mut style = card(theme, PANEL, 10);
         if checked {
-            style.border.color = ACCENT.resolve(theme);
+            style.border.color = HOST_SELECTION;
             style.border.width = 2.0;
         }
         style
     });
-    mouse_area(content)
-        .on_press(Message(Event::SetHostSelected(id, !checked)))
+    let select = selection_checkbox(checked, move |value| {
+        Message(Event::SetHostSelected(id, value))
+    });
+    host_interaction(
+        id,
+        content.into(),
+        container(select)
+            .align_right(Fill)
+            .padding(Padding::ZERO.top(22).right(13))
+            .into(),
+    )
+}
+
+fn host_interaction<'a>(id: i64, content: View<'a>, checkbox: View<'a>) -> View<'a> {
+    mouse_area(hover(content, checkbox))
+        .on_press(Message(Event::SelectHost(id)))
+        .on_right_press(Message(Event::OpenHostContext(id)))
         .interaction(mouse::Interaction::Pointer)
+        .into()
+}
+
+// Capture page-relative coordinates before the scrollable host receives the right click.
+struct ContextInput(Option<i64>);
+
+impl canvas::Program<Message> for ContextInput {
+    type State = ();
+
+    fn update(
+        &self,
+        _state: &mut (),
+        event: &iced::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        match event {
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
+                let position = cursor.position_in(bounds)?;
+                Some(canvas::Action::publish(Message(Event::ContextPosition(
+                    position,
+                ))))
+            }
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                modifiers,
+                repeat: false,
+                ..
+            }) if modifiers.is_empty() => {
+                let id = self.0?;
+                let action = match key {
+                    keyboard::Key::Named(keyboard::key::Named::Enter) => Event::Connect(id),
+                    keyboard::Key::Character(key) if key.eq_ignore_ascii_case("e") => {
+                        Event::OpenHost(Some(id))
+                    }
+                    _ => return None,
+                };
+                Some(canvas::Action::publish(Message(action)).and_capture())
+            }
+            _ => None,
+        }
+    }
+
+    fn draw(
+        &self,
+        _state: &(),
+        _renderer: &Renderer,
+        _theme: &Theme,
+        _bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        Vec::new()
+    }
+}
+
+fn host_context(id: i64, position: Point) -> View<'static> {
+    stack![
+        mouse_area(Space::new().width(Fill).height(Fill)).on_press(Message(Event::CloseDialog)),
+        responsive(move |size| {
+            let margin = 6.0;
+            let width = (CONTEXT_MENU_WIDTH as f32).min((size.width - 2.0 * margin).max(0.0));
+            let height =
+                (CONTEXT_MENU_MAX_HEIGHT as f32).min((size.height - 2.0 * margin).max(0.0));
+            let x = (position.x + 4.0).clamp(margin, (size.width - width - margin).max(margin));
+            let y = (position.y + 4.0).clamp(margin, (size.height - height - margin).max(margin));
+            pin(opaque(host_context_menu(id, width, height)))
+                .x(x)
+                .y(y)
+                .into()
+        }),
+    ]
+    .into()
+}
+
+fn host_context_menu(id: i64, width: f32, height: f32) -> View<'static> {
+    let items = [
+        (Icon::Terminal, "打开终端", "Enter", Event::Connect(id)),
+        (Icon::Split, "在新标签分屏打开", "", Event::CloseDialog),
+        (Icon::Folder, "打开 SFTP 文件", "", Event::CloseDialog),
+        (Icon::Activity, "查看监控", "", Event::OpenHostDetails(id)),
+        (Icon::Pencil, "编辑", "E", Event::OpenHost(Some(id))),
+        (Icon::Star, "收藏主机", "F", Event::CloseDialog),
+        (Icon::Clipboard, "复制 SSH 命令", "", Event::CloseDialog),
+        (Icon::Copy, "复制主机信息", "", Event::CloseDialog),
+        (Icon::CopyPlus, "复制为新主机", "", Event::CloseDialog),
+        (Icon::FolderMove, "移动到分组…", "", Event::CloseDialog),
+        (Icon::Trash, "删除", "Del", Event::CloseDialog),
+    ];
+    let mut menu = column![].spacing(1);
+    for (glyph, label, key, event) in items {
+        if matches!(glyph, Icon::Pencil | Icon::Trash) {
+            menu = menu.push(container(divider()).padding([3, 4]));
+        }
+        let color = if matches!(glyph, Icon::Trash) {
+            RED
+        } else {
+            TEXT
+        };
+        menu = menu.push(
+            button(
+                row![
+                    labeled(glyph, label, color),
+                    Space::new().width(Fill),
+                    caption(key).size(12).style(color.text_style())
+                ]
+                .spacing(6)
+                .align_y(iced::Center),
+            )
+            .padding([3, 8])
+            .width(Fill)
+            .style(quiet)
+            .on_press(Message(event)),
+        );
+    }
+    menu_card(menu.into(), width, height)
+}
+
+fn divider() -> rule::Rule<'static, Theme> {
+    rule::horizontal(1).style(|theme| rule::Style {
+        color: BORDER.resolve(theme),
+        radius: 0.0.into(),
+        fill_mode: rule::FillMode::Full,
+        snap: true,
+    })
+}
+
+fn menu_card(menu: View<'static>, width: f32, height: f32) -> View<'static> {
+    container(scrollable(menu).height(Shrink))
+        .width(width)
+        .max_height(height)
+        .padding(5)
+        .style(|theme| {
+            card(theme, PANEL, 9).shadow(Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
+                offset: Vector::new(0.0, 6.0),
+                blur_radius: 16.0,
+            })
+        })
         .into()
 }
 
@@ -1283,40 +1506,32 @@ fn host_actions_menu() -> View<'static> {
                 .padding([6, 8])
                 .width(Fill)
                 .style(quiet)
-                .on_press(Message(Event::Noop)),
+                .on_press(Message(if index == 6 {
+                    Event::OpenCategoryManager(Category::Group)
+                } else {
+                    Event::Noop
+                })),
         );
     }
-    container(scrollable(menu).height(Shrink))
-        .width(224)
-        .padding(5)
-        .style(|theme| {
-            card(theme, PANEL, 7).shadow(Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
-                offset: Vector::new(0.0, 6.0),
-                blur_radius: 16.0,
-            })
-        })
-        .into()
+    menu_card(menu.into(), 224.0, f32::INFINITY)
 }
 
 fn control_icon(glyph: Icon, label: &'static str, action: Event, active: bool) -> View<'static> {
     tooltip(
-        button(icon(glyph, if active { TEXT } else { MUTED }, 15))
-            .padding([5, 7])
-            .style(move |theme, status| {
-                if active {
-                    selected(theme, status)
-                } else {
-                    quiet(theme, status)
-                }
-            })
-            .on_press(Message(action)),
+        icon_button(glyph, action, active),
         container(caption(label))
             .padding(5)
             .style(|theme| card(theme, SIDEBAR, 5)),
         tooltip::Position::Top,
     )
     .into()
+}
+
+fn icon_button(glyph: Icon, action: Event, active: bool) -> button::Button<'static, Message> {
+    button(icon(glyph, if active { TEXT } else { MUTED }, 15))
+        .padding([5, 7])
+        .style(if active { selected } else { quiet })
+        .on_press(Message(action))
 }
 
 fn section_title(label: &'static str, kind: Category, enabled: bool) -> View<'static> {
@@ -1326,7 +1541,7 @@ fn section_title(label: &'static str, kind: Category, enabled: bool) -> View<'st
             .style(quiet)
             .padding(5)
             .on_press(Message(if enabled {
-                Event::OpenCategory(kind)
+                Event::OpenCategory(kind, None)
             } else {
                 Event::Noop
             }))
@@ -1334,7 +1549,12 @@ fn section_title(label: &'static str, kind: Category, enabled: bool) -> View<'st
     .align_y(iced::Center)
     .padding([2, 9]);
     if matches!(kind, Category::Group) {
-        title = title.push(control_icon(Icon::Sliders, "分组管理", Event::Noop, false));
+        title = title.push(control_icon(
+            Icon::Sliders,
+            "分组管理",
+            Event::OpenCategoryManager(Category::Group),
+            false,
+        ));
     }
     title.into()
 }

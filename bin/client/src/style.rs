@@ -1,6 +1,9 @@
 use iced::{
-    Border, Color, Element, Font, Theme, color, font,
+    Border, Color, Element, Font, Theme,
+    animation::{Animation, Easing},
+    color, font,
     theme::Palette,
+    time::Duration,
     widget::{button, container, svg, text, text_input},
 };
 
@@ -65,6 +68,16 @@ pub(crate) const SCRIM: UiColor = UiColor::new(
 );
 pub(super) fn is_light(theme: &Theme) -> bool {
     !theme.extended_palette().is_dark
+}
+
+pub(crate) fn sidebar_animation() -> Animation<bool> {
+    Animation::new(false)
+        .duration(Duration::from_millis(360))
+        .easing(Easing::Custom(|progress| {
+            // Unit step response of a critically damped spring.
+            let response = |time: f32| 1.0 - (1.0 + time) * (-time).exp();
+            response(progress * 7.0) / response(7.0)
+        }))
 }
 
 pub(super) fn theme(light: bool) -> Theme {
@@ -227,6 +240,7 @@ pub(crate) fn quiet(theme: &Theme, status: button::Status) -> button::Style {
 #[derive(Clone, Copy)]
 pub(crate) enum Icon {
     Plus,
+    Check,
     Server,
     Tag,
     Star,
@@ -247,6 +261,13 @@ pub(crate) enum Icon {
     Close,
     Terminal,
     Folder,
+    FolderMove,
+    Split,
+    Activity,
+    Pencil,
+    Clipboard,
+    Copy,
+    CopyPlus,
     Code,
     Notebook,
     Database,
@@ -272,6 +293,7 @@ pub(crate) fn icon<'a, M: 'a>(kind: Icon, color: impl Into<UiColor>, size: u32) 
     let color = color.into();
     let path = match kind {
         Icon::Plus => "M12 5v14M5 12h14",
+        Icon::Check => "m5 12 4 4L19 6",
         Icon::Server => "M4 3h16v7H4zM4 14h16v7H4zM8 7h.01M8 18h.01M13 7h4M13 18h4",
         Icon::Tag => "M3 4h8l10 10-7 7L3 10zM7.5 8h.01",
         Icon::Star => "m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-2.9-5.6 2.9 1.1-6.2L3 9.6l6.2-.9z",
@@ -294,6 +316,13 @@ pub(crate) fn icon<'a, M: 'a>(kind: Icon, color: impl Into<UiColor>, size: u32) 
         Icon::Folder => {
             "M3 19V6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"
         }
+        Icon::FolderMove => "M3 8V6h6l2 2h10v12H3v-3m0-4h11m-3-3 3 3-3 3",
+        Icon::Split => "M4 4h16v16H4zM12 4v16",
+        Icon::Activity => "M2 12h5l3-8 4 16 3-8h5",
+        Icon::Pencil => "m4 16-1 5 5-1L21 7l-4-4L4 16zm10-10 4 4M4 16l4 4",
+        Icon::Clipboard => "M8 5H5v16h14V5h-3m-8-2h8v5H8zM8 12h8m-8 4h6",
+        Icon::Copy => "M8 8h12v12H8zM16 4H4v12",
+        Icon::CopyPlus => "M8 8h12v12H8zM16 4H4v12m7-2h6m-3-3v6",
         Icon::Code => "m8 6-6 6 6 6m8-12 6 6-6 6m-3-12-2 12",
         Icon::Notebook => {
             "M6 3h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6zm-3 4h5m-5 5h5m-5 5h5m3-8h5m-5 4h5"

@@ -3,7 +3,7 @@ mod fonts;
 
 use iced::{
     Element, Fill, Pixels, Size, Subscription, Task, Theme,
-    animation::{Animation, Easing},
+    animation::Animation,
     keyboard,
     time::{Duration, Instant},
     widget::{Space, column, row, stack},
@@ -87,7 +87,7 @@ enum Message {
     FocusSearch,
     Escape,
     ToggleNavigation,
-    NavigationFrame(Instant),
+    SidebarFrame(Instant),
     ToggleTheme,
 }
 
@@ -100,9 +100,7 @@ impl Desktop {
             terminals: Terminals::new(),
             settings: Settings::default(),
             page: Page::Hosts,
-            navigation: Animation::new(false)
-                .duration(Duration::from_millis(360))
-                .easing(Easing::Custom(navigation_spring)),
+            navigation: style::sidebar_animation(),
             navigation_frame: Instant::now(),
         }
     }
@@ -149,7 +147,9 @@ impl Desktop {
                 }
             }
             Message::Escape if self.background_preview => {
-                if self.page == Page::Hosts && self.hosts.dialog_open() {
+                if self.page == Page::Hosts
+                    && (self.hosts.dialog_open() || self.hosts.details_open())
+                {
                     self.hosts.dismiss();
                 } else {
                     self.background_preview = false;
@@ -167,8 +167,9 @@ impl Desktop {
                 self.navigation
                     .go_mut(!self.navigation.value(), self.navigation_frame);
             }
-            Message::NavigationFrame(at) => {
+            Message::SidebarFrame(at) => {
                 self.navigation_frame = self.navigation_frame.max(at);
+                self.hosts.advance_details_animation(at);
             }
             Message::ToggleTheme => {
                 let light = !style::is_light(&self.theme);
@@ -196,9 +197,11 @@ impl Desktop {
 
     fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![self.terminals.subscription().map(Message::Terminal)];
-        if self.navigation.is_animating(self.navigation_frame) {
+        if self.navigation.is_animating(self.navigation_frame)
+            || (self.page == Page::Hosts && self.hosts.details_animating())
+        {
             subscriptions
-                .push(iced::time::every(Duration::from_millis(16)).map(Message::NavigationFrame));
+                .push(iced::time::every(Duration::from_millis(16)).map(Message::SidebarFrame));
         }
         if !matches!(self.page, Page::Terminal(_)) || self.terminals.has_prompt() {
             subscriptions.push(iced::event::listen_with(|event, _, _| match event {
@@ -287,10 +290,4 @@ impl Desktop {
             shell
         }
     }
-}
-
-fn navigation_spring(progress: f32) -> f32 {
-    // Unit step response of a critically damped spring (damping ratio = 1).
-    let response = |time: f32| 1.0 - (1.0 + time) * (-time).exp();
-    response(progress * 7.0) / response(7.0)
 }

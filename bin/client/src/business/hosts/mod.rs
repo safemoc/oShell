@@ -4,9 +4,10 @@ mod view;
 
 use std::collections::HashSet;
 
-use iced::{Element, Task, widget};
+use iced::{Element, Point, Task, animation::Animation, time::Instant, widget};
 use model::{Draft, valid_name};
 
+use crate::style::sidebar_animation;
 use crate::system::{
     credentials::{self, Secret, Source},
     ssh::{Auth, ConnectionResult, Endpoint},
@@ -27,6 +28,10 @@ pub(crate) struct Library {
     collapsed_sections: HashSet<Option<i64>>,
     display: HostDisplay,
     selected_hosts: HashSet<i64>,
+    details_host: Option<i64>,
+    details_visibility: Animation<bool>,
+    details_frame: Instant,
+    context_position: Point,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -76,6 +81,8 @@ enum Dialog {
     Host(Box<Editor>),
     Category(CategoryEditor),
     HostActions,
+    HostContext(i64, Point),
+    CategoryManager(CategoryManager),
 }
 
 #[derive(Debug, Clone)]
@@ -87,7 +94,7 @@ struct Editor {
     result: Option<(Endpoint, Status, String)>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Category {
     Group,
     Tag,
@@ -100,6 +107,15 @@ struct CategoryEditor {
     parent: Option<i64>,
     color: u8,
     error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CategoryManager {
+    kind: Category,
+    search: String,
+    group: Option<Group>,
+    tag: Option<String>,
+    tag_name: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -125,9 +141,19 @@ enum Event {
     Search(String),
     ClearFilters,
     OpenHost(Option<i64>),
-    OpenCategory(Category),
+    OpenCategory(Category, Option<i64>),
     CloseDialog,
     OpenHostActions,
+    ContextPosition(Point),
+    OpenHostContext(i64),
+    OpenCategoryManager(Category),
+    SetCategoryManagerTab(Category),
+    SearchCategories(String),
+    ManageGroup(Group),
+    ManageTag(String),
+    ViewGroupHosts(Group),
+    OpenHostDetails(i64),
+    SetHostDetailsOpen(bool),
     EditCategory(String),
     GroupParent(Option<i64>),
     GroupColor(u8),
@@ -135,6 +161,7 @@ enum Event {
     ToggleSection(Option<i64>),
     ToggleSections(Vec<Option<i64>>),
     SetDisplay(HostDisplay),
+    SelectHost(i64),
     SetHostSelected(i64, bool),
     ToggleAllHosts(Vec<i64>),
     ClearHostSelection,
@@ -186,6 +213,10 @@ impl Library {
             collapsed_sections: HashSet::new(),
             display: HostDisplay::default(),
             selected_hosts: HashSet::new(),
+            details_host: None,
+            details_visibility: sidebar_animation(),
+            details_frame: Instant::now(),
+            context_position: Point::ORIGIN,
         };
         match Store::open() {
             Ok(store) => {
@@ -209,23 +240,23 @@ impl Library {
                 if self.collection != collection || self.scope != Scope::All {
                     self.collection = collection;
                     self.scope = Scope::All;
-                    self.selected_hosts.clear();
+                    self.clear_host_selection();
                 }
             }
             Event::Select(scope) => {
                 if self.scope != scope {
-                    self.selected_hosts.clear();
+                    self.clear_host_selection();
                     self.scope = scope;
                 }
             }
             Event::Search(query) => {
-                self.selected_hosts.clear();
+                self.clear_host_selection();
                 self.search = query;
             }
             Event::ClearFilters => {
                 self.scope = Scope::All;
                 self.search.clear();
-                self.selected_hosts.clear();
+                self.clear_host_selection();
             }
             Event::OpenHost(id) => {
                 let draft = match id {
@@ -259,34 +290,123 @@ impl Library {
                 }
             }
             Event::CloseDialog => self.dismiss(),
-            Event::OpenHostActions => self.dialog = Some(Dialog::HostActions),
-            Event::OpenCategory(kind) => {
+            Event::OpenHostActions => return self.show_popup(Dialog::HostActions),
+            Event::ContextPosition(position) => {
+                self.context_position = position;
+                if matches!(self.dialog, Some(Dialog::HostContext(..))) {
+                    self.dialog = None;
+                }
+            }
+            Event::OpenHostContext(id) => {
+                return self.show_popup(Dialog::HostContext(id, self.context_position));
+            }
+            Event::OpenHostDetails(id) => {
+                if self.host(id).is_some() {
+                    self.dialog = None;
+                    self.select_host(id);
+                }
+            }
+            Event::SetHostDetailsOpen(open) => {
+                self.set_details_open(open && !self.selected_hosts.is_empty());
+            }
+            Event::OpenCategoryManager(kind) => {
+                let group = match &self.scope {
+                    Scope::Group(group) if group.id.is_some() => Some(group.clone()),
+                    _ => self
+                        .inventory
+                        .group_tree()
+                        .first()
+                        .map(|(group, _)| (*group).clone()),
+                };
+                let tag = match &self.scope {
+                    Scope::Tag(tag) => Some(tag.clone()),
+                    _ => self.inventory.tags.first().cloned(),
+                };
+                return self.show_popup(Dialog::CategoryManager(CategoryManager {
+                    kind,
+                    search: String::new(),
+                    group,
+                    tag_name: tag.clone().unwrap_or_default(),
+                    tag,
+                }));
+            }
+            Event::SetCategoryManagerTab(kind) => {
+                if let Some(Dialog::CategoryManager(manager)) = &mut self.dialog
+                    && manager.kind != kind
+                {
+                    manager.kind = kind;
+                    manager.search.clear();
+                }
+            }
+            Event::SearchCategories(search) => {
+                if let Some(Dialog::CategoryManager(manager)) = &mut self.dialog {
+                    manager.search = search;
+                }
+            }
+            Event::ManageGroup(group) => {
+                if let Some(Dialog::CategoryManager(manager)) = &mut self.dialog {
+                    manager.group = Some(group);
+                }
+            }
+            Event::ManageTag(tag) => {
+                if let Some(Dialog::CategoryManager(manager)) = &mut self.dialog {
+                    manager.tag_name = tag.clone();
+                    manager.tag = Some(tag);
+                }
+            }
+            Event::ViewGroupHosts(group) => {
+                self.dialog = None;
+                self.collection = Collection::All;
+                self.scope = Scope::Group(group);
+                self.search.clear();
+                self.clear_host_selection();
+            }
+            Event::OpenCategory(kind, parent) => {
                 self.dialog = Some(Dialog::Category(CategoryEditor {
                     kind,
                     name: String::new(),
-                    parent: None,
+                    parent,
                     color: 0,
                     error: None,
                 }));
                 return Effect::Ui(widget::operation::focus(widget::Id::new("category-name")));
             }
-            Event::EditCategory(name) => {
-                if let Some(Dialog::Category(editor)) = &mut self.dialog {
+            Event::EditCategory(name) => match &mut self.dialog {
+                Some(Dialog::Category(editor)) => {
                     editor.name = name;
                     editor.error = None;
                 }
-            }
-            Event::GroupParent(parent) => {
-                if let Some(Dialog::Category(editor)) = &mut self.dialog {
+                Some(Dialog::CategoryManager(manager)) => match manager.kind {
+                    Category::Group => {
+                        if let Some(group) = &mut manager.group {
+                            group.name = name;
+                        }
+                    }
+                    Category::Tag => manager.tag_name = name,
+                },
+                _ => {}
+            },
+            Event::GroupParent(parent) => match &mut self.dialog {
+                Some(Dialog::Category(editor)) => {
                     editor.parent = parent;
                     editor.error = None;
                 }
-            }
-            Event::GroupColor(color) => {
-                if let Some(Dialog::Category(editor)) = &mut self.dialog {
-                    editor.color = color;
+                Some(Dialog::CategoryManager(manager)) => {
+                    if let Some(group) = &mut manager.group {
+                        group.parent_id = parent;
+                    }
                 }
-            }
+                _ => {}
+            },
+            Event::GroupColor(color) => match &mut self.dialog {
+                Some(Dialog::Category(editor)) => editor.color = color,
+                Some(Dialog::CategoryManager(manager)) => {
+                    if let Some(group) = &mut manager.group {
+                        group.color = color;
+                    }
+                }
+                _ => {}
+            },
             Event::ToggleGroup(id) => {
                 if !self.collapsed.remove(&id) {
                     self.collapsed.insert(id);
@@ -308,34 +428,34 @@ impl Library {
             }
             Event::SetDisplay(display) => {
                 if self.display != display {
-                    self.selected_hosts.clear();
+                    self.clear_host_selection();
                     self.display = display;
                 }
             }
+            Event::SelectHost(id) => self.select_host(id),
             Event::SetHostSelected(id, selected) => {
                 if selected {
-                    if self.display == HostDisplay::Cards {
-                        self.selected_hosts.clear();
-                    }
                     self.selected_hosts.insert(id);
                 } else {
                     self.selected_hosts.remove(&id);
                 }
+                self.update_details_selection(selected);
             }
             Event::ToggleAllHosts(ids) => {
                 if ids.iter().all(|id| self.selected_hosts.contains(id)) {
-                    self.selected_hosts.clear();
+                    self.clear_host_selection();
                 } else {
                     self.selected_hosts.extend(ids);
+                    self.update_details_selection(true);
                 }
             }
-            Event::ClearHostSelection => self.selected_hosts.clear(),
+            Event::ClearHostSelection => self.clear_host_selection(),
             Event::SaveCategory => self.save_category(),
             Event::SaveHost => return Effect::Ui(self.save_host()),
             Event::HostSaved(result) => match result {
                 Ok(warning) => {
                     self.dialog = None;
-                    self.selected_hosts.clear();
+                    self.clear_host_selection();
                     self.search.clear();
                     self.reload();
                     if warning.is_some() {
@@ -350,6 +470,9 @@ impl Library {
                 }
             },
             Event::Connect(id) => {
+                if matches!(self.dialog, Some(Dialog::HostContext(..))) {
+                    self.dialog = None;
+                }
                 if let Some(host) = self.host(id).cloned()
                     && let Some(saved) =
                         self.start_attempt(id, &host.endpoint, host.credential_id.as_deref())
@@ -386,8 +509,63 @@ impl Library {
         match &self.dialog {
             Some(Dialog::Host(editor)) if editor.saving => {}
             Some(_) => self.dialog = None,
-            None => self.selected_hosts.clear(),
+            None if self.details_open() => self.set_details_open(false),
+            None => self.clear_host_selection(),
         }
+    }
+
+    fn select_host(&mut self, id: i64) {
+        self.selected_hosts.clear();
+        self.selected_hosts.insert(id);
+        self.details_host = Some(id);
+        self.set_details_open(true);
+    }
+
+    fn clear_host_selection(&mut self) {
+        self.selected_hosts.clear();
+        self.set_details_open(false);
+    }
+
+    fn update_details_selection(&mut self, reveal: bool) {
+        if let Some(host) = self
+            .inventory
+            .hosts
+            .iter()
+            .find(|host| self.selected_hosts.contains(&host.id))
+        {
+            self.details_host = Some(host.id);
+            if reveal {
+                self.set_details_open(true);
+            }
+        } else {
+            self.set_details_open(false);
+        }
+    }
+
+    fn set_details_open(&mut self, open: bool) {
+        if self.details_open() != open {
+            self.details_frame = Instant::now();
+            self.details_visibility.go_mut(open, self.details_frame);
+        }
+    }
+
+    pub(crate) fn details_open(&self) -> bool {
+        self.details_visibility.value()
+    }
+
+    pub(crate) fn details_animating(&self) -> bool {
+        self.details_visibility.is_animating(self.details_frame)
+    }
+
+    pub(crate) fn advance_details_animation(&mut self, at: Instant) {
+        self.details_frame = self.details_frame.max(at);
+    }
+
+    fn show_popup(&mut self, dialog: Dialog) -> Effect {
+        use iced::advanced::widget::{operate, operation::focusable::unfocus};
+
+        self.dialog = Some(dialog);
+        Effect::Ui(operate(unfocus()))
     }
 
     pub(crate) fn dialog_open(&self) -> bool {
@@ -543,7 +721,7 @@ impl Library {
                 }
                 self.dialog = None;
                 self.scope = scope;
-                self.selected_hosts.clear();
+                self.clear_host_selection();
                 self.search.clear();
                 self.reload();
             }
