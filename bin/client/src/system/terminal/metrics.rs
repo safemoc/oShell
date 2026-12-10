@@ -52,6 +52,13 @@ pub(crate) fn collect(target: Target) -> Result<Sample, String> {
     commands::sample(&target)
 }
 
+pub(crate) fn approved_diagnostic(
+    target: Target,
+    probe: crate::business::mcp::Diagnostic,
+) -> Result<String, String> {
+    commands::approved_diagnostic(&target, probe)
+}
+
 fn run(mut command: Command, allow_partial: bool) -> Result<String, String> {
     let mut output = tempfile::tempfile().map_err(|_| "无法创建采样缓冲")?;
     let mut child = command

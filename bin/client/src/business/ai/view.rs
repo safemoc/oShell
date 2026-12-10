@@ -1,4 +1,4 @@
-use super::{Assistant, Message, Mode, Model, PROMPT_ID, Pane, SEARCH_ID, Target};
+use super::{Assistant, Message, Mode, PROMPT_ID, Pane, SEARCH_ID};
 use crate::{
     config,
     style::{
@@ -9,8 +9,8 @@ use crate::{
 use iced::{
     Border, Center, Color, Element, Fill, Theme, color,
     widget::{
-        Space, button, checkbox, column, container, pick_list, row, rule, scrollable, sensor,
-        text::Wrapping, text_editor, text_input, tooltip,
+        Space, button, column, container, row, rule, scrollable, sensor, text::Wrapping,
+        text_editor, text_input, tooltip,
     },
 };
 
@@ -41,10 +41,10 @@ fn dim(theme: &Theme) -> Color {
     }
 }
 
-pub(super) fn render(ai: &Assistant) -> Element<'_, Message> {
+pub(super) fn render(ai: &Assistant, space_for_history: bool) -> Element<'_, Message> {
     let compact = ai.width < 940.;
     let mut layout = row![].width(Fill).height(Fill);
-    if ai.history {
+    if ai.history && space_for_history {
         layout = layout
             .push(sidebar(ai, compact))
             .push(rule::vertical(1).style(divider));
@@ -70,7 +70,7 @@ fn sidebar(ai: &Assistant, compact: bool) -> Element<'_, Message> {
         action_icon(
             Icon::Trash,
             "清空对话历史",
-            (!ai.chats.is_empty()).then_some(Message::RequestClearHistory)
+            (!ai.chats.is_empty() && ai.pending.is_none()).then_some(Message::RequestClearHistory)
         ),
     ]
     .align_y(Center)
@@ -159,7 +159,7 @@ fn sidebar(ai: &Assistant, compact: bool) -> Element<'_, Message> {
     .height(Fill);
     let status = row![
         ui_text("●").size(9).style(SUCCESS.text_style()),
-        caption("当前没有正在生成的回答").size(11).width(Fill),
+        caption("会话仅保留至应用退出").size(11).width(Fill),
         action_icon(Icon::Sliders, "AI 选项", Some(Message::Options)),
     ]
     .align_y(Center)
@@ -172,16 +172,6 @@ fn sidebar(ai: &Assistant, compact: bool) -> Element<'_, Message> {
 }
 
 fn workspace(ai: &Assistant, compact: bool) -> Element<'_, Message> {
-    let tools_toggle = checkbox(ai.tools)
-        .label(if compact {
-            "内置工具"
-        } else {
-            "oShell 内置工具"
-        })
-        .on_toggle(Message::SetTools)
-        .size(14)
-        .text_size(11)
-        .spacing(5);
     let controls = row![
         icon(Icon::Sparkles, MUTED, 17),
         heading("AI 助手").size(13),
@@ -198,28 +188,23 @@ fn workspace(ai: &Assistant, compact: bool) -> Element<'_, Message> {
     ]
     .spacing(7)
     .align_y(Center);
-    let target = pick_list(
-        [Target::None, Target::LocalPreview],
-        Some(ai.target),
-        Message::SetTarget,
-    )
-    .padding([5, 8])
-    .width(if compact { 161 } else { 206 })
-    .text_size(12);
-    let tools = row![target, Space::new().width(Fill), tools_toggle]
-        .align_y(Center)
-        .spacing(6);
-    let header = if compact {
-        column![controls, tools].spacing(4)
-    } else {
-        column![row![controls, tools].spacing(10).align_y(Center)]
-    };
+    let header = row![
+        controls,
+        Space::new().width(Fill),
+        command_button("AI 选项", Message::Options, true, false),
+    ]
+    .align_y(Center);
     let header = container(header)
         .padding([8, 16])
         .width(Fill)
         .style(|t| surface(t, workspace_color(t), 0));
     let thread = match ai.active.and_then(|index| ai.chats.get(index)) {
-        Some(chat) => transcript(chat),
+        Some(chat) => transcript(
+            chat,
+            ai.pending
+                .as_ref()
+                .filter(|pending| Some(pending.index) == ai.active),
+        ),
         None => prompts(ai.mode),
     };
     let middle = scrollable(centered(thread, 848, [7, 16]))
@@ -251,21 +236,7 @@ fn centered<'a>(content: Element<'a, Message>, max: u16, pad: [u16; 2]) -> Eleme
 fn dialog(ai: &Assistant) -> Element<'_, Message> {
     match ai.pane {
         Pane::None => Space::new().height(0).into(),
-        Pane::Options => container(
-            column![
-                row![
-                    heading("AI 选项").width(Fill),
-                    action_icon(Icon::Close, "关闭", Some(Message::Dismiss))
-                ]
-                .align_y(Center),
-                caption("当前仅为界面预览。模型、终端与工具都未接入。").size(11)
-            ]
-            .spacing(3),
-        )
-        .padding([5, 9])
-        .width(Fill)
-        .style(|t| surface(t, dim(t), 6))
-        .into(),
+        Pane::Options => options(ai),
         Pane::ConfirmClearHistory => container(
             column![
                 heading("清空本次会话历史？").size(13),
@@ -284,23 +255,82 @@ fn dialog(ai: &Assistant) -> Element<'_, Message> {
     }
 }
 
+fn options(ai: &Assistant) -> Element<'_, Message> {
+    let key_state = if ai.key_busy {
+        "正在访问系统钥匙串…"
+    } else {
+        match ai.key_exists {
+            Some(true) => "API Key 已保存在系统钥匙串。",
+            Some(false) => "尚未保存 API Key。",
+            None => "API Key 状态未知。",
+        }
+    };
+    let key = ui_input("粘贴 Anthropic API Key", ai.key_draft.expose())
+        .secure(true)
+        .size(12)
+        .padding([5, 8])
+        .on_input(|value| Message::EditKey(crate::system::credentials::Secret::new(value)));
+    let model = ui_input("Anthropic 模型 ID", &ai.model_draft)
+        .size(12)
+        .padding([5, 8])
+        .on_input(Message::EditModel);
+    let keys_available = !ai.key_busy && ai.pending.is_none();
+    let mut controls = column![
+        row![
+            heading("Anthropic 对话设置").width(Fill),
+            action_icon(Icon::Close, "关闭", Some(Message::Dismiss)),
+        ]
+        .align_y(Center),
+        caption(key_state).size(11),
+        row![
+            key.width(Fill),
+            command_button(
+                "保存 Key",
+                Message::SaveKey,
+                keys_available && !ai.key_draft.expose().is_empty(),
+                true
+            ),
+            command_button(
+                "删除 Key",
+                Message::RemoveKey,
+                keys_available && ai.key_exists == Some(true),
+                false
+            ),
+        ]
+        .spacing(6)
+        .align_y(Center),
+        row![
+            model.width(Fill),
+            command_button("应用模型", Message::ApplyModel, true, false),
+        ]
+        .spacing(6)
+        .align_y(Center),
+    ]
+    .spacing(5);
+    if let Some(note) = ai.settings_notice {
+        controls = controls.push(caption(note).size(11));
+    }
+    container(controls)
+        .padding([7, 9])
+        .width(Fill)
+        .style(|t| surface(t, dim(t), 6))
+        .into()
+}
+
 fn prompts(mode: Mode) -> Element<'static, Message> {
     let (title, explanation, samples) = match mode {
         Mode::Agent => (
-            "让 Agent 调用 oShell 工具",
-            "选择建议开始对话。当前为原型，不会查询已保存的服务器或访问终端。",
+            "让 AI 帮你制定操作计划",
+            "发送后由 Anthropic 回复。这个对话不会查询主机库或执行命令。",
             [
-                (
-                    "核对已保存的服务器",
-                    "帮我核对这些服务器哪些已经保存在主机库中。",
-                ),
+                ("规划服务器巡检", "帮我拟一份 Linux 服务器的日常巡检计划。"),
                 ("解释命令或报错", "帮我解释这条命令或报错。"),
                 ("整理说明或翻译", "帮我整理这段说明，并给出一版清晰的翻译。"),
             ],
         ),
         Mode::Ops => (
             "让 AI 协助运维",
-            "从排查问题或整理命令开始。当前为原型，不会在任何终端运行命令。",
+            "从排查问题或整理命令开始。此对话不会在终端运行命令。",
             [
                 ("排查服务启动失败", "给我一份排查服务启动失败的检查清单。"),
                 ("解释命令参数", "帮我解释下面的命令及参数。"),
@@ -309,7 +339,7 @@ fn prompts(mode: Mode) -> Element<'static, Message> {
         ),
         Mode::General => (
             "和 AI 聊一聊",
-            "试试从总结、解释或翻译开始。当前为原型，模型尚未接入。",
+            "试试从总结、解释或翻译开始。输入内容仅在你点发送后提交给 Anthropic。",
             [
                 ("总结一段内容", "将这段内容提炼成三个要点。"),
                 ("解释一个概念", "用简单的话解释这个概念。"),
@@ -341,57 +371,71 @@ fn prompts(mode: Mode) -> Element<'static, Message> {
     content.into()
 }
 
-fn transcript(chat: &super::Chat) -> Element<'_, Message> {
+fn transcript<'a>(
+    chat: &'a super::Chat,
+    pending: Option<&'a super::Pending>,
+) -> Element<'a, Message> {
     let mut content = column![heading("当前对话").size(15)]
-        .spacing(12)
+        .spacing(10)
         .width(Fill);
-    for prompt in &chat.prompts {
+    for turn in &chat.turns {
+        content = content.push(chat_bubble(
+            if turn.role == "user" { "你" } else { "Claude" },
+            &turn.content,
+        ));
+    }
+    if let Some(pending) = pending {
+        content = content.push(chat_bubble("你", &pending.prompt));
+        content = content.push(caption("Claude 正在回复…").size(11));
+    }
+    if let Some((prompt, error)) = &chat.failed {
+        content = content.push(chat_bubble("你 · 未取得回复", prompt));
         content = content.push(
-            container(
-                column![
-                    heading("你").size(11),
-                    ui_text(prompt).size(12).wrapping(Wrapping::WordOrGlyph),
-                ]
-                .spacing(6),
-            )
-            .padding([8, 12])
-            .width(Fill)
-            .style(|t| surface(t, dim(t), 8)),
+            row![
+                caption(*error).size(12).width(Fill),
+                command_button("填回草稿", Message::Retry, pending.is_none(), false),
+            ]
+            .spacing(6)
+            .align_y(Center),
         );
     }
-    content
-        .push(caption("已记录到本次会话。原型未接入模型，不会发送请求。").size(11))
-        .into()
+    content.into()
+}
+
+fn chat_bubble<'a>(label: &'static str, value: &'a str) -> Element<'a, Message> {
+    container(
+        column![
+            heading(label).size(11),
+            ui_text(value).size(12).wrapping(Wrapping::WordOrGlyph),
+        ]
+        .spacing(6),
+    )
+    .padding([8, 12])
+    .width(Fill)
+    .style(|t| surface(t, dim(t), 8))
+    .into()
 }
 
 fn composer(ai: &Assistant, compact: bool) -> Element<'_, Message> {
     let ready = !ai.draft.text().trim().is_empty();
-    let model = pick_list(
-        [Model::Default, Model::Custom],
-        Some(ai.model),
-        Message::SetModel,
-    )
-    .padding([4, 8])
-    .text_size(11);
-    let current = match ai.target {
-        Target::None => "当前未选择终端。原型不会读取或写入终端，也不会发送问题。",
-        Target::LocalPreview => "当前选择了本地终端（演示）。原型不会建立连接或发送问题。",
-    };
-    let note = if compact {
-        "未接入模型"
+    let busy = ai.pending.is_some();
+    let note = if busy {
+        "正在等待回复…"
+    } else if ai.key_exists == Some(false) {
+        "请先在 AI 选项内保存 API Key。"
     } else {
-        "AI 与 Agent 暂未接入模型"
+        "不会访问主机、命令库或终端。"
     };
     let state = row![
         ui_text("●").size(9).style(MUTED.text_style()),
         caption(note).size(11).width(Fill),
-        model
+        caption(&ai.model).size(11).wrapping(Wrapping::WordOrGlyph),
     ]
     .align_y(Center)
     .spacing(5);
     let editor = text_editor(&ai.draft)
         .id(PROMPT_ID)
-        .placeholder("例如：核对这些服务器哪些已经保存在主机库中")
+        .placeholder("例如：帮我解释一段终端报错")
         .height(if compact { 64 } else { 84 })
         .size(12)
         .padding([8, 10])
@@ -411,11 +455,21 @@ fn composer(ai: &Assistant, compact: bool) -> Element<'_, Message> {
         });
     column![
         rule::horizontal(1).style(divider),
-        caption(current).size(11),
+        caption("点击发送会把输入和当前对话的部分历史发送给 Anthropic。请勿发送密钥或密码。")
+            .size(11),
         state,
+        ai.request_notice
+            .map(|note| caption(note).size(11))
+            .map(Element::from)
+            .unwrap_or_else(|| Space::new().height(0).into()),
         editor,
         row![
-            command_button("生成建议", Message::Submit, ready, true),
+            command_button(
+                "发送",
+                Message::Submit,
+                ready && !busy && !ai.key_busy,
+                true
+            ),
             labeled_icon("新对话", Icon::Plus, Message::New, true),
             labeled_icon("清空", Icon::Trash, Message::Clear, ready),
         ]
