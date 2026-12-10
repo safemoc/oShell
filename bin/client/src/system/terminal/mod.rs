@@ -1,3 +1,5 @@
+pub(crate) mod metrics;
+
 use std::{collections::HashMap, env, io};
 
 use iced_term::{

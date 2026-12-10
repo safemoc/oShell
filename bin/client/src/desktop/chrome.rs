@@ -9,8 +9,8 @@ use crate::config;
 use super::{
     Message, Page,
     style::{
-        BORDER, CLOSE_HOVER, FIELD, GOLD, Icon, MUTED, SIDEBAR, SUCCESS, caption, card, heading,
-        icon, is_light, quiet, surface,
+        ACCENT, ACCENT_SURFACE, BORDER, CLOSE_HOVER, FIELD, GOLD, Icon, MUTED, SIDEBAR, SUCCESS,
+        caption, card, heading, icon, is_light, quiet, surface,
     },
 };
 
@@ -151,7 +151,12 @@ fn close_button(theme: &Theme, status: button::Status) -> button::Style {
 
 const NAVIGATION_ICON_SIZE: u32 = 20;
 
-pub(super) fn navigation(page: Page, expanded: bool, progress: f32) -> Element<'static, Message> {
+pub(super) fn navigation(
+    page: Page,
+    expanded: bool,
+    progress: f32,
+    sessions: usize,
+) -> Element<'static, Message> {
     let spacing = 3.0 + progress;
     let header_left = 4.0;
     let right_inset = 6.0;
@@ -171,6 +176,7 @@ pub(super) fn navigation(page: Page, expanded: bool, progress: f32) -> Element<'
             page == target,
             progress,
             button_padding,
+            0,
         )
     };
     let modules = column![
@@ -178,10 +184,11 @@ pub(super) fn navigation(page: Page, expanded: bool, progress: f32) -> Element<'
         navigation_button(
             Icon::Terminal,
             "终端工作区",
-            Message::Terminal(crate::business::terminal::Message::Open),
+            Message::Terminal(crate::business::terminal::Message::OpenWorkspace),
             matches!(page, Page::Terminal(_)),
             progress,
             button_padding,
+            sessions,
         ),
         page_button(Icon::Folder, "文件管理", Page::Files),
         page_button(Icon::Code, "命令库", Page::CommandTemplates),
@@ -208,6 +215,7 @@ pub(super) fn navigation(page: Page, expanded: bool, progress: f32) -> Element<'
             false,
             progress,
             button_padding,
+            0,
         ),
     ]
     .spacing(spacing)
@@ -282,9 +290,30 @@ fn navigation_button(
     active: bool,
     progress: f32,
     padding: iced::Padding,
+    badge: usize,
 ) -> Element<'static, Message> {
     let expanded = progress > 0.0;
-    let mut content = row![icon(glyph, MUTED, NAVIGATION_ICON_SIZE)]
+    let glyph: Element<'static, Message> = if badge == 0 {
+        icon(glyph, MUTED, NAVIGATION_ICON_SIZE).into()
+    } else {
+        let badge = container(
+            caption(badge.to_string())
+                .size(9)
+                .style(ACCENT.text_style()),
+        )
+        .padding([0, 2])
+        .style(|theme| surface(theme, ACCENT_SURFACE, 5));
+        stack![
+            container(icon(glyph, MUTED, NAVIGATION_ICON_SIZE))
+                .height(28)
+                .center_y(28),
+            container(badge).width(Fill).align_x(iced::Right),
+        ]
+        .width(NAVIGATION_ICON_SIZE)
+        .height(28)
+        .into()
+    };
+    let mut content = row![glyph]
         .height(28.0 + 3.0 * progress)
         .align_y(iced::Center)
         .spacing(8);

@@ -1,3 +1,4 @@
+mod monitor;
 mod ssh_prompt;
 
 use std::time::Duration;
@@ -14,14 +15,20 @@ use crate::{
     system::{
         credentials::Secret,
         ssh::{ConnectionResult, PromptKind, SshSession},
-        terminal::{color_palette, open_local},
+        terminal::{
+            color_palette,
+            metrics::{Sample, Target},
+            open_local,
+        },
     },
 };
 
 pub(crate) struct Terminals {
     sessions: Vec<Session>,
     next_id: u64,
+    last_selected: Option<u64>,
     monitor_visible: bool,
+    monitor: monitor::Monitor,
     terminal_error: Option<String>,
     ssh_prompt: Option<ssh_prompt::Pending>,
 }
@@ -34,6 +41,7 @@ struct Session {
 
 #[derive(Debug, Clone)]
 pub(crate) enum Message {
+    OpenWorkspace,
     Open,
     Select(u64),
     Close(u64),
@@ -43,6 +51,12 @@ pub(crate) enum Message {
     ConfirmSshPrompt,
     CancelSshPrompt,
     ToggleMonitor,
+    RefreshMonitor,
+    MonitorSample {
+        id: u64,
+        request: u64,
+        result: Result<Sample, String>,
+    },
     DismissTerminalError,
 }
 
@@ -57,7 +71,9 @@ impl Terminals {
         Self {
             sessions: Vec::new(),
             next_id: 1,
+            last_selected: None,
             monitor_visible: false,
+            monitor: monitor::Monitor::default(),
             terminal_error: None,
             ssh_prompt: None,
         }
@@ -79,17 +95,17 @@ impl Terminals {
         hosts: &mut Library,
     ) -> (Navigation, Task<Message>) {
         let navigation = match message {
-            Message::Open => match open_local(self.next_id) {
-                Ok(terminal) => {
-                    let title = format!("本地 {}", self.next_id);
-                    let id = self.add_terminal(terminal, title, None, light);
+            Message::OpenWorkspace | Message::Open => {
+                if matches!(message, Message::OpenWorkspace)
+                    && let Some(id) = active
+                        .or(self.last_selected)
+                        .or_else(|| self.sessions.last().map(|session| session.terminal.id))
+                {
                     Navigation::Select(id)
+                } else {
+                    self.open_local(light)
                 }
-                Err(error) => {
-                    self.terminal_error = Some(format!("无法打开本地终端。{error}"));
-                    Navigation::Stay
-                }
-            },
+            }
             Message::Select(id) => Navigation::Select(id),
             Message::Close(id) => self.close_terminal(id, true, active, hosts),
             Message::TerminalEvent(Event::BackendCall(id, command)) => {
@@ -123,6 +139,17 @@ impl Terminals {
             },
             Message::ToggleMonitor => {
                 self.monitor_visible = !self.monitor_visible;
+                self.monitor.reset(active.filter(|_| self.monitor_visible));
+                return (Navigation::Stay, self.refresh_monitor(active));
+            }
+            Message::RefreshMonitor => return (Navigation::Stay, self.refresh_monitor(active)),
+            Message::MonitorSample {
+                id,
+                request,
+                result,
+            } => {
+                self.monitor.sync(active.filter(|_| self.monitor_visible));
+                self.monitor.receive(id, request, result);
                 Navigation::Stay
             }
             Message::DismissTerminalError => {
@@ -131,6 +158,19 @@ impl Terminals {
             }
         };
         (navigation, Task::none())
+    }
+
+    fn open_local(&mut self, light: bool) -> Navigation {
+        match open_local(self.next_id) {
+            Ok(terminal) => {
+                let title = format!("本地 {}", self.next_id);
+                Navigation::Select(self.add_terminal(terminal, title, None, light))
+            }
+            Err(error) => {
+                self.terminal_error = Some(format!("无法打开本地终端。{error}"));
+                Navigation::Stay
+            }
+        }
     }
 
     fn confirm_prompt(&mut self, active: Option<u64>) -> Navigation {
@@ -182,11 +222,12 @@ impl Terminals {
         }
     }
 
-    pub(crate) fn focus(&self, id: u64) -> Option<Task<Message>> {
+    pub(crate) fn focus(&mut self, id: u64) -> Option<Task<Message>> {
         let session = self
             .sessions
             .iter()
             .find(|session| session.terminal.id == id)?;
+        self.last_selected = Some(id);
         Some(TerminalView::focus(session.terminal.widget_id().clone()))
     }
 
@@ -262,6 +303,9 @@ impl Terminals {
         let Session {
             terminal, mut ssh, ..
         } = self.sessions.remove(index);
+        if self.last_selected == Some(id) {
+            self.last_selected = None;
+        }
         let mut return_to_hosts = false;
         if let Some((request, ssh)) = &mut ssh {
             return_to_hosts = request.test;
@@ -286,7 +330,32 @@ impl Terminals {
         Navigation::Stay
     }
 
-    pub(crate) fn subscription(&self) -> Subscription<Message> {
+    pub(crate) fn refresh_monitor(&mut self, active: Option<u64>) -> Task<Message> {
+        let active = active.filter(|_| self.monitor_visible && self.ssh_prompt.is_none());
+        self.monitor.sync(active);
+        let Some(id) = active else {
+            return Task::none();
+        };
+        let Some(session) = self.sessions.iter().find(|s| s.terminal.id == id) else {
+            return Task::none();
+        };
+        let target = match &session.ssh {
+            None => Ok(Some(Target::Local)),
+            Some((_, ssh)) if ssh.pending => Ok(None),
+            Some((request, ssh)) => ssh
+                .monitor_socket()
+                .map(|socket| {
+                    Some(Target::Remote {
+                        socket,
+                        endpoint: request.endpoint.clone(),
+                    })
+                })
+                .ok_or("当前 SSH 客户端不支持复用会话采样"),
+        };
+        self.monitor.refresh(id, target)
+    }
+
+    pub(crate) fn subscription(&self, active: Option<u64>) -> Subscription<Message> {
         let mut subscriptions = self
             .sessions
             .iter()
@@ -300,6 +369,10 @@ impl Terminals {
             subscriptions.push(
                 iced::time::every(Duration::from_millis(200)).map(|_| Message::CheckConnections),
             );
+        }
+        if self.monitor_visible && active.is_some() && self.ssh_prompt.is_none() {
+            subscriptions
+                .push(iced::time::every(Duration::from_secs(2)).map(|_| Message::RefreshMonitor));
         }
         Subscription::batch(subscriptions)
     }
@@ -340,13 +413,11 @@ impl Terminals {
         };
         let mut workspace = row![terminal].height(Fill);
         if self.monitor_visible {
-            workspace = workspace.push(
-                container(column![ui_text("监控"), ui_text("等待监控数据")].spacing(10))
-                    .padding(14)
-                    .width(180)
-                    .height(Fill)
-                    .style(container::rounded_box),
-            );
+            let label = session
+                .ssh
+                .as_ref()
+                .map_or("本机", |_| session.title.as_str());
+            workspace = workspace.spacing(8).push(self.monitor.view(id, label));
         }
         Some(
             column![]
@@ -354,6 +425,9 @@ impl Terminals {
                     container(
                         row![
                             self.tabs(id),
+                            button(ui_text("+"))
+                                .style(button::text)
+                                .on_press(Message::Open),
                             button(ui_text("监控"))
                                 .style(button::text)
                                 .on_press(Message::ToggleMonitor),

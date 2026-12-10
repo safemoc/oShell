@@ -125,6 +125,9 @@ impl Desktop {
             Message::Settings(message) => self.settings.update(message),
             Message::Window(action) => return action.run(),
             Message::Terminal(message) => {
+                if matches!(message, terminal::Message::OpenWorkspace) {
+                    self.background_preview = false;
+                }
                 let (navigation, task) = self.terminals.update(
                     message,
                     self.page.terminal(),
@@ -186,7 +189,12 @@ impl Desktop {
             Navigation::Select(id) => {
                 if let Some(focus) = self.terminals.focus(id) {
                     self.page = Page::Terminal(id);
-                    return focus.map(Message::Terminal);
+                    return Task::batch([
+                        focus.map(Message::Terminal),
+                        self.terminals
+                            .refresh_monitor(Some(id))
+                            .map(Message::Terminal),
+                    ]);
                 }
             }
             Navigation::Hosts => self.page = Page::Hosts,
@@ -196,7 +204,11 @@ impl Desktop {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let mut subscriptions = vec![self.terminals.subscription().map(Message::Terminal)];
+        let mut subscriptions = vec![
+            self.terminals
+                .subscription(self.page.terminal())
+                .map(Message::Terminal),
+        ];
         if self.navigation.is_animating(self.navigation_frame)
             || (self.page == Page::Hosts && self.hosts.animations_running())
         {
@@ -232,6 +244,7 @@ impl Desktop {
                 self.page,
                 self.navigation.value(),
                 self.navigation.interpolate(0.0, 1.0, self.navigation_frame),
+                self.terminals.count(),
             );
             let page = if self.page == Page::Hosts {
                 self.hosts.view().map(Message::Hosts)
@@ -271,6 +284,7 @@ impl Desktop {
                             self.page,
                             self.navigation.value(),
                             self.navigation.interpolate(0.0, 1.0, self.navigation_frame),
+                            self.terminals.count(),
                         ),
                         body,
                     ]

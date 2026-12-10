@@ -3,7 +3,7 @@ mod askpass;
 use std::{fs, io};
 
 use iced_term::Terminal;
-use tempfile::{Builder, TempPath};
+use tempfile::{Builder, TempDir, TempPath};
 
 use super::{credentials::Source, terminal};
 use askpass::Bridge;
@@ -47,6 +47,7 @@ pub(crate) enum ConnectionResult {
 
 pub(crate) struct SshSession {
     trace: TempPath,
+    control: Option<TempDir>,
     bridge: Option<Bridge>,
     pub(crate) pending: bool,
 }
@@ -63,6 +64,10 @@ impl SshSession {
             .tempfile()?
             .into_temp_path();
         let bridge = Bridge::start(trace.to_path_buf(), credential)?;
+        let control = (cfg!(unix) && !test)
+            .then(|| Builder::new().prefix("os-mux-").tempdir().ok())
+            .flatten()
+            .filter(|dir| dir.path().join("s").as_os_str().len() <= 75);
         let mut args = vec![
             "-v".into(),
             "-o".into(),
@@ -74,12 +79,23 @@ impl SshSession {
             "-o".into(),
             "FingerprintHash=sha256".into(),
             "-S".into(),
-            "none".into(),
+            control.as_ref().map_or_else(
+                || "none".into(),
+                |dir| dir.path().join("s").to_string_lossy().into_owned(),
+            ),
             "-E".into(),
             trace.to_string_lossy().into_owned(),
             "-p".into(),
             endpoint.port.to_string(),
         ];
+        if control.is_some() {
+            args.extend([
+                "-o".into(),
+                "ControlMaster=yes".into(),
+                "-o".into(),
+                "ControlPersist=no".into(),
+            ]);
+        }
         if !endpoint.user.is_empty() {
             args.extend(["-l".into(), endpoint.user.clone()]);
         }
@@ -119,10 +135,15 @@ impl SshSession {
             terminal,
             Self {
                 trace,
+                control,
                 bridge: Some(bridge),
                 pending: true,
             },
         ))
+    }
+
+    pub(crate) fn monitor_socket(&self) -> Option<std::path::PathBuf> {
+        self.control.as_ref().map(|dir| dir.path().join("s"))
     }
 
     pub(crate) fn next_prompt(&self) -> Option<Prompt> {
