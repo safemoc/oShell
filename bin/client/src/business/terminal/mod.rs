@@ -52,6 +52,7 @@ pub(crate) enum Message {
     CancelSshPrompt,
     ToggleMonitor,
     RefreshMonitor,
+    SelectMonitorTab(monitor::Tab),
     MonitorSample {
         id: u64,
         request: u64,
@@ -141,6 +142,10 @@ impl Terminals {
                 self.monitor_visible = !self.monitor_visible;
                 self.monitor.reset(active.filter(|_| self.monitor_visible));
                 return (Navigation::Stay, self.refresh_monitor(active));
+            }
+            Message::SelectMonitorTab(tab) => {
+                self.monitor.select(tab);
+                Navigation::Stay
             }
             Message::RefreshMonitor => return (Navigation::Stay, self.refresh_monitor(active)),
             Message::MonitorSample {
