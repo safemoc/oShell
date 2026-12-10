@@ -1,5 +1,6 @@
 use std::fmt;
 
+mod host_editor;
 mod overlays;
 mod slide_in;
 
@@ -8,13 +9,13 @@ use iced::{
     Theme, Vector, color, keyboard, mouse, touch,
     widget::{
         Space, button, canvas, checkbox, column, container, grid, hover, mouse_area, opaque,
-        pick_list, pin, responsive, row, rule, scrollable, stack, text, text_input, tooltip,
+        pick_list, pin, responsive, row, rule, scrollable, stack, text, tooltip,
     },
 };
 
 use super::{
     Category, CategoryEditor, Collection, CredentialDraft, CredentialEdit, CredentialKind, Dialog,
-    Editor, Event, Field, Group, Host, HostDisplay, Library, Message, Scope, Status, WorkspacePage,
+    Event, Group, Host, HostDisplay, Library, Message, Scope, Status, WorkspacePage,
     model::host_address, panel,
 };
 use crate::{
@@ -25,7 +26,7 @@ use crate::{
         line_height, primary, quiet, secondary, section_heading, selected, surface, ui_input,
         ui_text,
     },
-    system::{credentials::Secret, ssh::Auth, storage::hosts::SavedCredential},
+    system::{credentials::Secret, storage::hosts::SavedCredential},
 };
 
 const PAGE_INSET: u32 = 10;
@@ -409,7 +410,7 @@ impl Library {
             .align_y(iced::Center)
             .spacing(7);
         if !compact {
-            add_host = add_host.push(ui_text("新增主机").color(ON_PRIMARY));
+            add_host = add_host.push(ui_text("新建主机").color(ON_PRIMARY));
         }
         let header = row![
             column![workspace_heading(self.collection.title()), caption(summary)]
@@ -477,7 +478,7 @@ impl Library {
                     Collection::All => column![
                         heading("这里还没有主机"),
                         caption("添加一台 SSH 主机，开始管理连接。"),
-                        button(labeled(Icon::Plus, "新增第一台主机", ACCENT))
+                        button(labeled(Icon::Plus, "新建第一台主机", ACCENT))
                             .style(secondary)
                             .padding([8, 12])
                             .on_press(Message(Event::OpenHost(None)))
@@ -723,211 +724,6 @@ impl Library {
         }
     }
 
-    fn host_dialog<'a>(&'a self, editor: &'a Editor) -> View<'a> {
-        let draft = &editor.draft;
-        let groups = self.group_choices("未分组");
-        let group = groups
-            .iter()
-            .find(|choice| choice.group.id == draft.group.id)
-            .cloned();
-        let tags = self
-            .inventory
-            .tags
-            .iter()
-            .chain(draft.tags.iter().filter(|tag| {
-                !self
-                    .inventory
-                    .tags
-                    .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(tag))
-            }));
-        let chips = row(tags.map(|tag| {
-            let active = draft
-                .tags
-                .iter()
-                .any(|value| value.eq_ignore_ascii_case(tag));
-            button(
-                ui_text(format!("{} {tag}", if active { "✓" } else { "#" }))
-                    .wrapping(text::Wrapping::WordOrGlyph),
-            )
-            .padding([5, 7])
-            .style(if active { selected } else { secondary })
-            .on_press(Message(Event::ToggleTag(tag.clone())))
-            .into()
-        }))
-        .spacing(5)
-        .wrap();
-        let tag_input = row![
-            entry(Field::NewTag, "输入标签名", &draft.new_tag).on_submit(Message(Event::AddTag)),
-            button(ui_text("添加"))
-                .style(secondary)
-                .padding([8, 10])
-                .on_press(Message(Event::AddTag)),
-        ]
-        .spacing(6)
-        .align_y(iced::Center);
-        let basic = section(
-            "基本信息",
-            column![
-                field(
-                    "显示名称",
-                    entry(Field::Name, "留空时使用主机地址", &draft.name).id("host-name")
-                ),
-                field(
-                    "分组",
-                    pick_list(groups, group, |choice| Message(Event::SelectGroup(
-                        choice.group
-                    )))
-                    .width(Fill)
-                    .text_line_height(line_height())
-                    .text_shaping(text::Shaping::Advanced)
-                    .padding(8)
-                ),
-                field("标签", column![tag_input, chips].spacing(6)),
-                field("备注", entry(Field::Notes, "用途或其他说明", &draft.notes)),
-            ]
-            .spacing(12),
-        );
-        let address = row![
-            field(
-                "主机地址 *",
-                entry(Field::Address, "IP 地址或域名", &draft.address).id("host-address")
-            ),
-            container(field(
-                "端口",
-                entry(Field::Port, "22", &draft.port).id("host-port")
-            ))
-            .width(72),
-        ]
-        .spacing(9);
-        let mut connection = column![
-            address,
-            field(
-                "用户名",
-                entry(Field::User, "留空时使用系统默认", &draft.user)
-            ),
-            field(
-                "认证方式",
-                pick_list(Auth::ALL, Some(draft.auth), |auth| Message(
-                    Event::SelectAuth(auth)
-                ))
-                .width(Fill)
-                .text_line_height(line_height())
-                .text_shaping(text::Shaping::Advanced)
-                .padding(8)
-            ),
-        ]
-        .spacing(12);
-        if draft.auth == Auth::IdentityFile {
-            connection = connection.push(field(
-                "私钥路径 *",
-                entry(Field::KeyPath, "~/.ssh/id_ed25519", &draft.key_path),
-            ));
-        } else if draft.auth == Auth::Password {
-            let saved = draft.id.and_then(|id| self.host(id)).is_some_and(|host| {
-                host.credential_id.is_some()
-                    && draft
-                        .endpoint()
-                        .is_ok_and(|endpoint| endpoint == host.endpoint)
-            });
-            let placeholder = if saved && !draft.clear_password {
-                "留空保留已保存密码"
-            } else {
-                "留空则连接时提示输入"
-            };
-            let mut password = column![
-                field(
-                    "密码",
-                    ui_input(placeholder, draft.password.expose())
-                        .id("host-password")
-                        .secure(true)
-                        .padding(8)
-                        .style(input)
-                        .on_input(|value| Message(Event::EditPassword(Secret::new(value))))
-                ),
-                caption("填写后通过系统凭据库保存。"),
-            ]
-            .spacing(7);
-            if saved {
-                password = password.push(
-                    button(ui_text(if draft.clear_password {
-                        "撤销移除密码"
-                    } else {
-                        "移除已保存密码"
-                    }))
-                    .style(quiet)
-                    .padding([4, 6])
-                    .on_press(Message(Event::ClearPassword)),
-                );
-            }
-            connection = connection.push(password);
-        }
-        let connection = section("SSH 连接", connection);
-        let paste = column![
-            caption("从 SSH 命令填充"),
-            row![
-                entry(
-                    Field::Command,
-                    "ssh deploy@10.0.0.5 -p 2222",
-                    &draft.command
-                )
-                .on_submit(Message(Event::Import)),
-                button(ui_text("填充"))
-                    .style(secondary)
-                    .padding([8, 13])
-                    .on_press(Message(Event::Import)),
-            ]
-            .spacing(8)
-            .align_y(iced::Center)
-        ]
-        .spacing(6);
-        let mut body = column![paste, row![basic, connection].spacing(12)].spacing(15);
-        if let Some(error) = &editor.error {
-            body = body.push(ui_text(error).style(RED.text_style()));
-        } else if let Some((endpoint, status, detail)) = &editor.result
-            && draft.endpoint().is_ok_and(|current| current == *endpoint)
-        {
-            body = body.push(ui_text(detail).style(status_color(*status).text_style()));
-        }
-        let can_submit = editor.pending.is_none() && !editor.saving;
-        let footer = row![
-            button(ui_text(if editor.pending.is_some() {
-                "测试中…"
-            } else {
-                "测试连接"
-            }))
-            .style(secondary)
-            .padding([9, 12])
-            .on_press(Message(if can_submit { Event::Test } else { Event::Noop })),
-            Space::new().width(Fill),
-            button(ui_text("取消"))
-                .style(quiet)
-                .padding([9, 12])
-                .on_press(Message(Event::CloseDialog)),
-            button(ui_text(if editor.saving {
-                "保存中…"
-            } else if draft.id.is_some() {
-                "保存修改"
-            } else {
-                "创建主机"
-            }))
-            .style(primary)
-            .padding([9, 13])
-            .on_press(Message(if can_submit {
-                Event::SaveHost
-            } else {
-                Event::Noop
-            })),
-        ]
-        .align_y(iced::Center)
-        .spacing(6);
-        let title = if draft.id.is_some() {
-            "编辑主机"
-        } else {
-            "新增主机"
-        };
-        dialog(title, body.into(), footer.into(), 735, 575)
-    }
     fn category_dialog<'a>(&'a self, editor: &'a CategoryEditor) -> View<'a> {
         let (title, placeholder) = match editor.kind {
             Category::Group => ("新建分组", "例如：工作环境"),
@@ -1727,7 +1523,7 @@ fn host_context_menu(id: i64, width: f32, height: f32) -> View<'static> {
     menu_card(menu.into(), width, height)
 }
 
-fn divider() -> rule::Rule<'static, Theme> {
+fn divider<'a>() -> rule::Rule<'a, Theme> {
     rule::horizontal(1).style(|theme| rule::Style {
         color: BORDER.resolve(theme),
         radius: 0.0.into(),
@@ -1890,26 +1686,11 @@ fn dialog<'a>(
     )
 }
 
-fn section<'a>(title: &'static str, content: impl Into<View<'a>>) -> View<'a> {
-    container(column![heading(title), content.into()].spacing(11))
-        .padding(12)
-        .width(Fill)
-        .style(|theme| card(theme, SIDEBAR, 8))
-        .into()
-}
-
 fn field<'a>(title: &'static str, content: impl Into<View<'a>>) -> View<'a> {
     column![caption(title), content.into()]
         .spacing(5)
         .width(Fill)
         .into()
-}
-
-fn entry<'a>(field: Field, placeholder: &str, value: &str) -> text_input::TextInput<'a, Message> {
-    ui_input(placeholder, value)
-        .padding(8)
-        .style(input)
-        .on_input(move |value| Message(Event::EditField(field, value)))
 }
 
 fn dot<'a>(color: impl Into<UiColor>) -> View<'a> {

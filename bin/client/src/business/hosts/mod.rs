@@ -189,10 +189,22 @@ enum CredentialEdit {
 #[derive(Debug, Clone)]
 struct Editor {
     draft: Draft,
+    tab: EditorTab,
+    tags_expanded: bool,
     error: Option<String>,
     pending: Option<u64>,
     saving: bool,
     result: Option<(Endpoint, Status, String)>,
+}
+
+const HOST_EDITOR_SCROLL: &str = "host-editor-scroll";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum EditorTab {
+    #[default]
+    Connection,
+    Route,
+    Advanced,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,6 +259,8 @@ enum Event {
     Search(String),
     ClearFilters,
     OpenHost(Option<i64>),
+    SelectEditorTab(EditorTab),
+    ToggleEditorTags,
     EditHostTags,
     SearchHostTags(String),
     ToggleHostTag(String),
@@ -445,9 +459,20 @@ impl Library {
                 let focus = if id.is_some() {
                     "host-name"
                 } else {
-                    "host-address"
+                    "host-command"
                 };
                 return Effect::Ui(self.open_host_editor(id, focus));
+            }
+            Event::SelectEditorTab(tab) => {
+                if let Some(Dialog::Host(editor)) = &mut self.dialog
+                    && editor.tab != tab
+                {
+                    editor.tab = tab;
+                    return Effect::Ui(widget::operation::snap_to(
+                        HOST_EDITOR_SCROLL,
+                        widget::operation::RelativeOffset::START,
+                    ));
+                }
             }
             Event::EditHostTags => {
                 if let Some(Dialog::HostDetailActions(id, anchor)) = self.dialog
@@ -891,6 +916,8 @@ impl Library {
         };
         self.dialog = Some(Dialog::Host(Box::new(Editor {
             draft,
+            tab: EditorTab::default(),
+            tags_expanded: false,
             error: None,
             pending: None,
             saving: false,
@@ -1298,6 +1325,7 @@ impl Editor {
             }
             Event::SelectGroup(group) => self.draft.group = group,
             Event::SelectAuth(auth) => self.draft.auth = auth,
+            Event::ToggleEditorTags => self.tags_expanded = !self.tags_expanded,
             Event::ToggleTag(tag) => {
                 if let Some(index) = self
                     .draft

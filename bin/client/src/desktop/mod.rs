@@ -2,11 +2,12 @@ mod chrome;
 mod fonts;
 
 use iced::{
-    Element, Fill, Pixels, Size, Subscription, Task, Theme,
+    Element, Fill, Pixels, Subscription, Task, Theme,
     animation::Animation,
     keyboard,
     time::{Duration, Instant},
     widget::{column, row, stack},
+    window,
 };
 
 use crate::{
@@ -33,13 +34,9 @@ pub(crate) fn run() -> iced::Result {
             ..iced::Settings::default()
         })
         .theme(|desktop: &Desktop| desktop.theme.clone())
+        .style(|_, theme| chrome::window_style(theme))
         .subscription(Desktop::subscription)
-        .window(iced::window::Settings {
-            size: Size::new(1400.0, 900.0),
-            min_size: Some(Size::new(720.0, 460.0)),
-            decorations: false,
-            ..iced::window::Settings::default()
-        })
+        .window(chrome::window_settings())
         .run()
 }
 
@@ -55,6 +52,7 @@ struct Desktop {
     page: Page,
     navigation: Animation<bool>,
     navigation_frame: Instant,
+    maximized: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +88,8 @@ enum Message {
     ShowPage(Page),
     Settings(settings::Message),
     Window(WindowAction),
+    WindowGeometryChanged(window::Id),
+    WindowMaximized(bool),
     Terminal(terminal::Message),
     FocusSearch,
     Escape,
@@ -112,6 +112,7 @@ impl Desktop {
             page: Page::Hosts,
             navigation: style::sidebar_animation(),
             navigation_frame: Instant::now(),
+            maximized: false,
         }
     }
 
@@ -152,6 +153,10 @@ impl Desktop {
             }
             Message::Settings(message) => self.settings.update(message),
             Message::Window(action) => return action.run(),
+            Message::WindowGeometryChanged(id) => {
+                return window::is_maximized(id).map(Message::WindowMaximized);
+            }
+            Message::WindowMaximized(maximized) => self.maximized = maximized,
             Message::Terminal(message) => {
                 let (navigation, task) = self.terminals.update(
                     message,
@@ -237,6 +242,14 @@ impl Desktop {
                 .subscription(self.page.terminal())
                 .map(Message::Terminal),
         ];
+        if cfg!(target_os = "linux") {
+            subscriptions.push(window::events().filter_map(|(id, event)| match event {
+                window::Event::Opened { .. } | window::Event::Resized(_) => {
+                    Some(Message::WindowGeometryChanged(id))
+                }
+                _ => None,
+            }));
+        }
         if self.navigation.is_animating(self.navigation_frame)
             || (self.page == Page::Hosts && self.hosts.animations_running())
         {
@@ -317,10 +330,11 @@ impl Desktop {
                 .into(),
             light,
         );
-        if let Some(prompt) = self.terminals.prompt_view() {
+        let shell = if let Some(prompt) = self.terminals.prompt_view() {
             stack![shell, prompt.map(Message::Terminal)].into()
         } else {
             shell
-        }
+        };
+        chrome::window_surface(shell, self.maximized)
     }
 }

@@ -1,5 +1,7 @@
 use iced::{
-    ContentFit, Element, Fill, Length, Task, Theme, color, mouse,
+    Border, Color, ContentFit, Element, Fill, Length, Shadow, Size, Task, Theme, Vector, color,
+    mouse,
+    theme::{self, Base},
     widget::{Space, button, column, container, mouse_area, row, scrollable, stack, svg, tooltip},
     window::{self, Direction},
 };
@@ -9,10 +11,79 @@ use crate::config;
 use super::{
     Message, Page,
     style::{
-        ACCENT, ACCENT_SURFACE, BORDER, CLOSE_HOVER, FIELD, GOLD, Icon, MUTED, SIDEBAR, SUCCESS,
-        caption, card, heading, icon, is_light, quiet, surface,
+        ACCENT, ACCENT_SURFACE, BORDER, CANVAS, CLOSE_HOVER, FIELD, GOLD, Icon, MUTED, SIDEBAR,
+        SUCCESS, caption, card, heading, icon, is_light, quiet, surface,
     },
 };
+
+const CLIENT_SHADOW: bool = cfg!(target_os = "linux");
+const SHADOW_MARGIN: f32 = 18.0;
+const OUTLINE_WIDTH: f32 = 1.0;
+
+pub(super) fn window_settings() -> window::Settings {
+    // Keep the initial and minimum content sizes when the compositor needs us to draw the shadow.
+    let extra = if CLIENT_SHADOW {
+        2.0 * (SHADOW_MARGIN + OUTLINE_WIDTH)
+    } else {
+        0.0
+    };
+    window::Settings {
+        size: Size::new(1400.0 + extra, 900.0 + extra),
+        min_size: Some(Size::new(720.0 + extra, 460.0 + extra)),
+        decorations: false,
+        transparent: CLIENT_SHADOW,
+        #[cfg(target_os = "windows")]
+        platform_specific: window::settings::PlatformSpecific {
+            undecorated_shadow: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+pub(super) fn window_style(theme: &Theme) -> theme::Style {
+    let mut style = theme.base();
+    if CLIENT_SHADOW {
+        style.background_color = Color::TRANSPARENT;
+    }
+    style
+}
+
+pub(super) fn window_surface(
+    content: Element<'_, Message>,
+    maximized: bool,
+) -> Element<'_, Message> {
+    if !CLIENT_SHADOW {
+        return content;
+    }
+
+    let shadowed = !maximized;
+    let surface = container(content)
+        .padding(if shadowed { OUTLINE_WIDTH } else { 0.0 })
+        .width(Fill)
+        .height(Fill)
+        .style(move |theme| {
+            let mut style = surface(theme, CANVAS, 0);
+            if shadowed {
+                style.border = Border {
+                    color: BORDER.resolve(theme),
+                    width: OUTLINE_WIDTH,
+                    ..Border::default()
+                };
+                style.shadow = Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.65),
+                    offset: Vector::new(0.0, 4.0),
+                    blur_radius: 14.0,
+                };
+            }
+            style
+        });
+    container(surface)
+        .padding(if shadowed { SHADOW_MARGIN } else { 0.0 })
+        .width(Fill)
+        .height(Fill)
+        .into()
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum WindowAction {
