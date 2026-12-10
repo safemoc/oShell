@@ -22,7 +22,7 @@ rusqlite = { version = "0.37", features = ["bundled", "hooks"] }
 serde = { version = "1", features = ["derive"] }
 shell-words = "1.1"
 tempfile = "3"
-tokio = { version = "1", features = ["net", "rt", "time"] }
+tokio = { version = "1", features = ["net", "rt", "time", "process", "io-util", "fs"] }
 toml = "1"
 unicode-script = "0.5"
 uuid = { version = "1", features = ["v4"] }

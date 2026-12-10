@@ -378,6 +378,12 @@ impl Terminals {
         Navigation::Stay
     }
 
+    pub(crate) fn has_session(&self, id: u64) -> bool {
+        self.sessions
+            .iter()
+            .any(|session| session.terminal.id == id)
+    }
+
     pub(crate) fn diagnostic_target(
         &self,
         host: i64,
