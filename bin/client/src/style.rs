@@ -27,7 +27,19 @@ impl UiColor {
     }
 
     pub(crate) fn resolve(self, theme: &Theme) -> Color {
-        self.for_mode(is_light(theme))
+        let light = is_light(theme);
+        let accent = theme.palette().primary;
+        // Compare both variants so static roles stay unchanged.
+        if self.dark == ACCENT.dark && self.light == ACCENT.light {
+            accent
+        } else if self.dark == ACCENT_SURFACE.dark
+            && self.light == ACCENT_SURFACE.light
+            && accent != ACCENT.for_mode(light)
+        {
+            mix(FIELD.for_mode(light), accent, 0.25)
+        } else {
+            self.for_mode(light)
+        }
     }
 
     pub(crate) fn text_style(self) -> impl Fn(&Theme) -> text::Style {
@@ -86,13 +98,66 @@ pub(crate) fn sidebar_animation() -> Animation<bool> {
         }))
 }
 
-pub(super) fn theme(light: bool) -> Theme {
+fn mix(base: Color, tint: Color, amount: f32) -> Color {
+    Color::from_rgb(
+        base.r + (tint.r - base.r) * amount,
+        base.g + (tint.g - base.g) * amount,
+        base.b + (tint.b - base.b) * amount,
+    )
+}
+
+fn luminance(color: Color) -> f32 {
+    fn linear(channel: f32) -> f32 {
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+}
+
+fn contrast(left: Color, right: Color) -> f32 {
+    let (a, b) = (luminance(left), luminance(right));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn ensure_contrast(color: Color, against: Color, toward: Color, minimum: f32) -> Color {
+    if contrast(color, against) >= minimum {
+        return color;
+    }
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..16 {
+        let step = (low + high) / 2.0;
+        if contrast(mix(color, toward, step), against) >= minimum {
+            high = step;
+        } else {
+            low = step;
+        }
+    }
+    mix(color, toward, high)
+}
+
+pub(crate) fn accent_swatch(accent: config::Accent) -> Color {
+    Color::from_rgb8(accent.0, accent.1, accent.2)
+}
+
+pub(super) fn theme(appearance: config::Appearance) -> Theme {
+    let light = appearance.light;
+    let primary = appearance.accent.map_or_else(
+        || ACCENT.for_mode(light),
+        |accent| {
+            let accent = accent_swatch(accent);
+            let endpoint = if light { Color::BLACK } else { Color::WHITE };
+            ensure_contrast(accent, FIELD.for_mode(light), endpoint, 4.6)
+        },
+    );
     Theme::custom(
         if light { "oShell Light" } else { "oShell Dark" },
         Palette {
             background: CANVAS.for_mode(light),
             text: TEXT.for_mode(light),
-            primary: ACCENT.for_mode(light),
+            primary,
             success: SUCCESS.for_mode(light),
             warning: GOLD.for_mode(light),
             danger: RED.for_mode(light),
@@ -205,13 +270,14 @@ fn painted(
 }
 
 pub(crate) fn primary(theme: &Theme, status: button::Status) -> button::Style {
-    painted(
-        theme,
-        status,
-        Some(color!(0x245db8)),
-        color!(0x1d52a8),
-        ON_PRIMARY,
-    )
+    let accent = ACCENT.resolve(theme);
+    let (base, highlight) = if accent == ACCENT.for_mode(is_light(theme)) {
+        (color!(0x245db8), color!(0x1d52a8))
+    } else {
+        let base = ensure_contrast(accent, ON_PRIMARY, Color::BLACK, 4.6);
+        (base, mix(base, Color::BLACK, 0.12))
+    };
+    painted(theme, status, Some(base), highlight, ON_PRIMARY)
 }
 pub(crate) fn secondary(theme: &Theme, status: button::Status) -> button::Style {
     painted(
@@ -223,12 +289,18 @@ pub(crate) fn secondary(theme: &Theme, status: button::Status) -> button::Style 
     )
 }
 pub(crate) fn selected(theme: &Theme, status: button::Status) -> button::Style {
-    let hover = UiColor::new(color!(0x354b69), color!(0xd6e5ff));
+    let light = is_light(theme);
+    let accent = ACCENT.resolve(theme);
+    let hover = if accent == ACCENT.for_mode(light) {
+        UiColor::new(color!(0x354b69), color!(0xd6e5ff)).resolve(theme)
+    } else {
+        mix(ACCENT_SURFACE.resolve(theme), accent, 0.10)
+    };
     painted(
         theme,
         status,
         Some(ACCENT_SURFACE.resolve(theme)),
-        hover.resolve(theme),
+        hover,
         TEXT.resolve(theme),
     )
 }
@@ -375,4 +447,33 @@ pub(crate) fn icon<'a, M: 'a>(kind: Icon, color: impl Into<UiColor>, size: u32) 
             color: Some(color.resolve(theme)),
         })
         .into()
+}
+
+#[cfg(test)]
+mod appearance_tests {
+    use super::*;
+
+    #[test]
+    fn custom_accents_are_readable_and_keep_theme_roles() {
+        for light in [false, true] {
+            for accent in [
+                config::Accent(0, 0, 0),
+                config::Accent(255, 255, 255),
+                config::Accent(0, 128, 255),
+            ] {
+                let themed = theme(config::Appearance {
+                    light,
+                    accent: Some(accent),
+                });
+                assert_eq!(is_light(&themed), light);
+                assert!(contrast(ACCENT.resolve(&themed), FIELD.resolve(&themed)) >= 4.5);
+                let button = primary(&themed, button::Status::Active);
+                let Some(iced::Background::Color(base)) = button.background else {
+                    panic!("primary button needs a solid fill");
+                };
+                assert!(contrast(base, button.text_color) >= 4.5);
+                assert_eq!(RED.for_mode(light), RED.resolve(&themed));
+            }
+        }
+    }
 }

@@ -1,3 +1,8 @@
+mod appearance;
+
+pub(crate) use appearance::Edit as AppearanceEdit;
+use appearance::Preferences;
+
 use iced::{
     Element, Fill, Task,
     widget::{button, column, container, operation, row, rule, scrollable},
@@ -72,7 +77,7 @@ impl Section {
 }
 
 const BASIC_GROUPS: &[(&str, &[&str])] = &[
-    ("主题与语言", &["应用主题", "主题工坊", "界面语言"]),
+    ("主题与语言", &["应用主题", "界面强调色", "界面语言"]),
     (
         "启动与功能入口",
         &["开机启动", "启动后收起到托盘", "GPU 硬件加速", "笔记入口"],
@@ -100,6 +105,7 @@ pub(crate) enum Message {
     Search(String),
     Open(&'static str),
     Back,
+    Appearance(AppearanceEdit),
 }
 
 #[derive(Default)]
@@ -107,9 +113,14 @@ pub(crate) struct Settings {
     section: Section,
     search: String,
     entry: Option<&'static str>,
+    appearance: Preferences,
 }
 
 impl Settings {
+    pub(crate) fn appearance(&self) -> crate::config::Appearance {
+        self.appearance.palette
+    }
+
     pub(crate) fn update(&mut self, message: Message) {
         match message {
             Message::Section(section) => {
@@ -127,6 +138,7 @@ impl Settings {
                 self.entry = Some(entry);
             }
             Message::Back => self.entry = None,
+            Message::Appearance(edit) => self.appearance.edit(edit),
         }
     }
 
@@ -210,11 +222,18 @@ impl Settings {
         if !query.is_empty() {
             content = content.push(search_results(&query));
         } else if let Some(entry) = self.entry {
+            let details = match entry {
+                "应用主题" => self.appearance.theme_view().map(Message::Appearance),
+                "界面强调色" => self.appearance.accent_view().map(Message::Appearance),
+                "软件字体" => self.appearance.font_view().map(Message::Appearance),
+                _ => column![heading(entry), caption("此选项待接入。")]
+                    .spacing(12)
+                    .into(),
+            };
             content = content.push(
                 container(
                     column![
-                        heading(entry),
-                        caption("此选项待接入。"),
+                        details,
                         button(ui_text("返回基础设置"))
                             .padding([7, 10])
                             .style(secondary)

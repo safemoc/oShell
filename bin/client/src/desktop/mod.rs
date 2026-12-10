@@ -108,7 +108,7 @@ enum Message {
 impl Desktop {
     fn new() -> Self {
         Self {
-            theme: style::theme(false),
+            theme: style::theme(crate::config::appearance()),
             hosts: Library::new(),
             files: files::Files::default(),
             commands: command_templates::Commands::default(),
@@ -188,7 +188,7 @@ impl Desktop {
             Message::Mcp(message) => return self.update_mcp(message),
             Message::Sql(message) => return self.sql.update(message).map(Message::Sql),
             Message::ResizeAi(width) => self.ai_work_area = width,
-            Message::Settings(message) => self.settings.update(message),
+            Message::Settings(message) => self.update_settings(message),
             Message::Window(action) => return action.run(),
             Message::WindowGeometryChanged(id) => {
                 return window::is_maximized(id).map(Message::WindowMaximized);
@@ -251,13 +251,25 @@ impl Desktop {
                 self.hosts.advance_animations(at);
             }
             Message::ToggleTheme => {
-                let light = !style::is_light(&self.theme);
-                self.theme = style::theme(light);
-                self.terminals.set_theme(light);
+                self.update_settings(settings::Message::Appearance(
+                    settings::AppearanceEdit::Light(!self.settings.appearance().light),
+                ));
             }
             Message::Escape => {}
         }
         Task::none()
+    }
+
+    fn update_settings(&mut self, message: settings::Message) {
+        let previous = self.settings.appearance();
+        self.settings.update(message);
+        let next = self.settings.appearance();
+        if previous != next {
+            self.theme = style::theme(next);
+            if previous.light != next.light {
+                self.terminals.set_theme(next.light);
+            }
+        }
     }
 
     fn file_target(&self, host: i64) -> Option<crate::system::transfer::sftp::Target> {
