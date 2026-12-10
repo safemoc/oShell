@@ -6,3 +6,5 @@ resolver = "3"
 [patch.crates-io]
 # Normalize IME preedit selections before rendering them.
 iced_winit = { path = "vendor/iced_winit" }
+# Keep terminal glyphs aligned with the PTY cell grid.
+iced_term = { path = "vendor/iced_term" }

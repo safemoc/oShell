@@ -459,7 +459,16 @@ impl Terminals {
         } else {
             self.terminal_view(&session.terminal)
         };
-        let terminal = style::panel::opaque_continuous(terminal, style::TERMINAL_CANVAS, 8);
+        // The inset keeps the terminal's rectangular background inside the curved panel.
+        let terminal = style::panel::continuous(
+            container(terminal)
+                .padding(8)
+                .width(Fill)
+                .height(Fill)
+                .clip(true)
+                .into(),
+            style::TERMINAL_CANVAS,
+        );
         let mut workspace = row![terminal].height(Fill);
         if self.monitor_visible {
             let label = session

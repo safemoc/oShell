@@ -1,47 +1,21 @@
 use iced::{
     Element, Fill, Point, Rectangle, Renderer, Size, Theme, mouse,
-    widget::{canvas, container, stack},
+    widget::{canvas, stack},
 };
 
-use super::{CANVAS, UiColor};
+use super::UiColor;
 
 pub(crate) fn continuous<'a, Message: 'a>(
     content: Element<'a, Message>,
     color: UiColor,
 ) -> Element<'a, Message> {
-    stack![
-        canvas(PanelPaint::Fill(color)).width(Fill).height(Fill),
-        content
-    ]
-    .width(Fill)
-    .height(Fill)
-    .into()
+    stack![canvas(PanelPaint(color)).width(Fill).height(Fill), content]
+        .width(Fill)
+        .height(Fill)
+        .into()
 }
 
-/// Keeps the continuous corners visible when a child paints its own opaque rectangle.
-pub(crate) fn opaque_continuous<'a, Message: 'a>(
-    content: Element<'a, Message>,
-    color: UiColor,
-    inset: u16,
-) -> Element<'a, Message> {
-    stack![
-        canvas(PanelPaint::Fill(color)).width(Fill).height(Fill),
-        container(content)
-            .padding(inset)
-            .width(Fill)
-            .height(Fill)
-            .clip(true),
-        canvas(PanelPaint::Corners).width(Fill).height(Fill),
-    ]
-    .width(Fill)
-    .height(Fill)
-    .into()
-}
-
-enum PanelPaint {
-    Fill(UiColor),
-    Corners,
-}
+struct PanelPaint(UiColor);
 
 impl<Message> canvas::Program<Message> for PanelPaint {
     type State = ();
@@ -55,20 +29,12 @@ impl<Message> canvas::Program<Message> for PanelPaint {
         _: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let path = panel_path(bounds.size(), matches!(self, Self::Corners));
-        let fill = match self {
-            Self::Fill(color) => canvas::Fill::from(color.resolve(theme)),
-            Self::Corners => canvas::Fill {
-                rule: canvas::fill::Rule::EvenOdd,
-                ..CANVAS.resolve(theme).into()
-            },
-        };
-        frame.fill(&path, fill);
+        frame.fill(&panel_path(bounds.size()), self.0.resolve(theme));
         vec![frame.into_geometry()]
     }
 }
 
-fn panel_path(size: Size, outside: bool) -> canvas::Path {
+fn panel_path(size: Size) -> canvas::Path {
     let width = size.width;
     let height = size.height;
     let radius = 12.0_f32.min(width / 2.0).min(height / 2.0);
@@ -77,9 +43,6 @@ fn panel_path(size: Size, outside: bool) -> canvas::Path {
     let midpoint = radius * 0.159_103_59;
     let control = radius * 0.589_138_9;
     canvas::Path::new(|path| {
-        if outside {
-            path.rectangle(Point::ORIGIN, size);
-        }
         path.move_to(Point::new(radius, 0.0));
         path.line_to(Point::new(width - radius, 0.0));
         path.bezier_curve_to(
