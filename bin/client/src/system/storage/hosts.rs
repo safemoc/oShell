@@ -33,6 +33,13 @@ pub(crate) struct Host {
     pub(crate) credential_id: Option<String>,
 }
 
+pub(crate) struct StatusProbe {
+    pub(crate) id: i64,
+    pub(crate) attempt: i64,
+    pub(crate) address: String,
+    pub(crate) port: u16,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Group {
     pub(crate) id: Option<i64>,
@@ -57,6 +64,13 @@ pub(crate) struct Inventory {
     pub(crate) hosts: Vec<Host>,
     pub(crate) groups: Vec<Group>,
     pub(crate) tags: Vec<String>,
+    pub(crate) credentials: Vec<SavedCredential>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SavedCredential {
+    pub(crate) name: String,
+    pub(crate) key_path: Option<String>,
 }
 
 pub(crate) struct HostUpdate<'a> {
@@ -70,6 +84,7 @@ pub(crate) struct HostUpdate<'a> {
 
 pub(crate) struct Store(Connection);
 type Result<T> = rusqlite::Result<T>;
+const UPDATE_STATUS: &str = "UPDATE hosts SET status=?1 WHERE id=?2 AND attempt=?3";
 
 impl Store {
     pub(crate) fn open() -> std::result::Result<Self, Box<dyn std::error::Error>> {
@@ -113,6 +128,13 @@ impl Store {
                 host_id INTEGER NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
                 tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
                 PRIMARY KEY (host_id, tag_id)
+            );
+            CREATE TABLE IF NOT EXISTS credentials (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                password_id TEXT UNIQUE,
+                key_path TEXT,
+                CHECK ((password_id IS NULL) <> (key_path IS NULL))
             );",
         )?;
         for (table, column, migration) in [
@@ -161,6 +183,15 @@ impl Store {
         let tags = tx
             .prepare("SELECT name FROM tags ORDER BY name")?
             .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<_>>>()?;
+        let credentials = tx
+            .prepare("SELECT name, key_path FROM credentials ORDER BY id DESC")?
+            .query_map([], |row| {
+                Ok(SavedCredential {
+                    name: row.get(0)?,
+                    key_path: row.get(1)?,
+                })
+            })?
             .collect::<Result<Vec<_>>>()?;
         let mut hosts: Vec<Host> = tx
             .prepare(
@@ -214,7 +245,21 @@ impl Store {
             hosts,
             groups,
             tags,
+            credentials,
         })
+    }
+
+    pub(crate) fn create_credential(
+        &self,
+        name: &str,
+        password_id: Option<&str>,
+        key_path: Option<&str>,
+    ) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO credentials(name, password_id, key_path) VALUES (?1, ?2, ?3)",
+            params![name, password_id, key_path],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn create_group(
@@ -350,10 +395,72 @@ impl Store {
     }
 
     pub(crate) fn record_attempt(&self, id: i64, attempt: i64, status: Status) -> Result<()> {
-        self.0.execute(
-            "UPDATE hosts SET status=?1 WHERE id=?2 AND attempt=?3",
-            params![status as i64, id, attempt],
-        )?;
+        self.0
+            .execute(UPDATE_STATUS, params![status as i64, id, attempt])?;
+        Ok(())
+    }
+
+    pub(crate) fn start_status_refresh(&self) -> Result<Vec<StatusProbe>> {
+        self.0
+            .prepare("UPDATE hosts SET attempt=attempt+1 RETURNING id, attempt, address, port")?
+            .query_map([], |row| {
+                Ok(StatusProbe {
+                    id: row.get(0)?,
+                    attempt: row.get(1)?,
+                    address: row.get(2)?,
+                    port: row.get(3)?,
+                })
+            })?
+            .collect()
+    }
+
+    pub(crate) fn record_status_refresh(&mut self, results: Vec<(i64, i64, Status)>) -> Result<()> {
+        let tx = self.0.transaction()?;
+        {
+            let mut update = tx.prepare(UPDATE_STATUS)?;
+            for (id, attempt, status) in results {
+                update.execute(params![status as i64, id, attempt])?;
+            }
+        }
+        tx.commit()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Connection, SavedCredential, Store};
+
+    #[test]
+    fn credentials_survive_reopening_an_upgraded_database() -> rusqlite::Result<()> {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("hosts.sqlite3");
+        let legacy = Store::initialize(Connection::open(&path)?)?;
+        legacy.create_tag("旧标签")?;
+        legacy.0.execute("DROP TABLE credentials", [])?;
+        drop(legacy);
+
+        let store = Store::initialize(Connection::open(&path)?)?;
+        store.create_credential("服务器", Some("keyring-reference"), None)?;
+        store.create_credential("工作密钥", None, Some("~/.ssh/work key"))?;
+        assert!(store.create_credential("缺少引用", None, None).is_err());
+        drop(store);
+
+        let store = Store::initialize(Connection::open(&path)?)?;
+        let inventory = store.read()?;
+        assert_eq!(inventory.tags, ["旧标签"]);
+        assert_eq!(
+            inventory.credentials,
+            [
+                SavedCredential {
+                    name: "工作密钥".to_owned(),
+                    key_path: Some("~/.ssh/work key".to_owned()),
+                },
+                SavedCredential {
+                    name: "服务器".to_owned(),
+                    key_path: None,
+                },
+            ]
+        );
         Ok(())
     }
 }

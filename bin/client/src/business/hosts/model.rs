@@ -200,9 +200,7 @@ impl Draft {
         } else {
             ""
         };
-        if self.auth == Auth::IdentityFile
-            && (key_path.is_empty() || key_path.chars().any(char::is_control))
-        {
+        if self.auth == Auth::IdentityFile && !valid_key_path(key_path) {
             return Err("请输入有效的私钥文件路径。");
         }
 
@@ -268,6 +266,10 @@ impl Draft {
 
 pub(super) fn valid_name(value: &str) -> bool {
     !value.is_empty() && value.chars().count() <= 40 && !value.chars().any(char::is_control)
+}
+
+pub(super) fn valid_key_path(value: &str) -> bool {
+    !value.is_empty() && !value.chars().any(char::is_control)
 }
 
 #[cfg(test)]

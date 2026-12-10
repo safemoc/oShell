@@ -7,16 +7,17 @@ use std::collections::HashSet;
 use iced::{
     Element, Point, Task,
     animation::{Animation, Easing},
+    futures::{StreamExt, stream},
     time::{Duration, Instant},
     widget,
 };
-use model::{Draft, valid_name};
+use model::{Draft, valid_key_path, valid_name};
 
 use crate::style::sidebar_animation;
 use crate::system::{
     credentials::{self, Secret, Source},
     ssh::{Auth, ConnectionResult, Endpoint},
-    storage::hosts::{Group, Host, Inventory, Status, Store},
+    storage::hosts::{Group, Host, Inventory, SavedCredential, Status, StatusProbe, Store},
 };
 use uuid::Uuid;
 
@@ -24,11 +25,13 @@ pub(crate) struct Library {
     store: Option<Store>,
     inventory: Inventory,
     error: Option<String>,
+    workspace_page: WorkspacePage,
     collection: Collection,
     scope: Scope,
     search: String,
     dialog: Option<Dialog>,
     next_test: u64,
+    refreshing_host_status: bool,
     collapsed: HashSet<i64>,
     collapsed_sections: HashSet<Option<i64>>,
     display: HostDisplay,
@@ -39,6 +42,12 @@ pub(crate) struct Library {
     batch_bar_entry: Animation<bool>,
     animation_frame: Instant,
     context_position: Point,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkspacePage {
+    Hosts,
+    Credentials,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -86,10 +95,69 @@ enum Scope {
 #[derive(Debug, Clone)]
 enum Dialog {
     Host(Box<Editor>),
+    Credential(CredentialDraft),
     Category(CategoryEditor),
     HostActions,
     HostContext(i64, Point),
     CategoryManager(CategoryManager),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum CredentialKind {
+    #[default]
+    Password,
+    SshKey,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CredentialDraft {
+    kind: CredentialKind,
+    name: String,
+    password: Secret,
+    key_path: String,
+    saving: bool,
+    error: Option<String>,
+}
+
+enum CredentialInput {
+    Password(Secret),
+    SshKey(String),
+}
+
+impl CredentialDraft {
+    fn validated_input(&self) -> Result<(String, CredentialInput), &'static str> {
+        let name = self.name.trim();
+        if !valid_name(name) {
+            return Err("凭证名称需要 1–40 个字符，且不能包含控制字符。");
+        }
+        let input = match self.kind {
+            CredentialKind::Password => {
+                if self.password.expose().is_empty() {
+                    return Err("请输入密码。");
+                }
+                if !self.password.valid() {
+                    return Err("密码不能包含换行或空字符，且不能超过 1022 字节。");
+                }
+                CredentialInput::Password(self.password.clone())
+            }
+            CredentialKind::SshKey => {
+                let path = self.key_path.trim();
+                if !valid_key_path(path) {
+                    return Err("请输入有效的私钥文件路径。");
+                }
+                CredentialInput::SshKey(path.to_owned())
+            }
+        };
+        Ok((name.to_owned(), input))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CredentialEdit {
+    Kind(CredentialKind),
+    Name(String),
+    Password(Secret),
+    KeyPath(String),
 }
 
 #[derive(Debug, Clone)]
@@ -143,6 +211,11 @@ pub(crate) struct Message(Event);
 #[derive(Debug, Clone)]
 enum Event {
     Noop,
+    ShowCredentials,
+    OpenCredentialForm,
+    EditCredential(CredentialEdit),
+    SaveCredential,
+    CredentialSaved(Result<SavedCredential, String>),
     SelectCollection(Collection),
     Select(Scope),
     Search(String),
@@ -151,6 +224,8 @@ enum Event {
     OpenCategory(Category, Option<i64>),
     CloseDialog,
     OpenHostActions,
+    RefreshHostStatus,
+    HostStatusesRefreshed(Vec<(i64, i64, Status)>),
     ContextPosition(Point),
     OpenHostContext(i64),
     OpenCategoryManager(Category),
@@ -207,15 +282,21 @@ pub(crate) enum Effect {
 
 impl Library {
     pub(crate) fn new() -> Self {
+        Self::with_store(Store::open())
+    }
+
+    fn with_store(store: Result<Store, Box<dyn std::error::Error>>) -> Self {
         let mut library = Self {
             store: None,
             inventory: Inventory::default(),
             error: None,
+            workspace_page: WorkspacePage::Hosts,
             collection: Collection::All,
             scope: Scope::All,
             search: String::new(),
             dialog: None,
             next_test: 0,
+            refreshing_host_status: false,
             collapsed: HashSet::new(),
             collapsed_sections: HashSet::new(),
             display: HostDisplay::default(),
@@ -227,7 +308,7 @@ impl Library {
             animation_frame: Instant::now(),
             context_position: Point::ORIGIN,
         };
-        match Store::open() {
+        match store {
             Ok(store) => {
                 library.store = Some(store);
                 library.reload();
@@ -238,14 +319,61 @@ impl Library {
     }
 
     pub(crate) fn update(&mut self, Message(event): Message) -> Effect {
-        if matches!(&self.dialog, Some(Dialog::Host(editor)) if editor.saving)
-            && !matches!(event, Event::HostSaved(_))
-        {
+        let ignore_while_saving = match &self.dialog {
+            Some(Dialog::Host(editor)) => editor.saving && !matches!(event, Event::HostSaved(_)),
+            Some(Dialog::Credential(draft)) => {
+                draft.saving && !matches!(event, Event::CredentialSaved(_))
+            }
+            _ => false,
+        };
+        if ignore_while_saving && !matches!(event, Event::HostStatusesRefreshed(_)) {
             return Effect::Ui(Task::none());
         }
         match event {
             Event::Noop => {}
+            Event::ShowCredentials => {
+                self.dialog = None;
+                self.workspace_page = WorkspacePage::Credentials;
+            }
+            Event::OpenCredentialForm => {
+                if self.workspace_page == WorkspacePage::Credentials && self.dialog.is_none() {
+                    self.dialog = Some(Dialog::Credential(CredentialDraft::default()));
+                    return Effect::Ui(widget::operation::focus(widget::Id::new(
+                        "credential-name",
+                    )));
+                }
+            }
+            Event::EditCredential(edit) => {
+                if let Some(Dialog::Credential(draft)) = &mut self.dialog {
+                    draft.error = None;
+                    match edit {
+                        CredentialEdit::Kind(kind) => draft.kind = kind,
+                        CredentialEdit::Name(name) => draft.name = name,
+                        CredentialEdit::Password(password) => draft.password = password,
+                        CredentialEdit::KeyPath(path) => draft.key_path = path,
+                    }
+                }
+            }
+            Event::SaveCredential => return Effect::Ui(self.save_credential()),
+            Event::CredentialSaved(result) => {
+                if let Some(Dialog::Credential(draft)) = &mut self.dialog
+                    && draft.saving
+                {
+                    match result {
+                        Ok(credential) => {
+                            self.dialog = None;
+                            self.inventory.credentials.insert(0, credential);
+                            self.reload();
+                        }
+                        Err(error) => {
+                            draft.saving = false;
+                            draft.error = Some(error);
+                        }
+                    }
+                }
+            }
             Event::SelectCollection(collection) => {
+                self.workspace_page = WorkspacePage::Hosts;
                 if self.collection != collection || self.scope != Scope::All {
                     self.collection = collection;
                     self.scope = Scope::All;
@@ -253,6 +381,7 @@ impl Library {
                 }
             }
             Event::Select(scope) => {
+                self.workspace_page = WorkspacePage::Hosts;
                 if self.scope != scope {
                     self.clear_host_selection();
                     self.scope = scope;
@@ -300,6 +429,16 @@ impl Library {
             }
             Event::CloseDialog => self.dismiss(),
             Event::OpenHostActions => return self.show_popup(Dialog::HostActions),
+            Event::RefreshHostStatus => return Effect::Ui(self.refresh_host_status()),
+            Event::HostStatusesRefreshed(results) => {
+                self.refreshing_host_status = false;
+                if let Some(store) = &mut self.store {
+                    match store.record_status_refresh(results) {
+                        Ok(()) => self.reload(),
+                        Err(error) => self.error = Some(format!("无法保存主机状态。{error}")),
+                    }
+                }
+            }
             Event::ContextPosition(position) => {
                 self.context_position = position;
                 if matches!(self.dialog, Some(Dialog::HostContext(..))) {
@@ -365,6 +504,7 @@ impl Library {
             }
             Event::ViewGroupHosts(group) => {
                 self.dialog = None;
+                self.workspace_page = WorkspacePage::Hosts;
                 self.collection = Collection::All;
                 self.scope = Scope::Group(group);
                 self.search.clear();
@@ -519,7 +659,9 @@ impl Library {
     pub(crate) fn dismiss(&mut self) {
         match &self.dialog {
             Some(Dialog::Host(editor)) if editor.saving => {}
+            Some(Dialog::Credential(draft)) if draft.saving => {}
             Some(_) => self.dialog = None,
+            None if self.workspace_page == WorkspacePage::Credentials => {}
             None if self.details_open() => self.set_details_open(false),
             None => self.clear_host_selection(),
         }
@@ -594,7 +736,8 @@ impl Library {
         self.dialog.is_some()
     }
 
-    pub(crate) fn focus_search(&self) -> Task<Message> {
+    pub(crate) fn focus_search(&mut self) -> Task<Message> {
+        self.workspace_page = WorkspacePage::Hosts;
         widget::operation::focus(widget::Id::new("host-search"))
     }
 
@@ -623,6 +766,25 @@ impl Library {
 
     fn host(&self, id: i64) -> Option<&Host> {
         self.inventory.hosts.iter().find(|host| host.id == id)
+    }
+
+    fn refresh_host_status(&mut self) -> Task<Message> {
+        self.dialog = None;
+        let Some(store) = self.store.as_ref().filter(|_| !self.refreshing_host_status) else {
+            return Task::none();
+        };
+        let probes = match store.start_status_refresh() {
+            Ok(probes) if probes.is_empty() => return Task::none(),
+            Ok(probes) => probes,
+            Err(error) => {
+                self.error = Some(format!("无法刷新主机状态。{error}"));
+                return Task::none();
+            }
+        };
+        self.refreshing_host_status = true;
+        Task::perform(probe_host_statuses(probes), |results| {
+            Message(Event::HostStatusesRefreshed(results))
+        })
     }
 
     fn reload(&mut self) {
@@ -751,6 +913,37 @@ impl Library {
         }
     }
 
+    fn save_credential(&mut self) -> Task<Message> {
+        let Some(Dialog::Credential(draft)) = &mut self.dialog else {
+            return Task::none();
+        };
+        if self.store.is_none() {
+            draft.error = self.error.clone();
+            return Task::none();
+        }
+        let (name, input) = match draft.validated_input() {
+            Ok(input) => input,
+            Err(error) => {
+                draft.error = Some(error.to_owned());
+                return Task::none();
+            }
+        };
+        draft.saving = true;
+        draft.error = None;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let store =
+                        Store::open().map_err(|error| format!("无法打开主机库。{error}"))?;
+                    commit_credential(&store, &name, input)
+                })
+                .await
+                .unwrap_or_else(|_| Err("凭证保存任务异常退出。".to_owned()))
+            },
+            |result| Message(Event::CredentialSaved(result)),
+        )
+    }
+
     fn save_host(&mut self) -> Task<Message> {
         let (Some(_), Some(Dialog::Host(editor))) = (&self.store, &mut self.dialog) else {
             return Task::none();
@@ -801,6 +994,50 @@ impl Library {
     pub(crate) fn view(&self) -> Element<'_, Message> {
         self.page()
     }
+}
+
+async fn probe_host_statuses(probes: Vec<StatusProbe>) -> Vec<(i64, i64, Status)> {
+    stream::iter(probes)
+        .map(|probe| async move {
+            let connect = tokio::net::TcpStream::connect((probe.address.as_str(), probe.port));
+            let status = match tokio::time::timeout(Duration::from_secs(3), connect).await {
+                Ok(Ok(_)) => Status::Online,
+                _ => Status::Offline,
+            };
+            (probe.id, probe.attempt, status)
+        })
+        .buffer_unordered(16)
+        .collect()
+        .await
+}
+
+fn commit_credential(
+    store: &Store,
+    name: &str,
+    input: CredentialInput,
+) -> Result<SavedCredential, String> {
+    let (password_id, key_path) = match input {
+        CredentialInput::Password(password) => {
+            let id = Uuid::new_v4().to_string();
+            credentials::save(&id, &password)
+                .map_err(|error| format!("无法保存密码到系统凭据库。{error}"))?;
+            (Some(id), None)
+        }
+        CredentialInput::SshKey(path) => (None, Some(path)),
+    };
+    if let Err(error) = store.create_credential(name, password_id.as_deref(), key_path.as_deref()) {
+        let mut message = format!("保存凭证失败。{error}");
+        if let Some(id) = password_id
+            && let Err(error) = credentials::remove(&id)
+        {
+            message.push_str(&format!("无法清理新写入的系统凭据。{error}"));
+        }
+        return Err(message);
+    }
+    Ok(SavedCredential {
+        name: name.to_owned(),
+        key_path,
+    })
 }
 
 fn commit_host(
@@ -921,3 +1158,119 @@ impl Editor {
 
 #[cfg(test)]
 mod store_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Collection, CredentialEdit, CredentialKind, Dialog, Event, Group, Library, Message, Scope,
+        Secret, Store, WorkspacePage, commit_credential,
+    };
+
+    #[test]
+    fn current_sidebar_selection_returns_from_credentials_to_hosts() -> rusqlite::Result<()> {
+        let mut library = Library::with_store(Ok(Store::in_memory()?));
+        library.update(Message(Event::ShowCredentials));
+        assert_eq!(library.workspace_page, WorkspacePage::Credentials);
+
+        library.update(Message(Event::SelectCollection(Collection::All)));
+        assert_eq!(library.workspace_page, WorkspacePage::Hosts);
+
+        for scope in [Scope::Group(Group::ungrouped()), Scope::Tag("测试".into())] {
+            library.update(Message(Event::Select(scope.clone())));
+            library.update(Message(Event::ShowCredentials));
+            assert_eq!(library.scope, scope);
+
+            library.update(Message(Event::Select(scope)));
+            assert_eq!(library.workspace_page, WorkspacePage::Hosts);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cancelling_credential_form_discards_both_types_of_input() -> rusqlite::Result<()> {
+        let mut library = Library::with_store(Ok(Store::in_memory()?));
+        library.update(Message(Event::ShowCredentials));
+        library.update(Message(Event::OpenCredentialForm));
+        library.update(Message(Event::EditCredential(CredentialEdit::Password(
+            Secret::new("example".into()),
+        ))));
+        library.update(Message(Event::EditCredential(CredentialEdit::Kind(
+            CredentialKind::SshKey,
+        ))));
+        library.update(Message(Event::EditCredential(CredentialEdit::KeyPath(
+            "~/.ssh/id_ed25519".into(),
+        ))));
+        let Some(Dialog::Credential(draft)) = &library.dialog else {
+            panic!("expected an open credential form");
+        };
+        assert_eq!(draft.kind, CredentialKind::SshKey);
+        assert!(!draft.password.expose().is_empty());
+        assert_eq!(draft.key_path, "~/.ssh/id_ed25519");
+
+        library.update(Message(Event::CloseDialog));
+        assert!(library.dialog.is_none());
+        assert_eq!(library.workspace_page, WorkspacePage::Credentials);
+
+        library.update(Message(Event::OpenCredentialForm));
+        let Some(Dialog::Credential(draft)) = &library.dialog else {
+            panic!("expected a new credential form");
+        };
+        assert_eq!(draft.kind, CredentialKind::Password);
+        assert!(draft.password.expose().is_empty());
+        assert!(draft.key_path.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn saving_credentials_refreshes_the_list_and_preserves_input_on_error() -> rusqlite::Result<()>
+    {
+        let mut library = Library::with_store(Ok(Store::in_memory()?));
+        library.update(Message(Event::ShowCredentials));
+        for (kind, name) in [
+            (CredentialKind::Password, "登录密码"),
+            (CredentialKind::SshKey, "工作密钥"),
+        ] {
+            library.update(Message(Event::OpenCredentialForm));
+            library.update(Message(Event::EditCredential(CredentialEdit::Kind(kind))));
+            library.update(Message(Event::EditCredential(CredentialEdit::Name(
+                name.to_owned(),
+            ))));
+            library.update(Message(Event::SaveCredential));
+            let Some(Dialog::Credential(draft)) = &library.dialog else {
+                panic!("missing input should keep the form open");
+            };
+            assert!(!draft.saving);
+            assert!(draft.error.is_some());
+
+            let edit = match kind {
+                CredentialKind::Password => {
+                    CredentialEdit::Password(Secret::new("test".to_owned()))
+                }
+                CredentialKind::SshKey => CredentialEdit::KeyPath("~/.ssh/work key".to_owned()),
+            };
+            library.update(Message(Event::EditCredential(edit)));
+            library.update(Message(Event::SaveCredential));
+            library.update(Message(Event::CredentialSaved(Err("保存失败".to_owned()))));
+            let Some(Dialog::Credential(draft)) = &library.dialog else {
+                panic!("save error should keep the form open");
+            };
+            assert_eq!(draft.name, name);
+            assert_eq!(draft.error.as_deref(), Some("保存失败"));
+            let (name, input) = draft.validated_input().unwrap();
+
+            library.update(Message(Event::SaveCredential));
+            keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+            let result = commit_credential(library.store.as_ref().unwrap(), &name, input);
+            keyring::set_default_credential_builder(keyring::default::default_credential_builder());
+            assert!(result.is_ok(), "{result:?}");
+            library.update(Message(Event::CredentialSaved(result)));
+            assert!(library.dialog.is_none());
+            assert_eq!(library.inventory.credentials[0].name, name);
+        }
+        let credentials = &library.inventory.credentials;
+        assert_eq!(credentials.len(), 2);
+        assert_eq!(credentials[0].key_path.as_deref(), Some("~/.ssh/work key"));
+        assert!(credentials[1].key_path.is_none());
+        Ok(())
+    }
+}

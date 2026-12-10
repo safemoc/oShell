@@ -86,3 +86,76 @@ fn latest_connection_result_survives_metadata_edits() -> Result<()> {
     assert_eq!(store.read()?.hosts[0].status, Status::Unknown);
     Ok(())
 }
+
+#[test]
+fn status_refresh_checks_all_saved_endpoints_and_discards_stale_results() -> Result<()> {
+    let mut store = Store::in_memory()?;
+    let group = store.create_group("研发", None, 0)?;
+    let mut draft = Draft::new(group, None);
+    draft.address = "127.0.0.1".into();
+    draft.port = "2222".into();
+    store.save(
+        draft.storage_update(),
+        &draft.endpoint().unwrap(),
+        None,
+        None,
+    )?;
+    let mut draft = Draft::new(super::Group::ungrouped(), None);
+    draft.address = "::1".into();
+    store.save(
+        draft.storage_update(),
+        &draft.endpoint().unwrap(),
+        None,
+        None,
+    )?;
+
+    let probes = store.start_status_refresh()?;
+    assert_eq!(probes.len(), 2);
+    let first = probes
+        .iter()
+        .find(|probe| probe.address == "127.0.0.1")
+        .unwrap();
+    let second = probes.iter().find(|probe| probe.address == "::1").unwrap();
+    assert_eq!(first.port, 2222);
+    assert_eq!(second.port, 22);
+
+    let inventory = store.read()?;
+    let host = inventory
+        .hosts
+        .iter()
+        .find(|host| host.id == second.id)
+        .unwrap();
+    let mut changed = Draft::edit(host);
+    changed.port = "2200".into();
+    store.save(
+        changed.storage_update(),
+        &changed.endpoint().unwrap(),
+        None,
+        None,
+    )?;
+    store.record_status_refresh(vec![
+        (first.id, first.attempt, Status::Online),
+        (second.id, second.attempt, Status::Offline),
+    ])?;
+
+    let inventory = store.read()?;
+    assert_eq!(
+        inventory
+            .hosts
+            .iter()
+            .find(|host| host.id == first.id)
+            .unwrap()
+            .status,
+        Status::Online
+    );
+    assert_eq!(
+        inventory
+            .hosts
+            .iter()
+            .find(|host| host.id == second.id)
+            .unwrap()
+            .status,
+        Status::Unknown
+    );
+    Ok(())
+}

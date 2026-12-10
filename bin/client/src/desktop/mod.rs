@@ -6,7 +6,7 @@ use iced::{
     animation::Animation,
     keyboard,
     time::{Duration, Instant},
-    widget::{Space, column, row, stack},
+    widget::{column, row, stack},
 };
 
 use crate::{
@@ -45,7 +45,6 @@ pub(crate) fn run() -> iced::Result {
 
 struct Desktop {
     theme: Theme,
-    background_preview: bool,
     hosts: Library,
     files: files::Files,
     commands: command_templates::Commands,
@@ -103,7 +102,6 @@ impl Desktop {
     fn new() -> Self {
         Self {
             theme: style::theme(false),
-            background_preview: true,
             hosts: Library::new(),
             files: files::Files::default(),
             commands: command_templates::Commands::default(),
@@ -123,7 +121,6 @@ impl Desktop {
                 return match self.hosts.update(message) {
                     hosts::Effect::Ui(task) => task.map(Message::Hosts),
                     hosts::Effect::Connect(request) => {
-                        self.background_preview = false;
                         let navigation = self.terminals.open_ssh(
                             request,
                             style::is_light(&self.theme),
@@ -135,11 +132,7 @@ impl Desktop {
             }
             Message::ShowPage(page) => {
                 self.page = page;
-                if matches!(page, Page::CommandTemplates | Page::Notes | Page::Ai) {
-                    self.background_preview = false;
-                }
                 if page == Page::Files {
-                    self.background_preview = false;
                     return self.files.enter().map(Message::Files);
                 }
             }
@@ -154,9 +147,6 @@ impl Desktop {
             Message::Settings(message) => self.settings.update(message),
             Message::Window(action) => return action.run(),
             Message::Terminal(message) => {
-                if matches!(message, terminal::Message::OpenWorkspace) {
-                    self.background_preview = false;
-                }
                 let (navigation, task) = self.terminals.update(
                     message,
                     self.page.terminal(),
@@ -185,15 +175,6 @@ impl Desktop {
                 self.page = Page::Hosts;
                 if !self.hosts.dialog_open() {
                     return self.hosts.focus_search().map(Message::Hosts);
-                }
-            }
-            Message::Escape if self.background_preview => {
-                if self.page == Page::Hosts
-                    && (self.hosts.dialog_open() || self.hosts.details_open())
-                {
-                    self.hosts.dismiss();
-                } else {
-                    self.background_preview = false;
                 }
             }
             Message::Escape if self.terminals.has_prompt() => {
@@ -281,26 +262,6 @@ impl Desktop {
             .width(Fill)
             .height(Fill);
         let footer = chrome::footer(self.hosts.counts(), self.terminals.count(), light);
-        if self.background_preview {
-            let navigation = chrome::navigation(
-                self.page,
-                self.navigation.value(),
-                self.navigation.interpolate(0.0, 1.0, self.navigation_frame),
-                self.terminals.count(),
-            );
-            let page = if self.page == Page::Hosts {
-                self.hosts.view().map(Message::Hosts)
-            } else {
-                Space::new().width(Fill).into()
-            };
-            return chrome::window_frame(
-                layout
-                    .push(row![navigation, page].height(Fill))
-                    .push(footer)
-                    .into(),
-                light,
-            );
-        }
 
         if let Some(error) = self.terminals.error_view() {
             layout = layout.push(error.map(Message::Terminal));

@@ -13,8 +13,9 @@ use iced::{
 };
 
 use super::{
-    Category, CategoryEditor, Collection, Dialog, Editor, Event, Field, Group, Host, HostDisplay,
-    Library, Message, Scope, Status, panel,
+    Category, CategoryEditor, Collection, CredentialDraft, CredentialEdit, CredentialKind, Dialog,
+    Editor, Event, Field, Group, Host, HostDisplay, Library, Message, Scope, Status, WorkspacePage,
+    panel,
 };
 use crate::{
     config,
@@ -24,7 +25,7 @@ use crate::{
         line_height, primary, quiet, secondary, section_heading, selected, surface, ui_input,
         ui_text,
     },
-    system::{credentials::Secret, ssh::Auth},
+    system::{credentials::Secret, ssh::Auth, storage::hosts::SavedCredential},
 };
 
 const PAGE_INSET: u32 = 10;
@@ -76,7 +77,10 @@ type View<'a> = Element<'a, Message>;
 
 impl Library {
     pub(super) fn page(&self) -> View<'_> {
-        let host = self.details_host.and_then(|id| self.host(id));
+        let host = match self.workspace_page {
+            WorkspacePage::Hosts => self.details_host.and_then(|id| self.host(id)),
+            WorkspacePage::Credentials => None,
+        };
         let progress = if host.is_some() {
             self.details_visibility
                 .interpolate(0.0, 1.0, self.animation_frame)
@@ -85,7 +89,15 @@ impl Library {
         };
         let content = responsive(move |size| {
             let (sidebar, workspace, details) = pane_widths(size.width, progress);
-            let work_area = row![self.sidebar(sidebar), self.workspace(workspace)]
+            let workspace = match self.workspace_page {
+                WorkspacePage::Hosts => self.workspace(workspace),
+                WorkspacePage::Credentials => credentials_page(
+                    workspace,
+                    &self.inventory.credentials,
+                    self.error.as_deref(),
+                ),
+            };
+            let work_area = row![self.sidebar(sidebar), workspace]
                 .spacing(PAGE_GAP)
                 .width(Fill)
                 .height(Fill);
@@ -125,6 +137,7 @@ impl Library {
         ];
         match &self.dialog {
             Some(Dialog::Host(editor)) => layout.push(self.host_dialog(editor)).into(),
+            Some(Dialog::Credential(draft)) => layout.push(credential_form(draft)).into(),
             Some(Dialog::Category(editor)) => layout.push(self.category_dialog(editor)).into(),
             Some(Dialog::CategoryManager(manager)) => {
                 layout.push(self.category_manager(manager)).into()
@@ -139,19 +152,23 @@ impl Library {
                 )
                 .push(responsive(move |size| {
                     let (_, workspace, details) = pane_widths(size.width, progress);
-                    container(opaque(host_actions_menu()))
-                        .align_right(Fill)
-                        .padding(
-                            Padding::ZERO
-                                .top(PAGE_TOP_INSET + HEADER_TOP + ACTION_TOP + ACTION_HEIGHT + 6)
-                                .right(
-                                    PAGE_INSET as f32
-                                        + workspace_inset(workspace)
-                                        + (details + PAGE_GAP as f32) * progress,
-                                )
-                                .bottom(PAGE_INSET + 8),
-                        )
-                        .into()
+                    container(opaque(host_actions_menu(
+                        self.store.is_some()
+                            && !self.inventory.hosts.is_empty()
+                            && !self.refreshing_host_status,
+                    )))
+                    .align_right(Fill)
+                    .padding(
+                        Padding::ZERO
+                            .top(PAGE_TOP_INSET + HEADER_TOP + ACTION_TOP + ACTION_HEIGHT + 6)
+                            .right(
+                                PAGE_INSET as f32
+                                    + workspace_inset(workspace)
+                                    + (details + PAGE_GAP as f32) * progress,
+                            )
+                            .bottom(PAGE_INSET + 8),
+                    )
+                    .into()
                 }))
                 .into(),
             None => layout.into(),
@@ -160,6 +177,7 @@ impl Library {
 
     fn sidebar(&self, width: f32) -> View<'_> {
         let compact = width < 150.0;
+        let showing_hosts = self.workspace_page == WorkspacePage::Hosts;
         let all = &self.inventory.hosts;
         let offline = all
             .iter()
@@ -169,8 +187,8 @@ impl Library {
             Self::navigation_row(
                 glyph,
                 collection.title(),
-                count,
-                self.collection == collection,
+                Some(count),
+                showing_hosts && self.collection == collection,
                 Event::SelectCollection(collection),
                 compact,
             )
@@ -210,8 +228,8 @@ impl Library {
             tags = tags.push(Self::navigation_row(
                 Icon::Tag,
                 tag,
-                count,
-                self.scope == scope,
+                Some(count),
+                showing_hosts && self.scope == scope,
                 Event::Select(scope),
                 compact,
             ));
@@ -219,10 +237,17 @@ impl Library {
         if self.inventory.tags.is_empty() {
             tags = tags.push(container(caption("暂无标签")).padding([8, 10]));
         }
-        let navigation = column![library, groups, tags].spacing(15);
-        let navigation = panel_scroll(navigation, compact);
+        let credentials = Self::navigation_row(
+            Icon::Key,
+            "凭证库",
+            None,
+            !showing_hosts,
+            Event::ShowCredentials,
+            compact,
+        );
+        let navigation = panel_scroll(column![library, groups, tags].spacing(15), compact);
         container(panel::view(
-            container(navigation)
+            container(column![navigation, credentials].spacing(15))
                 .padding([10, if compact { 4 } else { 10 }])
                 .width(Fill)
                 .height(Fill)
@@ -236,20 +261,22 @@ impl Library {
     fn navigation_row<'a>(
         glyph: Icon,
         label: impl text::IntoFragment<'a>,
-        count: usize,
+        count: Option<usize>,
         active: bool,
         event: Event,
         compact: bool,
     ) -> View<'a> {
-        let content = row![
+        let mut content = row![
             icon(glyph, ACCENT, 15),
             caption(label)
                 .width(Fill)
                 .wrapping(text::Wrapping::WordOrGlyph),
-            caption(count.to_string()),
         ]
         .spacing(if compact { 5 } else { 8 })
         .align_y(iced::Center);
+        if let Some(count) = count {
+            content = content.push(caption(count.to_string()));
+        }
         button(content)
             .padding([8, if compact { 5 } else { 11 }])
             .width(Fill)
@@ -259,7 +286,8 @@ impl Library {
     }
 
     fn group_row(&self, group: &Group, depth: usize, compact: bool) -> View<'static> {
-        let active = self.scope == Scope::Group(group.clone());
+        let active = self.workspace_page == WorkspacePage::Hosts
+            && self.scope == Scope::Group(group.clone());
         let total = self
             .inventory
             .hosts
@@ -351,12 +379,11 @@ impl Library {
                         .any(|value| value.to_lowercase().contains(&filter))
             })
             .collect::<Vec<_>>();
-        let typography = config::typography();
         let compact = width < 270.0;
-        let summary = if compact {
-            format!("{} 台主机", scoped.len())
+        let summary = if self.refreshing_host_status {
+            "正在刷新主机状态…".to_owned()
         } else {
-            format!("{} 台主机 · 状态取自上次 SSH 连接", scoped.len())
+            format!("{} 台主机", scoped.len())
         };
         let mut add_host = row![icon(Icon::Plus, ON_PRIMARY, 15)]
             .height(ACTION_HEIGHT)
@@ -366,18 +393,9 @@ impl Library {
             add_host = add_host.push(ui_text("新增主机").color(ON_PRIMARY));
         }
         let header = row![
-            column![
-                heading(self.collection.title())
-                    .font(iced::Font {
-                        weight: iced::font::Weight::Bold,
-                        ..typography.font()
-                    })
-                    .size(typography.size + 5.0)
-                    .wrapping(text::Wrapping::WordOrGlyph),
-                caption(summary)
-            ]
-            .spacing(5)
-            .width(Fill),
+            column![workspace_heading(self.collection.title()), caption(summary)]
+                .spacing(5)
+                .width(Fill),
             container(
                 row![
                     tooltip(
@@ -1016,6 +1034,178 @@ fn workspace_inset(width: f32) -> f32 {
     }
 }
 
+fn workspace_heading(title: &'static str) -> text::Text<'static> {
+    let typography = config::typography();
+    heading(title)
+        .font(iced::Font {
+            weight: iced::font::Weight::Bold,
+            ..typography.font()
+        })
+        .size(typography.size + 5.0)
+        .wrapping(text::Wrapping::WordOrGlyph)
+}
+
+fn credentials_page<'a>(
+    width: f32,
+    credentials: &'a [SavedCredential],
+    error: Option<&'a str>,
+) -> View<'a> {
+    let header = row![
+        workspace_heading("凭证库").width(Fill),
+        button(labeled(Icon::Plus, "新增凭证", ON_PRIMARY.into()))
+            .style(primary)
+            .padding([8, 14])
+            .on_press(Message(Event::OpenCredentialForm)),
+    ]
+    .align_y(iced::Center)
+    .spacing(12);
+    let mut body = column![].spacing(6).width(Fill);
+    if let Some(error) = error {
+        body = body.push(ui_text(error).style(RED.text_style()));
+    }
+    if credentials.is_empty() && error.is_none() {
+        body = body.push(
+            container(
+                column![
+                    container(icon(Icon::Key, ACCENT, 24))
+                        .padding(12)
+                        .style(|theme| surface(theme, ACCENT_SURFACE, 10)),
+                    heading("暂无凭证"),
+                ]
+                .align_x(iced::Center)
+                .spacing(16),
+            )
+            .center_x(Fill)
+            .height(255)
+            .align_y(iced::Center)
+            .style(|theme| card(theme, LARGE_PANEL, 12)),
+        );
+    }
+    for credential in credentials {
+        body = body.push(credential_row(credential));
+    }
+    panel::view(
+        container(column![header, panel_scroll(body, width < 270.0)].spacing(16))
+            .padding(
+                iced::padding::horizontal(workspace_inset(width))
+                    .top(HEADER_TOP)
+                    .bottom(24),
+            )
+            .width(Fill)
+            .height(Fill)
+            .into(),
+    )
+}
+
+fn credential_row(credential: &SavedCredential) -> View<'_> {
+    let mut details = column![heading(&credential.name).wrapping(text::Wrapping::WordOrGlyph)]
+        .spacing(3)
+        .width(Fill);
+    let (glyph, kind) = if let Some(path) = &credential.key_path {
+        details = details.push(caption(path).wrapping(text::Wrapping::WordOrGlyph));
+        (Icon::Key, "SSH 私钥")
+    } else {
+        (Icon::Shield, "密码")
+    };
+    container(
+        row![
+            container(icon(glyph, ACCENT, 17))
+                .padding(8)
+                .style(|theme| surface(theme, ACCENT_SURFACE, 7)),
+            details,
+            caption(kind),
+        ]
+        .align_y(iced::Center)
+        .spacing(12),
+    )
+    .width(Fill)
+    .padding([10, 12])
+    .style(|theme| card(theme, PANEL, 8))
+    .into()
+}
+
+fn credential_form(draft: &CredentialDraft) -> View<'_> {
+    let kind_button = |kind, label| {
+        button(container(ui_text(label)).center_x(Fill))
+            .width(Fill)
+            .padding([7, 10])
+            .style(if draft.kind == kind {
+                selected
+            } else {
+                secondary
+            })
+            .on_press(Message(Event::EditCredential(CredentialEdit::Kind(kind))))
+    };
+    let kinds = row![
+        kind_button(CredentialKind::Password, "密码"),
+        kind_button(CredentialKind::SshKey, "SSH 私钥"),
+    ]
+    .spacing(6);
+    let secret_field = match draft.kind {
+        CredentialKind::Password => field(
+            "密码",
+            ui_input("输入密码", draft.password.expose())
+                .secure(true)
+                .style(input)
+                .padding(8)
+                .on_input(|value| {
+                    Message(Event::EditCredential(CredentialEdit::Password(
+                        Secret::new(value),
+                    )))
+                })
+                .on_submit(Message(Event::SaveCredential)),
+        ),
+        CredentialKind::SshKey => field(
+            "私钥文件路径",
+            ui_input("例如 ~/.ssh/id_ed25519", &draft.key_path)
+                .style(input)
+                .padding(8)
+                .on_input(|value| Message(Event::EditCredential(CredentialEdit::KeyPath(value))))
+                .on_submit(Message(Event::SaveCredential)),
+        ),
+    };
+    let body = column![
+        field(
+            "凭证名称",
+            ui_input("输入名称", &draft.name)
+                .id("credential-name")
+                .style(input)
+                .padding(8)
+                .on_input(|value| Message(Event::EditCredential(CredentialEdit::Name(value))))
+        ),
+        field("凭证类型", kinds),
+        secret_field,
+    ]
+    .spacing(12);
+    let actions = row![
+        Space::new().width(Fill),
+        button(ui_text("取消"))
+            .style(quiet)
+            .padding([8, 12])
+            .on_press_maybe((!draft.saving).then_some(Message(Event::CloseDialog))),
+        button(ui_text(if draft.saving {
+            "保存中…"
+        } else {
+            "保存"
+        }))
+        .style(primary)
+        .padding([8, 12])
+        .on_press_maybe((!draft.saving).then_some(Message(Event::SaveCredential))),
+    ]
+    .align_y(iced::Center)
+    .spacing(8);
+    let mut footer = column![].spacing(8);
+    if let Some(error) = &draft.error {
+        footer = footer.push(
+            ui_text(error)
+                .style(RED.text_style())
+                .wrapping(text::Wrapping::WordOrGlyph),
+        );
+    }
+    let footer = footer.push(actions);
+    dialog("新增凭证", body.into(), footer.into(), 450, 342)
+}
+
 fn panel_scroll<'a>(
     content: impl Into<View<'a>>,
     compact: bool,
@@ -1499,22 +1689,26 @@ fn menu_card(menu: View<'static>, width: f32, height: f32) -> View<'static> {
         .into()
 }
 
-fn host_actions_menu() -> View<'static> {
+fn host_actions_menu(can_refresh: bool) -> View<'static> {
     let items = [
-        (Icon::Download, "导入"),
-        (Icon::Key, "凭证管理"),
-        (Icon::Refresh, "刷新主机状态"),
-        (Icon::Tag, "标签"),
-        (Icon::Cloud, "云同步设置"),
-        (Icon::Shield, "开启隐私模式"),
-        (Icon::Tag, "管理分组与标签"),
-        (Icon::Download, "导出筛选结果"),
-        (Icon::Grid, "切换列表视图"),
-        (Icon::Account, "账户与登录"),
+        (Icon::Download, "导入", Some(Event::Noop)),
+        (
+            Icon::Refresh,
+            "刷新主机状态",
+            can_refresh.then_some(Event::RefreshHostStatus),
+        ),
+        (Icon::Cloud, "云同步设置", Some(Event::Noop)),
+        (Icon::Shield, "开启隐私模式", Some(Event::Noop)),
+        (
+            Icon::Tag,
+            "管理分组与标签",
+            Some(Event::OpenCategoryManager(Category::Group)),
+        ),
+        (Icon::Download, "导出筛选结果", Some(Event::Noop)),
     ];
     let mut menu = column![].spacing(1);
-    for (index, (glyph, label)) in items.into_iter().enumerate() {
-        if index == 6 {
+    for (glyph, label, event) in items {
+        if matches!(event, Some(Event::OpenCategoryManager(_))) {
             menu = menu.push(container(rule::horizontal(1)).padding([4, 3]));
         }
         menu = menu.push(
@@ -1522,11 +1716,7 @@ fn host_actions_menu() -> View<'static> {
                 .padding([6, 8])
                 .width(Fill)
                 .style(quiet)
-                .on_press(Message(if index == 6 {
-                    Event::OpenCategoryManager(Category::Group)
-                } else {
-                    Event::Noop
-                })),
+                .on_press_maybe(event.map(Message)),
         );
     }
     menu_card(menu.into(), 224.0, f32::INFINITY)
