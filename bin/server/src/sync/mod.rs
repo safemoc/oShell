@@ -1,0 +1,360 @@
+mod auth;
+mod store;
+
+use std::{
+    env,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    Json, Router,
+    extract::{
+        ConnectInfo, DefaultBodyLimit, FromRequest, Request, State, rejection::JsonRejection,
+    },
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use serde::{Deserialize, Serialize};
+
+const PROXY_IP_HEADER: &str = "x-oshell-client-ip";
+const MAX_CIPHERTEXT: usize = 4 * 1024 * 1024;
+
+struct Config {
+    addr: SocketAddr,
+    trusted_proxy: Option<IpAddr>,
+    db: PathBuf,
+    auth: auth::Policy,
+}
+
+type Startup<T> = Result<T, &'static str>;
+
+impl Config {
+    fn from_env() -> Startup<Self> {
+        let addr: SocketAddr = value("OSHELL_SYNC_BIND", "127.0.0.1:8787")
+            .parse()
+            .map_err(|_| "OSHELL_SYNC_BIND must be a loopback IP and port")?;
+        if !addr.ip().is_loopback() {
+            return Err("HTTP listener must bind to loopback; use a local HTTPS reverse proxy");
+        }
+        let trusted_proxy = env::var_os("OSHELL_SYNC_TRUST_PROXY")
+            .map(|addr| {
+                addr.to_str()
+                    .and_then(|s| s.parse::<IpAddr>().ok())
+                    .filter(|ip| ip.is_loopback())
+                    .map(|ip| ip.to_canonical())
+                    .ok_or("OSHELL_SYNC_TRUST_PROXY must be the exact loopback proxy IP")
+            })
+            .transpose()?;
+        Ok(Self {
+            addr,
+            trusted_proxy,
+            db: env::var_os("OSHELL_SYNC_DB")
+                .unwrap_or_else(|| "oshell-sync.sqlite3".into())
+                .into(),
+            auth: auth::Policy {
+                window: Duration::from_secs(number(
+                    "OSHELL_SYNC_ATTEMPT_WINDOW_SECS",
+                    180,
+                    10,
+                    3600,
+                )?),
+                attempts: number("OSHELL_SYNC_ATTEMPT_LIMIT", 10, 1, 100)? as usize,
+                ban: Duration::from_secs(number("OSHELL_SYNC_IP_BAN_SECS", 1800, 1, 86400)?),
+                proof_ttl: Duration::from_secs(number("OSHELL_SYNC_PROOF_TTL_SECS", 60, 5, 300)?),
+                token_ttl: Duration::from_secs(number("OSHELL_SYNC_TOKEN_TTL_SECS", 60, 5, 300)?),
+            },
+        })
+    }
+}
+
+fn value(name: &str, default: &str) -> String {
+    env::var(name).unwrap_or_else(|_| default.to_owned())
+}
+
+fn number(name: &'static str, default: u64, min: u64, max: u64) -> Startup<u64> {
+    match env::var(name) {
+        Err(env::VarError::NotPresent) => Ok(default),
+        Ok(raw) => raw
+            .parse::<u64>()
+            .ok()
+            .filter(|n| (min..=max).contains(n))
+            .ok_or(name),
+        Err(_) => Err(name),
+    }
+}
+
+#[derive(Clone)]
+struct App {
+    auth: Arc<Mutex<auth::Auth>>,
+    store: Arc<Mutex<store::Store>>,
+    trusted_proxy: Option<IpAddr>,
+}
+
+pub async fn run() -> Startup<()> {
+    let config = Config::from_env()?;
+    let auth = auth::Auth::new(
+        config.auth,
+        &env::var("OSHELL_SYNC_OPAQUE_SETUP").map_err(|_| "Missing OSHELL_SYNC_OPAQUE_SETUP")?,
+        &env::var("OSHELL_SYNC_OPAQUE_RECORD").map_err(|_| "Missing OSHELL_SYNC_OPAQUE_RECORD")?,
+    )?;
+    let app = App {
+        auth: Arc::new(Mutex::new(auth)),
+        store: Arc::new(Mutex::new(store::Store::open(&config.db)?)),
+        trusted_proxy: config.trusted_proxy,
+    };
+    let socket = tokio::net::TcpListener::bind(config.addr)
+        .await
+        .map_err(|_| "Could not bind sync listener")?;
+    eprintln!("oShell Sync listening on {}", config.addr);
+    axum::serve(
+        socket,
+        router(app).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+    .map_err(|_| "Sync listener stopped unexpectedly")
+}
+
+pub use auth::provision;
+
+fn router(app: App) -> Router {
+    Router::new()
+        .route(
+            "/v1/auth/start",
+            post(start).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/v1/auth/finish",
+            post(finish).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/v1/snapshot",
+            get(read_snapshot)
+                .put(write_snapshot)
+                .layer(DefaultBodyLimit::max(MAX_CIPHERTEXT.div_ceil(3) * 4 + 256)),
+        )
+        .layer(axum::middleware::map_response(
+            |mut response: Response| async {
+                response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                response
+            },
+        ))
+        .with_state(app)
+}
+
+type Api<T> = Result<Json<T>, ApiError>;
+
+#[derive(Debug)]
+enum ApiError {
+    BadRequest,
+    AuthFailed,
+    RateLimited(u64),
+    Busy,
+    TooLarge,
+    Conflict(u64),
+    Internal,
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::RateLimited(seconds) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, seconds.to_string())],
+                Json(ErrorBody {
+                    error: "rate_limited",
+                }),
+            )
+                .into_response(),
+            Self::Conflict(revision) => (
+                StatusCode::CONFLICT,
+                Json(ConflictBody {
+                    error: "revision_conflict",
+                    revision,
+                }),
+            )
+                .into_response(),
+            other => {
+                let (status, error) = match other {
+                    Self::BadRequest => (StatusCode::BAD_REQUEST, "invalid_request"),
+                    Self::AuthFailed => (StatusCode::UNAUTHORIZED, "verification_failed"),
+                    Self::Busy => (StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable"),
+                    Self::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "snapshot_too_large"),
+                    Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "storage_unavailable"),
+                    _ => unreachable!(),
+                };
+                (status, Json(ErrorBody { error })).into_response()
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ErrorBody {
+    error: &'static str,
+}
+#[derive(Serialize)]
+struct ConflictBody {
+    error: &'static str,
+    revision: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Start {
+    request: String,
+}
+
+#[derive(Serialize)]
+struct Challenge {
+    id: String,
+    response: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Finish {
+    id: String,
+    request: String,
+}
+
+#[derive(Serialize)]
+struct Verified {
+    token: String,
+}
+
+fn origin(app: &App, peer: SocketAddr, headers: &HeaderMap) -> Result<IpAddr, ApiError> {
+    let peer = peer.ip().to_canonical();
+    if app.trusted_proxy != Some(peer) {
+        return Ok(peer);
+    }
+    let mut values = headers.get_all(PROXY_IP_HEADER).iter();
+    let ip = values
+        .next()
+        .and_then(|field| field.to_str().ok())
+        .and_then(|field| field.parse::<IpAddr>().ok())
+        .filter(|_| values.next().is_none())
+        .ok_or(ApiError::BadRequest)?;
+    Ok(ip.to_canonical())
+}
+
+async fn start(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Result<Json<Start>, JsonRejection>,
+) -> Api<Challenge> {
+    let ip = origin(&app, peer, &headers)?;
+    app.auth
+        .lock()
+        .map_err(|_| ApiError::Busy)?
+        .start(ip, body.ok().map(|json| json.0))
+        .map(Json)
+}
+
+async fn finish(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Result<Json<Finish>, JsonRejection>,
+) -> Api<Verified> {
+    let ip = origin(&app, peer, &headers)?;
+    app.auth
+        .lock()
+        .map_err(|_| ApiError::Busy)?
+        .finish(ip, body.ok().map(|json| json.0))
+        .map(Json)
+}
+
+fn verify(app: &App, peer: SocketAddr, headers: &HeaderMap) -> Result<(), ApiError> {
+    let ip = origin(app, peer, headers)?;
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .ok_or(ApiError::AuthFailed)?;
+    app.auth
+        .lock()
+        .map_err(|_| ApiError::Busy)?
+        .verify(ip, token)
+}
+
+#[derive(Serialize)]
+struct Snapshot {
+    revision: u64,
+    ciphertext: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Upload {
+    revision: u64,
+    ciphertext: String,
+}
+
+#[derive(Serialize)]
+struct Revision {
+    revision: u64,
+}
+
+async fn read_snapshot(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Api<Snapshot> {
+    verify(&app, peer, &headers)?;
+    tokio::task::spawn_blocking(move || app.store.lock().map_err(|_| ApiError::Internal)?.read())
+        .await
+        .map_err(|_| ApiError::Internal)?
+        .map(Json)
+}
+
+async fn write_snapshot(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+) -> Api<Revision> {
+    verify(&app, peer, request.headers())?;
+    let Json(upload) = Json::<Upload>::from_request(request, &app)
+        .await
+        .map_err(|error| {
+            if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                ApiError::TooLarge
+            } else {
+                ApiError::BadRequest
+            }
+        })?;
+    if upload.ciphertext.len() > MAX_CIPHERTEXT.div_ceil(3) * 4 {
+        return Err(ApiError::TooLarge);
+    }
+    let bytes = B64
+        .decode(upload.ciphertext)
+        .map_err(|_| ApiError::BadRequest)?;
+    if bytes.is_empty() {
+        return Err(ApiError::BadRequest);
+    }
+    if bytes.len() > MAX_CIPHERTEXT {
+        return Err(ApiError::TooLarge);
+    }
+    tokio::task::spawn_blocking(move || {
+        app.store
+            .lock()
+            .map_err(|_| ApiError::Internal)?
+            .write(upload.revision, bytes)
+    })
+    .await
+    .map_err(|_| ApiError::Internal)?
+    .map(Json)
+}
+
+#[cfg(test)]
+mod tests;

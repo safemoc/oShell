@@ -61,7 +61,7 @@ pub(crate) fn typography() -> &'static Typography {
     &CONFIG.get_or_init(load).font
 }
 
-fn config_path() -> Option<PathBuf> {
+pub(crate) fn config_path() -> Option<PathBuf> {
     let base = if cfg!(windows) {
         env::var_os("APPDATA").map(PathBuf::from)
     } else if cfg!(target_os = "macos") {
