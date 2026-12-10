@@ -791,6 +791,13 @@ impl Library {
         )
     }
 
+    pub(crate) fn file_hosts(&self) -> impl Iterator<Item = (i64, &str)> {
+        self.inventory
+            .hosts
+            .iter()
+            .map(|host| (host.id, host.name.as_str()))
+    }
+
     pub(crate) fn view(&self) -> Element<'_, Message> {
         self.page()
     }

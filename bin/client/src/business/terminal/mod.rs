@@ -53,6 +53,7 @@ pub(crate) enum Message {
     ToggleMonitor,
     RefreshMonitor,
     SelectMonitorTab(monitor::Tab),
+    SortMonitorProcesses(monitor::ProcessSort),
     MonitorSample {
         id: u64,
         request: u64,
@@ -145,6 +146,10 @@ impl Terminals {
             }
             Message::SelectMonitorTab(tab) => {
                 self.monitor.select(tab);
+                Navigation::Stay
+            }
+            Message::SortMonitorProcesses(sort) => {
+                self.monitor.sort = sort;
                 Navigation::Stay
             }
             Message::RefreshMonitor => return (Navigation::Stay, self.refresh_monitor(active)),

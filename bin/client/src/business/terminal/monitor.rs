@@ -1,4 +1,7 @@
-use std::{collections::VecDeque, time::Instant};
+use std::{
+    collections::{HashMap, VecDeque},
+    time::Instant,
+};
 
 use iced::{
     Element, Fill, Point, Rectangle, Renderer, Task, Theme, mouse,
@@ -20,7 +23,15 @@ const HISTORY_POINTS: usize = 150;
 pub(crate) enum Tab {
     #[default]
     Overview,
+    Processes,
     Network,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ProcessSort {
+    #[default]
+    Cpu,
+    Memory,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -36,7 +47,11 @@ pub(super) struct Monitor {
     waiting: bool,
     snapshot: Option<(Sample, Instant)>,
     cpu: Option<f32>,
+    cpu_parts: Option<[f32; 3]>,
     speed: Option<(f64, f64)>,
+    interface_speed: HashMap<String, (f64, f64)>,
+    process_cpu: HashMap<u32, f32>,
+    pub(super) sort: ProcessSort,
     error: Option<String>,
     tab: Tab,
     history: VecDeque<Reading>,
@@ -47,7 +62,10 @@ impl Monitor {
         self.active = active;
         self.snapshot = None;
         self.cpu = None;
+        self.cpu_parts = None;
         self.speed = None;
+        self.interface_speed.clear();
+        self.process_cpu.clear();
         self.error = None;
         self.history.clear();
     }
@@ -72,6 +90,12 @@ impl Monitor {
             Ok(Some(target)) => target,
             Ok(None) => return Task::none(),
             Err(error) => {
+                self.snapshot = None;
+                self.cpu = None;
+                self.cpu_parts = None;
+                self.speed = None;
+                self.interface_speed.clear();
+                self.process_cpu.clear();
                 self.error = Some(error.into());
                 return Task::none();
             }
@@ -107,7 +131,7 @@ impl Monitor {
         match result {
             Ok(now) => {
                 let at = Instant::now();
-                let old = self.snapshot;
+                let old = self.snapshot.as_ref();
                 self.cpu = match (now.cpu, old.and_then(|(s, _)| s.cpu)) {
                     (Some(Cpu::Percent(p)), _) => Some(p),
                     (Some(Cpu::Ticks { busy, total }), Some(Cpu::Ticks { busy: b, total: t })) => {
@@ -121,11 +145,29 @@ impl Monitor {
                 self.speed = old.and_then(|(s, time)| {
                     let (r, t) = now.network?;
                     let (old_r, old_t) = s.network?;
-                    let elapsed = at.duration_since(time).as_secs_f64();
+                    let elapsed = at.duration_since(*time).as_secs_f64();
                     (elapsed > 0.0).then_some((
                         r.checked_sub(old_r)? as f64 / elapsed,
                         t.checked_sub(old_t)? as f64 / elapsed,
                     ))
+                });
+                self.cpu_parts = old.and_then(|(prev, _)| cpu_breakdown(&now, prev));
+                self.process_cpu =
+                    old.map_or_else(HashMap::new, |(prev, _)| process_cpu(&now, prev));
+                self.interface_speed = old.map_or_else(HashMap::new, |(prev, time)| {
+                    let seconds = at.duration_since(*time).as_secs_f64();
+                    let previous: HashMap<_, _> = prev
+                        .interfaces
+                        .iter()
+                        .map(|(name, rx, tx)| (name, (*rx, *tx)))
+                        .collect();
+                    now.interfaces
+                        .iter()
+                        .filter_map(|(name, rx, tx)| {
+                            let prior = previous.get(name)?;
+                            Some((name.clone(), rate_between((*rx, *tx), *prior, seconds)?))
+                        })
+                        .collect()
                 });
                 self.snapshot = Some((now, at));
                 self.error = None;
@@ -133,7 +175,10 @@ impl Monitor {
             Err(error) => {
                 self.snapshot = None;
                 self.cpu = None;
+                self.cpu_parts = None;
                 self.speed = None;
+                self.interface_speed.clear();
+                self.process_cpu.clear();
                 self.error = Some(error);
             }
         }
@@ -149,7 +194,7 @@ impl Monitor {
     pub(super) fn view(&self, id: u64, label: &str) -> Element<'static, Message> {
         let current = self.active == Some(id);
         let data = if current {
-            self.snapshot.map(|(s, _)| s)
+            self.snapshot.as_ref().map(|(s, _)| s)
         } else {
             None
         };
@@ -181,6 +226,7 @@ impl Monitor {
         .spacing(6);
         let tabs = row![
             tab_button("概览", Tab::Overview, self.tab),
+            tab_button("进程", Tab::Processes, self.tab),
             tab_button("网络", Tab::Network, self.tab),
         ]
         .spacing(3);
@@ -210,10 +256,20 @@ impl Monitor {
                             metric_header("CPU", percent_label(cpu)),
                             chart(cpu_history, Vec::new(), 100.0, 65, ACCENT),
                             caption("最近 5 分钟 · 0–100%"),
+                            caption(self.cpu_parts.filter(|_| current).map_or_else(
+                                || "用户 / 系统 / I/O 等待：—".into(),
+                                |[user, sys, io]| format!(
+                                    "用户 {user:.1}%  系统 {sys:.1}%  I/O {io:.1}%"
+                                ),
+                            )),
+                            caption(data.and_then(|s| s.load).map_or_else(
+                                || "1 / 5 / 15 分钟负载：—".into(),
+                                |[l1, l5, l15]| format!("负载  {l1:.2} / {l5:.2} / {l15:.2}")
+                            )),
                         ]
                         .spacing(7),
                     ))
-                    .push(usage("内存", data.and_then(|s| s.memory)))
+                    .push(memory_card(data))
                     .push(
                         row![
                             rate_card("网络下行", download, rx, ACCENT),
@@ -221,8 +277,10 @@ impl Monitor {
                         ]
                         .spacing(8),
                     )
-                    .push(usage("系统盘", data.and_then(|s| s.disk)));
+                    .push(storage_card(data))
+                    .push(self.process_list(data, 5, "活跃进程"));
             }
+            Tab::Processes => content = content.push(self.process_list(data, 100, "进程")),
             Tab::Network => {
                 let rx_peak = peak(&rx);
                 let tx_peak = peak(&tx);
@@ -238,7 +296,7 @@ impl Monitor {
                             ]
                             .spacing(8),
                             chart(rx, tx, scale, 86, ACCENT),
-                            caption("最近 5 分钟 · 所有接口汇总"),
+                            caption("最近 5 分钟 · 不含回环接口"),
                         ]
                         .spacing(10),
                     ))
@@ -255,7 +313,8 @@ impl Monitor {
                             )),
                         ]
                         .spacing(7),
-                    ));
+                    ))
+                    .push(self.interface_list(data));
             }
         }
 
@@ -275,11 +334,238 @@ impl Monitor {
             .spacing(9),
         )
         .padding(9)
-        .width(290)
+        .width(304)
         .height(Fill)
         .style(|theme| surface(theme, TERMINAL_PANEL, 12))
         .into()
     }
+
+    fn process_list(
+        &self,
+        data: Option<&Sample>,
+        limit: usize,
+        title: &'static str,
+    ) -> Element<'static, Message> {
+        let mut block = column![
+            heading(title),
+            row![
+                sort_button("按 CPU", ProcessSort::Cpu, self.sort),
+                sort_button("按内存", ProcessSort::Memory, self.sort),
+            ]
+            .spacing(4),
+        ]
+        .spacing(7);
+        let Some(sample) = data.filter(|s| !s.processes.is_empty()) else {
+            return card(block.push(caption(missing_detail(data))));
+        };
+        let mut processes: Vec<_> = sample.processes.iter().collect();
+        processes.sort_unstable_by(|a, b| {
+            let by_cpu = || match (self.process_cpu.get(&a.pid), self.process_cpu.get(&b.pid)) {
+                (Some(x), Some(y)) => y.total_cmp(x),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                _ => std::cmp::Ordering::Equal,
+            };
+            (match self.sort {
+                ProcessSort::Cpu => by_cpu().then_with(|| b.memory.cmp(&a.memory)),
+                ProcessSort::Memory => b.memory.cmp(&a.memory).then_with(by_cpu),
+            })
+            .then_with(|| a.pid.cmp(&b.pid))
+        });
+        if self.process_cpu.is_empty() && self.sort == ProcessSort::Cpu {
+            block = block.push(caption("等待两次采样计算 CPU"));
+        }
+        for process in processes.iter().take(limit) {
+            let pct = self.process_cpu.get(&process.pid).copied();
+            block = block.push(
+                row![
+                    column![
+                        heading(process.name.clone()).wrapping(Wrapping::WordOrGlyph),
+                        caption(format!("PID {}", process.pid))
+                    ]
+                    .width(Fill)
+                    .spacing(2),
+                    column![
+                        ui_text(percent_label(pct)),
+                        caption(size(process.memory as f64))
+                    ]
+                    .align_x(iced::Right)
+                    .spacing(2),
+                ]
+                .spacing(6),
+            );
+        }
+        if processes.len() > limit || sample.processes_limited {
+            let suffix = if sample.processes_limited {
+                "＋（采样已达上限）"
+            } else {
+                ""
+            };
+            block = block.push(caption(format!(
+                "显示 {}/{}{suffix}",
+                processes.len().min(limit),
+                processes.len()
+            )));
+        }
+        card(block)
+    }
+
+    fn interface_list(&self, data: Option<&Sample>) -> Element<'static, Message> {
+        let Some(sample) = data.filter(|s| !s.interfaces.is_empty()) else {
+            return card(column![heading("网络接口"), caption(missing_detail(data))].spacing(6));
+        };
+        let mut list = column![row![
+            heading("网络接口").width(Fill),
+            caption(format!("{} 个", sample.interfaces.len()))
+        ],]
+        .spacing(8);
+        for (name, _, _) in &sample.interfaces {
+            let (rx, tx) = self
+                .interface_speed
+                .get(name)
+                .map_or((None, None), |&(r, t)| (Some(r), Some(t)));
+            list = list.push(
+                row![
+                    column![
+                        ui_text(name.clone()).wrapping(Wrapping::WordOrGlyph),
+                        caption(if name == "lo" {
+                            "回环接口"
+                        } else {
+                            "网络接口"
+                        })
+                    ]
+                    .width(Fill),
+                    column![
+                        caption(format!("↓ {}", rate_label(rx))),
+                        caption(format!("↑ {}", rate_label(tx)))
+                    ]
+                    .align_x(iced::Right)
+                    .spacing(2),
+                ]
+                .spacing(5),
+            );
+        }
+        card(list)
+    }
+}
+
+fn rate_between(now: (u64, u64), old: (u64, u64), secs: f64) -> Option<(f64, f64)> {
+    if secs <= 0.0 {
+        return None;
+    }
+    Some((
+        now.0.checked_sub(old.0)? as f64 / secs,
+        now.1.checked_sub(old.1)? as f64 / secs,
+    ))
+}
+
+fn cpu_breakdown(now: &Sample, prev: &Sample) -> Option<[f32; 3]> {
+    let (Cpu::Ticks { total, .. }, Cpu::Ticks { total: past, .. }) = (now.cpu?, prev.cpu?) else {
+        return None;
+    };
+    let tick_delta = total.checked_sub(past)?;
+    if tick_delta == 0 {
+        return None;
+    }
+    let mut result = [0.0; 3];
+    for (i, (cur, before)) in now.cpu_parts?.into_iter().zip(prev.cpu_parts?).enumerate() {
+        let delta = cur.checked_sub(before)?;
+        if delta > tick_delta {
+            return None;
+        }
+        result[i] = 100.0 * delta as f32 / tick_delta as f32;
+    }
+    Some(result)
+}
+
+fn process_cpu(now: &Sample, prev: &Sample) -> HashMap<u32, f32> {
+    let Some(((hz, up), (prev_hz, prev_up))) = now.process_clock.zip(prev.process_clock) else {
+        return HashMap::new();
+    };
+    if hz != prev_hz || up <= prev_up {
+        return HashMap::new();
+    }
+    let old: HashMap<_, _> = prev
+        .processes
+        .iter()
+        .map(|p| ((p.pid, p.start), p.ticks))
+        .collect();
+    now.processes
+        .iter()
+        .filter_map(|p| {
+            let ticks = p.ticks.checked_sub(*old.get(&(p.pid, p.start))?)?;
+            let usage = (100.0 * ticks as f64 / (hz as f64 * (up - prev_up))) as f32;
+            usage.is_finite().then_some((p.pid, usage))
+        })
+        .collect()
+}
+
+fn sort_button(
+    title: &'static str,
+    sort: ProcessSort,
+    active: ProcessSort,
+) -> Element<'static, Message> {
+    button(container(caption(title)).center_x(Fill))
+        .padding([3, 5])
+        .width(Fill)
+        .style(move |theme, status| {
+            if sort == active {
+                selected(theme, status)
+            } else {
+                quiet(theme, status)
+            }
+        })
+        .on_press(Message::SortMonitorProcesses(sort))
+        .into()
+}
+
+fn missing_detail(data: Option<&Sample>) -> &'static str {
+    if data.is_some() {
+        "当前系统未提供此明细"
+    } else {
+        "等待可用采样"
+    }
+}
+
+fn memory_card(data: Option<&Sample>) -> Element<'static, Message> {
+    let mut block = column![usage_content("内存", data.and_then(|s| s.memory))].spacing(7);
+    if let Some([free, available, buffers, cached]) = data.and_then(|s| s.memory_parts) {
+        let format_bytes = |value| size(value as f64);
+        block = block
+            .push(caption(format!(
+                "可用 {}  空闲 {}",
+                format_bytes(available),
+                format_bytes(free)
+            )))
+            .push(caption(format!(
+                "缓冲 {}  缓存 {}",
+                format_bytes(buffers),
+                format_bytes(cached)
+            )));
+    }
+    if let Some((used, total)) = data.and_then(|s| s.swap) {
+        block = block.push(caption(if total == 0 {
+            "Swap 未启用".into()
+        } else {
+            format!("Swap {} / {}", size(used as f64), size(total as f64))
+        }));
+    }
+    card(block)
+}
+
+fn storage_card(data: Option<&Sample>) -> Element<'static, Message> {
+    let mut block = column![heading("存储空间")].spacing(9);
+    let Some(sample) = data else {
+        return card(block.push(caption("等待可用采样")));
+    };
+    if sample.mounts.is_empty() {
+        block = block.push(usage_content("系统盘", sample.disk));
+    } else {
+        for (mount, used, total) in &sample.mounts {
+            block = block.push(usage_content(mount.clone(), Some((*used, *total))));
+        }
+    }
+    card(block)
 }
 
 fn tab_button(title: &'static str, tab: Tab, active: Tab) -> Element<'static, Message> {
@@ -305,18 +591,23 @@ fn card(content: iced::widget::Column<'static, Message>) -> Element<'static, Mes
         .into()
 }
 
-fn metric_header(title: &'static str, value: String) -> Element<'static, Message> {
-    row![heading(title).width(Fill), heading(value).size(18)]
-        .align_y(iced::Center)
-        .spacing(5)
-        .into()
+fn metric_header(title: impl Into<String>, value: String) -> Element<'static, Message> {
+    row![
+        heading(title.into())
+            .wrapping(Wrapping::WordOrGlyph)
+            .width(Fill),
+        heading(value).size(16)
+    ]
+    .align_y(iced::Center)
+    .spacing(5)
+    .into()
 }
 
 fn percent_label(percent: Option<f32>) -> String {
     percent.map_or_else(|| "—".into(), |v| format!("{v:.1}%"))
 }
 
-fn usage(title: &'static str, data: Option<(u64, u64)>) -> Element<'static, Message> {
+fn usage_content(title: impl Into<String>, data: Option<(u64, u64)>) -> Element<'static, Message> {
     let percent = data
         .filter(|(_, total)| *total > 0)
         .map(|(used, total)| (100.0 * used as f32 / total as f32).clamp(0.0, 100.0));
@@ -340,7 +631,7 @@ fn usage(title: &'static str, data: Option<(u64, u64)>) -> Element<'static, Mess
             }
         }));
     }
-    card(inner)
+    inner.into()
 }
 
 fn rate_label(value: Option<f64>) -> String {
@@ -471,7 +762,7 @@ impl canvas::Program<Message> for Trend {
                 canvas::Stroke::default().with_width(1.5).with_color(color),
             );
             if let Some(point) = last {
-                frame.fill(&canvas::Path::circle(point, 2.5), color);
+                frame.fill(&canvas::Path::circle(point, 2.0), color);
             }
         }
         vec![frame.into_geometry()]
@@ -567,5 +858,48 @@ mod tests {
         monitor.sync(Some(2));
         assert!(monitor.history.is_empty());
         assert_eq!(monitor.tab, Tab::Network);
+    }
+
+    #[test]
+    fn linux_details_measure_deltas_and_ignore_reused_pid_or_reset_interface() {
+        use crate::system::terminal::metrics::Process;
+        let process = |pid, start, ticks| Process {
+            pid,
+            start,
+            ticks,
+            memory: 10,
+            name: "worker".into(),
+        };
+        let first = Sample {
+            cpu: Some(Cpu::Ticks {
+                busy: 40,
+                total: 100,
+            }),
+            cpu_parts: Some([15, 20, 5]),
+            process_clock: Some((100, 20.0)),
+            processes: vec![process(12, 10, 10), process(13, 14, 30)],
+            ..Sample::default()
+        };
+        let next = Sample {
+            cpu: Some(Cpu::Ticks {
+                busy: 83,
+                total: 200,
+            }),
+            cpu_parts: Some([40, 34, 9]),
+            process_clock: Some((100, 22.0)),
+            processes: vec![
+                process(12, 10, 60),
+                process(13, 15, 80),
+                process(14, 16, 50),
+            ],
+            ..Sample::default()
+        };
+        assert_eq!(cpu_breakdown(&next, &first), Some([25.0, 14.0, 4.0]));
+        assert_eq!(process_cpu(&next, &first), HashMap::from([(12, 25.0)]));
+        assert_eq!(
+            rate_between((420, 150), (220, 110), 2.0),
+            Some((100.0, 20.0))
+        );
+        assert_eq!(rate_between((10, 150), (220, 110), 2.0), None);
     }
 }

@@ -47,6 +47,7 @@ struct Desktop {
     theme: Theme,
     background_preview: bool,
     hosts: Library,
+    files: files::Files,
     terminals: Terminals,
     settings: Settings,
     page: Page,
@@ -80,6 +81,7 @@ impl Page {
 #[derive(Debug, Clone)]
 enum Message {
     Hosts(hosts::Message),
+    Files(files::Message),
     ShowPage(Page),
     Settings(settings::Message),
     Window(WindowAction),
@@ -97,6 +99,7 @@ impl Desktop {
             theme: style::theme(false),
             background_preview: true,
             hosts: Library::new(),
+            files: files::Files::default(),
             terminals: Terminals::new(),
             settings: Settings::default(),
             page: Page::Hosts,
@@ -121,7 +124,14 @@ impl Desktop {
                     }
                 };
             }
-            Message::ShowPage(page) => self.page = page,
+            Message::ShowPage(page) => {
+                self.page = page;
+                if page == Page::Files {
+                    self.background_preview = false;
+                    return self.files.enter().map(Message::Files);
+                }
+            }
+            Message::Files(message) => return self.files.update(message).map(Message::Files),
             Message::Settings(message) => self.settings.update(message),
             Message::Window(action) => return action.run(),
             Message::Terminal(message) => {
@@ -267,7 +277,18 @@ impl Desktop {
                 || self.hosts.view().map(Message::Hosts),
                 |terminal| terminal.map(Message::Terminal),
             ),
-            Page::Files => files::view(),
+            Page::Files => self
+                .files
+                .view(
+                    self.hosts
+                        .file_hosts()
+                        .map(|(id, name)| files::HostChoice {
+                            id,
+                            name: name.to_owned(),
+                        })
+                        .collect(),
+                )
+                .map(Message::Files),
             Page::CommandTemplates => command_templates::view(),
             Page::Notes => notes::view(),
             Page::Sql => sql::view(),
