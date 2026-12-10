@@ -28,6 +28,7 @@ pub(crate) struct Host {
     pub(crate) endpoint: Endpoint,
     pub(crate) group: Group,
     pub(crate) notes: String,
+    pub(crate) jump_ids: Vec<i64>,
     pub(crate) tags: Vec<String>,
     pub(crate) status: Status,
     pub(crate) credential_id: Option<String>,
@@ -78,6 +79,7 @@ pub(crate) struct HostUpdate<'a> {
     pub(crate) name: &'a str,
     pub(crate) group_id: Option<i64>,
     pub(crate) notes: &'a str,
+    pub(crate) jump_ids: &'a [i64],
     pub(crate) tags: &'a [String],
     pub(crate) clear_password: bool,
 }
@@ -128,6 +130,14 @@ impl Store {
                 host_id INTEGER NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
                 tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
                 PRIMARY KEY (host_id, tag_id)
+            );
+            CREATE TABLE IF NOT EXISTS host_jumps (
+                host_id INTEGER NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL CHECK(position BETWEEN 0 AND 5),
+                jump_id INTEGER NOT NULL REFERENCES hosts(id) ON DELETE RESTRICT,
+                CHECK(host_id <> jump_id),
+                PRIMARY KEY(host_id, position),
+                UNIQUE(host_id, jump_id)
             );
             CREATE TABLE IF NOT EXISTS credentials (
                 id INTEGER PRIMARY KEY,
@@ -215,6 +225,7 @@ impl Store {
                     group,
                     notes: row.get(7)?,
                     tags: Vec::new(),
+                    jump_ids: Vec::new(),
                     endpoint: Endpoint {
                         address: row.get(2)?,
                         port: row.get(3)?,
@@ -237,7 +248,17 @@ impl Store {
                 tags_by_host.entry(host_id).or_default().push(tag);
             }
         }
+        let mut jumps_by_host: std::collections::HashMap<i64, Vec<i64>> = Default::default();
+        {
+            let mut query =
+                tx.prepare("SELECT host_id, jump_id FROM host_jumps ORDER BY host_id, position")?;
+            for entry in query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))? {
+                let (host, hop) = entry?;
+                jumps_by_host.entry(host).or_default().push(hop);
+            }
+        }
         for host in &mut hosts {
+            host.jump_ids = jumps_by_host.remove(&host.id).unwrap_or_default();
             host.tags = tags_by_host.remove(&host.id).unwrap_or_default();
         }
         tx.commit()?;
@@ -374,6 +395,26 @@ impl Store {
                 |row| row.get(0),
             )?,
         };
+        let old_jumps: Vec<i64> = tx
+            .prepare("SELECT jump_id FROM host_jumps WHERE host_id=?1 ORDER BY position")?
+            .query_map([id], |r| r.get(0))?
+            .collect::<Result<_>>()?;
+        if old_jumps != draft.jump_ids {
+            tx.execute("DELETE FROM host_jumps WHERE host_id=?1", [id])?;
+            for (index, hop) in draft.jump_ids.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO host_jumps(host_id,position,jump_id) VALUES(?1,?2,?3)",
+                    params![id, index, hop],
+                )?;
+            }
+            tx.execute(
+                "UPDATE hosts SET status=?1, attempt=attempt+1 WHERE id=?2",
+                params![status, id],
+            )?;
+        }
+        if !same_endpoint || old_jumps != draft.jump_ids {
+            tx.execute("UPDATE hosts SET status=0, attempt=attempt+1 WHERE id IN (SELECT host_id FROM host_jumps WHERE jump_id=?1)", [id])?;
+        }
         for tag in draft.tags {
             attach_host_tag(&tx, id, tag)?;
         }
@@ -416,7 +457,7 @@ impl Store {
 
     pub(crate) fn start_status_refresh(&self) -> Result<Vec<StatusProbe>> {
         self.0
-            .prepare("UPDATE hosts SET attempt=attempt+1 RETURNING id, attempt, address, port")?
+            .prepare("UPDATE hosts SET attempt=attempt+1 WHERE NOT EXISTS (SELECT 1 FROM host_jumps WHERE host_id=hosts.id) RETURNING id, attempt, address, port")?
             .query_map([], |row| {
                 Ok(StatusProbe {
                     id: row.get(0)?,
@@ -456,6 +497,64 @@ fn attach_host_tag(connection: &Connection, id: i64, tag: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{Connection, SavedCredential, Store};
+
+    #[test]
+    fn ordered_routes_persist_and_never_enter_direct_probes() -> rusqlite::Result<()> {
+        use super::{Auth, Endpoint, HostUpdate};
+        let mut store = Store::in_memory()?;
+        let endpoint = |port| Endpoint {
+            address: "127.0.0.1".into(),
+            port,
+            user: "tester".into(),
+            auth: Auth::Agent,
+            key_path: String::new(),
+        };
+        let update = |name, jumps| HostUpdate {
+            id: None,
+            name,
+            group_id: None,
+            notes: "",
+            jump_ids: jumps,
+            tags: &[],
+            clear_password: false,
+        };
+        store.save(update("first", &[]), &endpoint(2222), None, None)?;
+        store.save(update("second", &[]), &endpoint(2223), None, None)?;
+        let first = store.read()?.hosts[0].id;
+        let second = store.read()?.hosts[1].id;
+        store.save(
+            update("target", &[second, first]),
+            &endpoint(2224),
+            None,
+            None,
+        )?;
+        let target_id = store
+            .read()?
+            .hosts
+            .iter()
+            .find(|h| h.name == "target")
+            .unwrap()
+            .id;
+        assert_eq!(
+            store
+                .read()?
+                .hosts
+                .iter()
+                .find(|h| h.id == target_id)
+                .unwrap()
+                .jump_ids,
+            [second, first]
+        );
+        let probes = store.start_status_refresh()?;
+        assert!(!probes.iter().any(|probe| probe.id == target_id));
+        assert!(
+            store
+                .0
+                .execute("DELETE FROM hosts WHERE id=?1", [first])
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn credentials_survive_reopening_an_upgraded_database() -> rusqlite::Result<()> {

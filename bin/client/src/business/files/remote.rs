@@ -56,7 +56,7 @@ impl Files {
             if !old.socket.exists()
                 || target
                     .as_ref()
-                    .is_none_or(|new| new.endpoint != old.endpoint)
+                    .is_none_or(|new| new.endpoint != old.endpoint || new.socket != old.socket)
             {
                 self.remote_error("SSH 共享通道已断开，请重新连接。");
             }

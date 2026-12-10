@@ -155,7 +155,10 @@ impl Desktop {
                     return self.sql.enter().map(Message::Sql);
                 }
                 if page == Page::Files {
-                    return self.files.enter().map(Message::Files);
+                    return Task::batch([
+                        self.files.enter().map(Message::Files),
+                        self.refresh_file_connection(),
+                    ]);
                 }
             }
             Message::Files(files::Message::Connect) => return self.connect_files(),
@@ -259,8 +262,8 @@ impl Desktop {
 
     fn file_target(&self, host: i64) -> Option<crate::system::transfer::sftp::Target> {
         use crate::system::{terminal::metrics::Target, transfer::sftp};
-        let endpoint = self.hosts.mcp_endpoint(host)?;
-        match self.terminals.diagnostic_target(host, endpoint)? {
+        let (endpoint, hops) = self.hosts.mcp_target(host)?;
+        match self.terminals.diagnostic_target(host, endpoint, &hops)? {
             Target::Remote { socket, endpoint } => Some(sftp::Target { socket, endpoint }),
             Target::Local => None,
         }
@@ -350,10 +353,9 @@ impl Desktop {
                 host,
                 check,
             } => {
-                let target = self
-                    .hosts
-                    .mcp_endpoint(host)
-                    .and_then(|endpoint| self.terminals.diagnostic_target(host, endpoint));
+                let target = self.hosts.mcp_target(host).and_then(|(endpoint, hops)| {
+                    self.terminals.diagnostic_target(host, endpoint, &hops)
+                });
                 let Some(target) = target else {
                     self.mcp.finish(
                         request,
