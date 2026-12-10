@@ -11,8 +11,8 @@ use iced::{
 use super::Message;
 use crate::{
     style::{
-        ACCENT, BORDER, LARGE_PANEL, MUTED, RED, SUCCESS, TERMINAL_MONITOR_PANEL, UiColor, caption,
-        heading, quiet, selected, surface, ui_text,
+        ACCENT, BORDER, Icon, LARGE_PANEL, MUTED, RED, SUCCESS, TERMINAL_MONITOR_PANEL, UiColor,
+        caption, heading, icon, panel, quiet, selected, surface, ui_text,
     },
     system::terminal::metrics::{Cpu, Sample, Target, collect},
 };
@@ -214,16 +214,37 @@ impl Monitor {
         } else {
             ("等待采样", MUTED)
         };
-        let title = row![
-            heading(label.to_owned())
-                .wrapping(Wrapping::WordOrGlyph)
-                .width(Fill),
-            container(caption(format!("● {status}")).style(status_color.text_style()))
-                .padding([3, 6])
-                .style(|theme| surface(theme, TERMINAL_MONITOR_PANEL, 8)),
+        let header = row![
+            caption("系统监控").width(Fill),
+            button(icon(Icon::Refresh, MUTED, 15))
+                .style(quiet)
+                .padding([4, 6])
+                .on_press_maybe((!self.waiting).then_some(Message::RefreshMonitor)),
+            button(icon(Icon::Close, MUTED, 15))
+                .style(quiet)
+                .padding([4, 6])
+                .on_press(Message::ToggleMonitor),
         ]
         .align_y(iced::Center)
-        .spacing(6);
+        .spacing(4);
+        let overview = column![
+            container(icon(Icon::Server, MUTED, 22))
+                .padding(10)
+                .style(|theme| surface(theme, TERMINAL_MONITOR_PANEL, 12)),
+            heading(label.to_owned())
+                .size(18)
+                .align_x(iced::Center)
+                .wrapping(Wrapping::WordOrGlyph),
+            row![
+                caption("●").size(9).style(status_color.text_style()),
+                caption(status),
+            ]
+            .align_y(iced::Center)
+            .spacing(6),
+        ]
+        .align_x(iced::Center)
+        .spacing(6)
+        .width(Fill);
         let tabs = row![
             tab_button("概览", Tab::Overview, self.tab),
             tab_button("进程", Tab::Processes, self.tab),
@@ -318,25 +339,25 @@ impl Monitor {
             }
         }
 
-        container(
-            column![
-                caption("系统监控"),
-                title,
-                tabs,
-                scrollable(container(content).width(Fill).padding([0, 4]))
-                    .width(Fill)
-                    .height(Fill)
-                    .direction(scrollable::Direction::Vertical(
-                        scrollable::Scrollbar::new().width(3).scroller_width(3)
-                    )),
-                caption("每 2 秒采样 · 仅当前终端"),
-            ]
-            .spacing(9),
-        )
-        .padding(9)
+        let body = column![
+            header,
+            overview,
+            tabs,
+            scrollable(container(content).width(Fill).padding([0, 4]))
+                .width(Fill)
+                .height(Fill)
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new().width(3).scroller_width(3)
+                )),
+            caption("每 2 秒采样 · 仅当前终端"),
+        ]
+        .spacing(9);
+        container(panel::continuous(
+            container(body).padding(10).into(),
+            LARGE_PANEL,
+        ))
         .width(304)
         .height(Fill)
-        .style(|theme| surface(theme, LARGE_PANEL, 12))
         .into()
     }
 

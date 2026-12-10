@@ -5,7 +5,7 @@ mod slide_in;
 
 use iced::{
     Border, Color, Element, Fill, Length, Padding, Point, Rectangle, Renderer, Shadow, Shrink,
-    Theme, Vector, color, keyboard, mouse,
+    Theme, Vector, color, keyboard, mouse, touch,
     widget::{
         Space, button, canvas, checkbox, column, container, grid, hover, mouse_area, opaque,
         pick_list, pin, responsive, row, rule, scrollable, stack, text, text_input, tooltip,
@@ -15,7 +15,7 @@ use iced::{
 use super::{
     Category, CategoryEditor, Collection, CredentialDraft, CredentialEdit, CredentialKind, Dialog,
     Editor, Event, Field, Group, Host, HostDisplay, Library, Message, Scope, Status, WorkspacePage,
-    panel,
+    model::host_address, panel,
 };
 use crate::{
     config,
@@ -40,6 +40,8 @@ const HOST_SELECTION: Color = color!(0x24588d);
 const CHECKBOX_SIZE: u32 = 16;
 const CONTEXT_MENU_WIDTH: u32 = 224;
 const CONTEXT_MENU_MAX_HEIGHT: u32 = 350;
+const DETAIL_MENU_WIDTH: f32 = 184.0;
+const DETAIL_MENU_MAX_HEIGHT: f32 = 168.0;
 
 const GROUP_COLORS: [(&str, Color); 10] = [
     ("灰色", color!(0x94a5ad)),
@@ -133,7 +135,12 @@ impl Library {
         };
         let layout = stack![
             content,
-            canvas(ContextInput(context_host)).width(Fill).height(Fill)
+            canvas(ContextInput {
+                context_host,
+                track_detail_clicks: host.is_some() && self.details_open(),
+            })
+            .width(Fill)
+            .height(Fill)
         ];
         match &self.dialog {
             Some(Dialog::Host(editor)) => layout.push(self.host_dialog(editor)).into(),
@@ -145,6 +152,17 @@ impl Library {
             Some(Dialog::HostContext(id, position)) => {
                 layout.push(host_context(*id, *position)).into()
             }
+            Some(Dialog::HostDetailActions(id, position)) => layout
+                .push(host_detail_actions(
+                    *id,
+                    *position,
+                    !self.probing_hosts.contains(id),
+                ))
+                .into(),
+            Some(Dialog::HostNotes(id)) => match self.host(*id) {
+                Some(host) => layout.push(host_notes_dialog(host)).into(),
+                None => layout.into(),
+            },
             Some(Dialog::HostActions) => layout
                 .push(
                     mouse_area(Space::new().width(Fill).height(Fill))
@@ -579,7 +597,7 @@ impl Library {
                     false,
                 ));
             }
-            let mut controls = controls.push(control(Icon::Sort, Event::Noop, false)).push(
+            let controls = controls.push(control(Icon::Sort, Event::Noop, false)).push(
                 container(
                     row![
                         control(
@@ -598,13 +616,6 @@ impl Library {
                 .padding(2)
                 .style(|theme| surface(theme, FIELD, 7)),
             );
-            if self.has_selected_host() {
-                controls = controls.push(control(
-                    Icon::Activity,
-                    Event::SetHostDetailsOpen(!self.details_open()),
-                    self.details_open(),
-                ));
-            }
             if size.width >= 440.0 {
                 row![container(search).width(Fill), controls]
                     .align_y(iced::Center)
@@ -746,7 +757,9 @@ impl Library {
         .spacing(5)
         .wrap();
         let tag_input = row![
-            entry(Field::NewTag, "输入标签名", &draft.new_tag).on_submit(Message(Event::AddTag)),
+            entry(Field::NewTag, "输入标签名", &draft.new_tag)
+                .id("host-tags")
+                .on_submit(Message(Event::AddTag)),
             button(ui_text("添加"))
                 .style(secondary)
                 .padding([8, 10])
@@ -1223,25 +1236,6 @@ fn panel_scroll<'a>(
     }
 }
 
-fn host_address(host: &Host, show_default_port: bool) -> String {
-    let endpoint = &host.endpoint;
-    let address = if endpoint.address.contains(':') {
-        format!("[{}]", endpoint.address)
-    } else {
-        endpoint.address.clone()
-    };
-    let user = if endpoint.user.is_empty() {
-        String::new()
-    } else {
-        format!("{}@", endpoint.user)
-    };
-    if show_default_port || endpoint.port != 22 {
-        format!("{user}{address}:{}", endpoint.port)
-    } else {
-        format!("{user}{address}")
-    }
-}
-
 fn host_list_columns<'a>(cells: [View<'a>; 6]) -> View<'a> {
     row(cells
         .into_iter()
@@ -1551,8 +1545,11 @@ fn host_interaction<'a>(id: i64, content: View<'a>, checkbox: View<'a>) -> View<
         .into()
 }
 
-// Capture page-relative coordinates before the scrollable host receives the right click.
-struct ContextInput(Option<i64>);
+// Capture page-relative coordinates before a button opens a menu.
+struct ContextInput {
+    context_host: Option<i64>,
+    track_detail_clicks: bool,
+}
 
 impl canvas::Program<Message> for ContextInput {
     type State = ();
@@ -1568,7 +1565,23 @@ impl canvas::Program<Message> for ContextInput {
             iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
                 let position = cursor.position_in(bounds)?;
                 Some(canvas::Action::publish(Message(Event::ContextPosition(
-                    position,
+                    position, true,
+                ))))
+            }
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                if self.track_detail_clicks =>
+            {
+                let position = cursor.position_in(bounds)?;
+                Some(canvas::Action::publish(Message(Event::ContextPosition(
+                    position, false,
+                ))))
+            }
+            iced::Event::Touch(touch::Event::FingerPressed { position, .. })
+                if self.track_detail_clicks && bounds.contains(*position) =>
+            {
+                Some(canvas::Action::publish(Message(Event::ContextPosition(
+                    Point::new(position.x - bounds.x, position.y - bounds.y),
+                    false,
                 ))))
             }
             iced::Event::Keyboard(keyboard::Event::KeyPressed {
@@ -1577,7 +1590,7 @@ impl canvas::Program<Message> for ContextInput {
                 repeat: false,
                 ..
             }) if modifiers.is_empty() => {
-                let id = self.0?;
+                let id = self.context_host?;
                 let action = match key {
                     keyboard::Key::Named(keyboard::key::Named::Enter) => Event::Connect(id),
                     keyboard::Key::Character(key) if key.eq_ignore_ascii_case("e") => {
@@ -1604,22 +1617,71 @@ impl canvas::Program<Message> for ContextInput {
 }
 
 fn host_context(id: i64, position: Point) -> View<'static> {
+    host_popup(
+        Point::new(position.x + 4.0, position.y + 4.0),
+        CONTEXT_MENU_WIDTH as f32,
+        CONTEXT_MENU_MAX_HEIGHT as f32,
+        move |width, height| host_context_menu(id, width, height),
+    )
+}
+
+fn host_popup(
+    position: Point,
+    width: f32,
+    max_height: f32,
+    menu: impl Fn(f32, f32) -> View<'static> + 'static,
+) -> View<'static> {
     stack![
         mouse_area(Space::new().width(Fill).height(Fill)).on_press(Message(Event::CloseDialog)),
         responsive(move |size| {
             let margin = 6.0;
-            let width = (CONTEXT_MENU_WIDTH as f32).min((size.width - 2.0 * margin).max(0.0));
-            let height =
-                (CONTEXT_MENU_MAX_HEIGHT as f32).min((size.height - 2.0 * margin).max(0.0));
-            let x = (position.x + 4.0).clamp(margin, (size.width - width - margin).max(margin));
-            let y = (position.y + 4.0).clamp(margin, (size.height - height - margin).max(margin));
-            pin(opaque(host_context_menu(id, width, height)))
-                .x(x)
-                .y(y)
-                .into()
+            let width = width.min((size.width - 2.0 * margin).max(0.0));
+            let height = max_height.min((size.height - 2.0 * margin).max(0.0));
+            let x = position
+                .x
+                .clamp(margin, (size.width - width - margin).max(margin));
+            let y = position
+                .y
+                .clamp(margin, (size.height - height - margin).max(margin));
+            pin(opaque(menu(width, height))).x(x).y(y).into()
         }),
     ]
     .into()
+}
+
+fn host_detail_actions(id: i64, position: Point, can_probe: bool) -> View<'static> {
+    host_popup(
+        Point::new(position.x + 14.0 - DETAIL_MENU_WIDTH, position.y + 18.0),
+        DETAIL_MENU_WIDTH,
+        DETAIL_MENU_MAX_HEIGHT,
+        move |width, height| {
+            let items = [
+                (
+                    Icon::Refresh,
+                    "重新探测",
+                    can_probe.then_some(Event::ProbeHostStatus(id)),
+                ),
+                (Icon::Copy, "复制连接地址", Some(Event::CopyHostAddress(id))),
+                (
+                    Icon::Clipboard,
+                    "复制主机信息",
+                    Some(Event::CopyHostInfo(id)),
+                ),
+                (Icon::Tag, "设置标签…", Some(Event::EditHostTags(id))),
+                (Icon::Notebook, "查看笔记", Some(Event::ViewHostNotes(id))),
+            ];
+            let menu = column(items.into_iter().map(|(glyph, label, event)| {
+                button(labeled(glyph, label, TEXT))
+                    .padding([5, 8])
+                    .width(Fill)
+                    .style(quiet)
+                    .on_press_maybe(event.map(Message))
+                    .into()
+            }))
+            .spacing(1);
+            menu_card(menu.into(), width, height)
+        },
+    )
 }
 
 fn host_context_menu(id: i64, width: f32, height: f32) -> View<'static> {
@@ -1627,7 +1689,7 @@ fn host_context_menu(id: i64, width: f32, height: f32) -> View<'static> {
         (Icon::Terminal, "打开终端", "Enter", Event::Connect(id)),
         (Icon::Split, "在新标签分屏打开", "", Event::CloseDialog),
         (Icon::Folder, "打开 SFTP 文件", "", Event::CloseDialog),
-        (Icon::Activity, "查看监控", "", Event::OpenHostDetails(id)),
+        (Icon::Info, "查看详情", "", Event::OpenHostDetails(id)),
         (Icon::Pencil, "编辑", "E", Event::OpenHost(Some(id))),
         (Icon::Star, "收藏主机", "F", Event::CloseDialog),
         (Icon::Clipboard, "复制 SSH 命令", "", Event::CloseDialog),
@@ -1763,6 +1825,33 @@ fn section_title(label: &'static str, kind: Category, enabled: bool) -> View<'st
         ));
     }
     title.into()
+}
+
+fn host_notes_dialog(host: &Host) -> View<'_> {
+    let notes = if host.notes.trim().is_empty() {
+        "暂无备注"
+    } else {
+        host.notes.as_str()
+    };
+    dialog(
+        "主机笔记",
+        column![
+            heading(&host.name),
+            ui_text(notes).wrapping(text::Wrapping::WordOrGlyph)
+        ]
+        .spacing(8)
+        .into(),
+        container(
+            button(ui_text("关闭"))
+                .style(secondary)
+                .padding([6, 12])
+                .on_press(Message(Event::CloseDialog)),
+        )
+        .align_right(Fill)
+        .into(),
+        410,
+        280,
+    )
 }
 
 fn dialog<'a>(

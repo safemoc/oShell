@@ -8,7 +8,7 @@ use super::{
     labeled, panel, panel_scroll, status_color,
 };
 use crate::{
-    business::hosts::{Category, CategoryManager, Event, Group, Host, Library, Message},
+    business::hosts::{Category, CategoryManager, Dialog, Event, Group, Host, Library, Message},
     style::{
         ACCENT, BORDER, FIELD, Icon, MUTED, ON_PRIMARY, PANEL, RED, SCRIM, SIDEBAR, TEXT, UiColor,
         caption, card, heading, icon, input, line_height, primary, quiet, secondary, selected,
@@ -316,6 +316,12 @@ impl Library {
         } else {
             format!("ssh -p {} {destination}", endpoint.port)
         };
+        let (status, color) = if self.probing_hosts.contains(&id) {
+            ("正在探测", MUTED)
+        } else {
+            (host.status.label(), status_color(host.status))
+        };
+        let actions_open = matches!(self.dialog, Some(Dialog::HostDetailActions(_, _)));
         let overview = column![
             container(icon(Icon::Server, MUTED, 22))
                 .padding(10)
@@ -324,12 +330,9 @@ impl Library {
                 .size(18)
                 .align_x(iced::Center)
                 .wrapping(text::Wrapping::WordOrGlyph),
-            row![
-                dot(status_color(host.status)),
-                caption(format!("{} · SSH", host.status.label()))
-            ]
-            .align_y(iced::Center)
-            .spacing(6),
+            row![dot(color), caption(format!("{status} · SSH"))]
+                .align_y(iced::Center)
+                .spacing(6),
             row![
                 button(ui_text("打开终端").color(ON_PRIMARY))
                     .style(primary)
@@ -340,7 +343,10 @@ impl Library {
                     .padding([5, 9])
                     .on_press(Message(Event::Noop)),
                 outline_action(Icon::Star, "", TEXT, Event::Noop),
-                outline_action(Icon::More, "", TEXT, Event::Noop),
+                button(icon(Icon::More, TEXT, 17))
+                    .style(if actions_open { selected } else { secondary })
+                    .padding([4, 7])
+                    .on_press(Message(Event::OpenHostDetailActions(id))),
             ]
             .spacing(5)
             .align_y(iced::Center)
@@ -426,7 +432,7 @@ impl Library {
                 .padding([4, 6])
                 .on_press(Message(Event::OpenHost(Some(id)))),
             Space::new().width(Fill),
-            control_icon(Icon::Close, "收起", Event::SetHostDetailsOpen(false), false),
+            control_icon(Icon::Close, "收起", Event::CloseHostDetails, false),
         ]
         .align_y(iced::Center);
         let details = scrollable(content)

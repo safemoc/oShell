@@ -6,6 +6,25 @@ use crate::system::{
     storage::hosts::{Group, Host, HostUpdate, Inventory, Status},
 };
 
+pub(super) fn host_address(host: &Host, show_default_port: bool) -> String {
+    let endpoint = &host.endpoint;
+    let address = if endpoint.address.contains(':') {
+        format!("[{}]", endpoint.address)
+    } else {
+        endpoint.address.clone()
+    };
+    let user = if endpoint.user.is_empty() {
+        String::new()
+    } else {
+        format!("{}@", endpoint.user)
+    };
+    if show_default_port || endpoint.port != 22 {
+        format!("{user}{address}:{}", endpoint.port)
+    } else {
+        format!("{user}{address}")
+    }
+}
+
 impl Status {
     pub(super) fn label(self) -> &'static str {
         match self {

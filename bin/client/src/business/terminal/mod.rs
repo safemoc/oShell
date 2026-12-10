@@ -11,7 +11,7 @@ use iced_term::{BackendCommand, Command, Event, Terminal, TerminalView, actions:
 
 use super::hosts::{Library, Request};
 use crate::{
-    style::{self, RED, SIDEBAR, quiet, selected, ui_text},
+    style::{self, Icon, MUTED, RED, SIDEBAR, TEXT, icon, quiet, selected, ui_text},
     system::{
         credentials::Secret,
         ssh::{ConnectionResult, PromptKind, SshSession},
@@ -480,9 +480,25 @@ impl Terminals {
                             button(ui_text("回到底部"))
                                 .style(quiet)
                                 .on_press(Message::Latest(id)),
-                            button(ui_text("监控"))
-                                .style(button::text)
-                                .on_press(Message::ToggleMonitor),
+                            button(
+                                row![
+                                    icon(
+                                        Icon::Activity,
+                                        if self.monitor_visible { TEXT } else { MUTED },
+                                        15
+                                    ),
+                                    ui_text("监控"),
+                                ]
+                                .align_y(iced::Center)
+                                .spacing(5),
+                            )
+                            .style(if self.monitor_visible {
+                                selected
+                            } else {
+                                quiet
+                            })
+                            .padding([5, 7])
+                            .on_press(Message::ToggleMonitor),
                         ]
                         .align_y(iced::Center)
                         .spacing(8),

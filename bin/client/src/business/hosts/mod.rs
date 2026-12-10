@@ -11,7 +11,7 @@ use iced::{
     time::{Duration, Instant},
     widget,
 };
-use model::{Draft, valid_key_path, valid_name};
+use model::{Draft, host_address, valid_key_path, valid_name};
 
 use crate::style::sidebar_animation;
 use crate::system::{
@@ -32,6 +32,7 @@ pub(crate) struct Library {
     dialog: Option<Dialog>,
     next_test: u64,
     refreshing_host_status: bool,
+    probing_hosts: HashSet<i64>,
     collapsed: HashSet<i64>,
     collapsed_sections: HashSet<Option<i64>>,
     display: HostDisplay,
@@ -99,6 +100,8 @@ enum Dialog {
     Category(CategoryEditor),
     HostActions,
     HostContext(i64, Point),
+    HostDetailActions(i64, Point),
+    HostNotes(i64),
     CategoryManager(CategoryManager),
 }
 
@@ -221,13 +224,20 @@ enum Event {
     Search(String),
     ClearFilters,
     OpenHost(Option<i64>),
+    EditHostTags(i64),
+    ViewHostNotes(i64),
     OpenCategory(Category, Option<i64>),
     CloseDialog,
     OpenHostActions,
     RefreshHostStatus,
     HostStatusesRefreshed(Vec<(i64, i64, Status)>),
-    ContextPosition(Point),
+    ProbeHostStatus(i64),
+    HostStatusProbed((i64, i64, Status)),
+    ContextPosition(Point, bool),
     OpenHostContext(i64),
+    OpenHostDetailActions(i64),
+    CopyHostAddress(i64),
+    CopyHostInfo(i64),
     OpenCategoryManager(Category),
     SetCategoryManagerTab(Category),
     SearchCategories(String),
@@ -235,7 +245,7 @@ enum Event {
     ManageTag(String),
     ViewGroupHosts(Group),
     OpenHostDetails(i64),
-    SetHostDetailsOpen(bool),
+    CloseHostDetails,
     EditCategory(String),
     GroupParent(Option<i64>),
     GroupColor(u8),
@@ -297,6 +307,7 @@ impl Library {
             dialog: None,
             next_test: 0,
             refreshing_host_status: false,
+            probing_hosts: HashSet::new(),
             collapsed: HashSet::new(),
             collapsed_sections: HashSet::new(),
             display: HostDisplay::default(),
@@ -326,7 +337,12 @@ impl Library {
             }
             _ => false,
         };
-        if ignore_while_saving && !matches!(event, Event::HostStatusesRefreshed(_)) {
+        if ignore_while_saving
+            && !matches!(
+                event,
+                Event::HostStatusesRefreshed(_) | Event::HostStatusProbed(_)
+            )
+        {
             return Effect::Ui(Task::none());
         }
         match event {
@@ -397,39 +413,25 @@ impl Library {
                 self.clear_host_selection();
             }
             Event::OpenHost(id) => {
-                let draft = match id {
-                    Some(id) => self.host(id).map(Draft::edit),
-                    None => {
-                        let group = match &self.scope {
-                            Scope::Group(group) => group.clone(),
-                            _ => Group::ungrouped(),
-                        };
-                        let tag = match &self.scope {
-                            Scope::Tag(tag) => Some(tag.as_str()),
-                            _ => None,
-                        };
-                        Some(Draft::new(group, tag))
-                    }
+                let focus = if id.is_some() {
+                    "host-name"
+                } else {
+                    "host-address"
                 };
-                if let Some(draft) = draft {
-                    let focus = if id.is_some() {
-                        "host-name"
-                    } else {
-                        "host-address"
-                    };
-                    self.dialog = Some(Dialog::Host(Box::new(Editor {
-                        draft,
-                        error: None,
-                        pending: None,
-                        saving: false,
-                        result: None,
-                    })));
-                    return Effect::Ui(widget::operation::focus(widget::Id::new(focus)));
-                }
+                return Effect::Ui(self.open_host_editor(id, focus));
             }
+            Event::EditHostTags(id) => {
+                return Effect::Ui(self.open_host_editor(Some(id), "host-tags"));
+            }
+            Event::ViewHostNotes(id) => self.dialog = Some(Dialog::HostNotes(id)),
             Event::CloseDialog => self.dismiss(),
             Event::OpenHostActions => return self.show_popup(Dialog::HostActions),
             Event::RefreshHostStatus => return Effect::Ui(self.refresh_host_status()),
+            Event::ProbeHostStatus(id) => return Effect::Ui(self.probe_saved_host(id)),
+            Event::HostStatusProbed((id, attempt, status)) => {
+                self.probing_hosts.remove(&id);
+                self.record_host_status(id, attempt, status);
+            }
             Event::HostStatusesRefreshed(results) => {
                 self.refreshing_host_status = false;
                 if let Some(store) = &mut self.store {
@@ -439,14 +441,35 @@ impl Library {
                     }
                 }
             }
-            Event::ContextPosition(position) => {
+            Event::ContextPosition(position, right_click) => {
                 self.context_position = position;
-                if matches!(self.dialog, Some(Dialog::HostContext(..))) {
+                if right_click && matches!(self.dialog, Some(Dialog::HostContext(..))) {
                     self.dialog = None;
                 }
             }
             Event::OpenHostContext(id) => {
                 return self.show_popup(Dialog::HostContext(id, self.context_position));
+            }
+            Event::OpenHostDetailActions(id) => {
+                return self.show_popup(Dialog::HostDetailActions(id, self.context_position));
+            }
+            Event::CopyHostAddress(id) | Event::CopyHostInfo(id) => {
+                self.dialog = None;
+                if let Some(host) = self.host(id) {
+                    let address = host_address(host, true);
+                    let content = if matches!(event, Event::CopyHostInfo(_)) {
+                        format!(
+                            "名称：{}\n连接地址：{address}\n分组：{}\n标签：{}\n备注：{}",
+                            host.name,
+                            self.inventory.path(&host.group),
+                            host.tags.join("、"),
+                            host.notes,
+                        )
+                    } else {
+                        address
+                    };
+                    return Effect::Ui(iced::clipboard::write(content));
+                }
             }
             Event::OpenHostDetails(id) => {
                 if self.host(id).is_some() {
@@ -454,9 +477,7 @@ impl Library {
                     self.select_host(id);
                 }
             }
-            Event::SetHostDetailsOpen(open) => {
-                self.set_details_open(open && self.has_selected_host());
-            }
+            Event::CloseHostDetails => self.set_details_open(false),
             Event::OpenCategoryManager(kind) => {
                 let group = match &self.scope {
                     Scope::Group(group) if group.id.is_some() => Some(group.clone()),
@@ -685,10 +706,6 @@ impl Library {
         }
     }
 
-    fn has_selected_host(&self) -> bool {
-        self.selected_host.is_some() || !self.checked_hosts.is_empty()
-    }
-
     fn clear_host_selection(&mut self) {
         self.selected_host = None;
         self.checked_hosts.clear();
@@ -697,13 +714,7 @@ impl Library {
 
     fn set_details_open(&mut self, open: bool) {
         if open {
-            self.details_host = self.selected_host.or_else(|| {
-                self.inventory
-                    .hosts
-                    .iter()
-                    .find(|host| self.checked_hosts.contains(&host.id))
-                    .map(|host| host.id)
-            });
+            self.details_host = self.selected_host;
         }
         if self.details_open() != open {
             self.animation_frame = Instant::now();
@@ -747,13 +758,8 @@ impl Library {
             ConnectionResult::Failed(error) => (Some(Status::Offline), error),
             ConnectionResult::Cancelled => (None, String::new()),
         };
-        if let (Some(status), Some((id, attempt)), Some(store)) =
-            (status, request.target.saved, &self.store)
-        {
-            match store.record_attempt(id, attempt, status) {
-                Ok(()) => self.reload(),
-                Err(error) => self.error = Some(format!("无法保存连接状态。{error}")),
-            }
+        if let (Some(status), Some((id, attempt))) = (status, request.target.saved) {
+            self.record_host_status(id, attempt, status);
         }
         if let Some(token) = request.target.draft
             && let Some(Dialog::Host(editor)) = &mut self.dialog
@@ -766,6 +772,70 @@ impl Library {
 
     fn host(&self, id: i64) -> Option<&Host> {
         self.inventory.hosts.iter().find(|host| host.id == id)
+    }
+
+    fn open_host_editor(&mut self, id: Option<i64>, focus: &'static str) -> Task<Message> {
+        let draft = match id {
+            Some(id) => {
+                let Some(host) = self.host(id) else {
+                    return Task::none();
+                };
+                Draft::edit(host)
+            }
+            None => {
+                let group = match &self.scope {
+                    Scope::Group(group) => group.clone(),
+                    _ => Group::ungrouped(),
+                };
+                let tag = match &self.scope {
+                    Scope::Tag(tag) => Some(tag.as_str()),
+                    _ => None,
+                };
+                Draft::new(group, tag)
+            }
+        };
+        self.dialog = Some(Dialog::Host(Box::new(Editor {
+            draft,
+            error: None,
+            pending: None,
+            saving: false,
+            result: None,
+        })));
+        widget::operation::focus(widget::Id::new(focus))
+    }
+
+    fn record_host_status(&mut self, id: i64, attempt: i64, status: Status) {
+        if let Some(store) = &self.store {
+            match store.record_attempt(id, attempt, status) {
+                Ok(()) => self.reload(),
+                Err(error) => self.error = Some(format!("无法保存主机状态。{error}")),
+            }
+        }
+    }
+
+    fn probe_saved_host(&mut self, id: i64) -> Task<Message> {
+        self.dialog = None;
+        if self.probing_hosts.contains(&id) {
+            return Task::none();
+        }
+        let Some(host) = self.host(id) else {
+            return Task::none();
+        };
+        let endpoint = host.endpoint.clone();
+        let credential = host.credential_id.clone();
+        let Some((_, attempt)) = self.start_attempt(id, &endpoint, credential.as_deref()) else {
+            return Task::none();
+        };
+        self.probing_hosts.insert(id);
+        Task::perform(
+            probe_host_status(StatusProbe {
+                id,
+                attempt,
+                address: endpoint.address,
+                port: endpoint.port,
+            }),
+            |result| Message(Event::HostStatusProbed(result)),
+        )
     }
 
     fn refresh_host_status(&mut self) -> Task<Message> {
@@ -998,17 +1068,19 @@ impl Library {
 
 async fn probe_host_statuses(probes: Vec<StatusProbe>) -> Vec<(i64, i64, Status)> {
     stream::iter(probes)
-        .map(|probe| async move {
-            let connect = tokio::net::TcpStream::connect((probe.address.as_str(), probe.port));
-            let status = match tokio::time::timeout(Duration::from_secs(3), connect).await {
-                Ok(Ok(_)) => Status::Online,
-                _ => Status::Offline,
-            };
-            (probe.id, probe.attempt, status)
-        })
+        .map(probe_host_status)
         .buffer_unordered(16)
         .collect()
         .await
+}
+
+async fn probe_host_status(probe: StatusProbe) -> (i64, i64, Status) {
+    let connect = tokio::net::TcpStream::connect((probe.address.as_str(), probe.port));
+    let status = match tokio::time::timeout(Duration::from_secs(3), connect).await {
+        Ok(Ok(_)) => Status::Online,
+        _ => Status::Offline,
+    };
+    (probe.id, probe.attempt, status)
 }
 
 fn commit_credential(
