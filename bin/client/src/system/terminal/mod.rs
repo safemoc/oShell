@@ -20,7 +20,11 @@ pub(crate) fn open_local(id: u64) -> io::Result<Terminal> {
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| fallback_shell.to_owned());
 
-    open(id, program, Vec::new(), HashMap::new())
+    let mut environment = HashMap::new();
+    if env::var_os("CLICOLOR").is_none() && env::var_os("NO_COLOR").is_none() {
+        environment.insert("CLICOLOR".into(), "1".into());
+    }
+    open(id, program, Vec::new(), environment)
 }
 
 pub(super) fn open(
@@ -56,8 +60,8 @@ pub(super) fn open(
 pub(crate) fn color_palette(light: bool) -> ColorPalette {
     if light {
         ColorPalette {
-            background: "#ffffff".into(),
-            foreground: "#24272e".into(),
+            background: "#f4f6f9".into(),
+            foreground: "#27364a".into(),
             black: "#24272e".into(),
             red: "#a82a35".into(),
             green: "#217a46".into(),
@@ -78,8 +82,25 @@ pub(crate) fn color_palette(light: bool) -> ColorPalette {
         }
     } else {
         ColorPalette {
-            background: "#1e1f22".into(),
-            foreground: "#eceef2".into(),
+            background: "#1b1e24".into(),
+            foreground: "#cbd6e5".into(),
+            black: "#343b49".into(),
+            red: "#ea8792".into(),
+            green: "#8accaa".into(),
+            yellow: "#e2bd82".into(),
+            blue: "#86a9e8".into(),
+            magenta: "#bd9edb".into(),
+            cyan: "#88c5d0".into(),
+            white: "#d4dcea".into(),
+            bright_black: "#8590a2".into(),
+            bright_red: "#f29ca8".into(),
+            bright_green: "#9cdbb6".into(),
+            bright_yellow: "#eed19a".into(),
+            bright_blue: "#a2bff3".into(),
+            bright_magenta: "#cfb2ec".into(),
+            bright_cyan: "#a1d9e2".into(),
+            bright_white: "#e4eaf3".into(),
+            dim_foreground: "#909db0".into(),
             ..ColorPalette::default()
         }
     }

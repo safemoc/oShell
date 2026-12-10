@@ -4,7 +4,7 @@ mod ssh_prompt;
 use std::time::Duration;
 
 use iced::{
-    Element, Fill, Subscription, Task,
+    Element, Fill, Size, Subscription, Task,
     widget::{Space, button, column, container, row, scrollable, sensor},
 };
 use iced_term::{BackendCommand, Command, Event, Terminal, TerminalView, actions::Action};
@@ -36,6 +36,7 @@ pub(crate) struct Terminals {
 struct Session {
     terminal: Terminal,
     title: String,
+    surface_seen: bool,
     ssh: Option<(Box<Request>, SshSession)>,
 }
 
@@ -46,6 +47,8 @@ pub(crate) enum Message {
     Select(u64),
     Close(u64),
     TerminalEvent(Event),
+    SurfaceReady(u64, Size),
+    Latest(u64),
     CheckConnections,
     EditSshInput(Secret),
     ConfirmSshPrompt,
@@ -110,6 +113,40 @@ impl Terminals {
             }
             Message::Select(id) => Navigation::Select(id),
             Message::Close(id) => self.close_terminal(id, true, active, hosts),
+            Message::SurfaceReady(id, size) => {
+                if active == Some(id)
+                    && self.ssh_prompt.is_none()
+                    && let Some(session) = self.sessions.iter_mut().find(|s| s.terminal.id == id)
+                {
+                    session
+                        .terminal
+                        .handle(Command::ProxyToBackend(BackendCommand::Resize(
+                            Some(size),
+                            None,
+                        )));
+                    if !std::mem::replace(&mut session.surface_seen, true) {
+                        latest(&mut session.terminal);
+                    }
+                    return (
+                        Navigation::Stay,
+                        TerminalView::focus(session.terminal.widget_id().clone()),
+                    );
+                }
+                Navigation::Stay
+            }
+            Message::Latest(id) => {
+                if active == Some(id)
+                    && self.ssh_prompt.is_none()
+                    && let Some(session) = self.sessions.iter_mut().find(|s| s.terminal.id == id)
+                {
+                    latest(&mut session.terminal);
+                    return (
+                        Navigation::Stay,
+                        TerminalView::focus(session.terminal.widget_id().clone()),
+                    );
+                }
+                Navigation::Stay
+            }
             Message::TerminalEvent(Event::BackendCall(id, command)) => {
                 let ended = self
                     .sessions
@@ -284,6 +321,7 @@ impl Terminals {
         self.sessions.push(Session {
             terminal,
             title,
+            surface_seen: false,
             ssh,
         });
         id
@@ -421,7 +459,7 @@ impl Terminals {
         } else {
             self.terminal_view(&session.terminal)
         };
-        let terminal = style::panel::opaque_continuous(terminal, style::TERMINAL_PANEL, 8);
+        let terminal = style::panel::opaque_continuous(terminal, style::TERMINAL_CANVAS, 8);
         let mut workspace = row![terminal].height(Fill);
         if self.monitor_visible {
             let label = session
@@ -439,6 +477,9 @@ impl Terminals {
                             button(ui_text("+"))
                                 .style(button::text)
                                 .on_press(Message::Open),
+                            button(ui_text("回到底部"))
+                                .style(quiet)
+                                .on_press(Message::Latest(id)),
                             button(ui_text("监控"))
                                 .style(button::text)
                                 .on_press(Message::ToggleMonitor),
@@ -490,7 +531,8 @@ impl Terminals {
         // The widget can retain its last layout size across a tab switch.
         sensor(TerminalView::show(terminal).map(Message::TerminalEvent))
             .key(id)
-            .on_show(move |size| {
+            .on_show(move |size| Message::SurfaceReady(id, size))
+            .on_resize(move |size| {
                 Message::TerminalEvent(Event::BackendCall(
                     id,
                     BackendCommand::Resize(Some(size), None),
@@ -498,4 +540,10 @@ impl Terminals {
             })
             .into()
     }
+}
+
+// iced_term scrolls its viewport to Bottom for Write; Alacritty ignores a zero-length
+// notification. This never sends an escape sequence or key to the user's shell.
+fn latest(terminal: &mut Terminal) {
+    terminal.handle(Command::ProxyToBackend(BackendCommand::Write(Vec::new())));
 }

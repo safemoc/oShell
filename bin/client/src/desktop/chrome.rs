@@ -376,7 +376,10 @@ pub(super) fn footer(
         .spacing(8)
         .align_y(iced::Center),
     )
-    .padding([0, 10])
+    .padding(iced::Padding {
+        left: 10.0,
+        ..iced::Padding::ZERO
+    })
     .width(Fill)
     .into()
 }
@@ -389,7 +392,11 @@ fn theme_button(light: bool) -> Element<'static, Message> {
     };
     tooltip(
         button(icon(glyph, color, 18))
-            .padding([0, 7])
+            .padding(iced::Padding {
+                left: 7.0,
+                right: 4.0,
+                ..iced::Padding::ZERO
+            })
             .style(quiet)
             .on_press(Message::ToggleTheme),
         container(caption(label))

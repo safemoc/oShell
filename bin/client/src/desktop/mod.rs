@@ -249,6 +249,7 @@ impl Desktop {
         let mut layout = column![chrome::titlebar(self.page)]
             .width(Fill)
             .height(Fill);
+        let footer = chrome::footer(self.hosts.counts(), self.terminals.count(), light);
         if self.background_preview {
             let navigation = chrome::navigation(
                 self.page,
@@ -262,7 +263,10 @@ impl Desktop {
                 Space::new().width(Fill).into()
             };
             return chrome::window_frame(
-                layout.push(row![navigation, page].height(Fill)).into(),
+                layout
+                    .push(row![navigation, page].height(Fill))
+                    .push(footer)
+                    .into(),
                 light,
             );
         }
@@ -311,11 +315,7 @@ impl Desktop {
                     ]
                     .height(Fill),
                 )
-                .push(chrome::footer(
-                    self.hosts.counts(),
-                    self.terminals.count(),
-                    light,
-                ))
+                .push(footer)
                 .into(),
             light,
         );
