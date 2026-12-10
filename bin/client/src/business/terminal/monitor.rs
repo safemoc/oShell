@@ -7,7 +7,7 @@ use iced::{
 
 use super::Message;
 use crate::{
-    style::{ACCENT, PANEL, RED, caption, card, heading, ui_text},
+    style::{ACCENT, RED, TERMINAL_MONITOR_PANEL, caption, heading, surface, ui_text},
     system::terminal::metrics::{Cpu, Sample, Target, collect},
 };
 
@@ -161,7 +161,7 @@ impl Monitor {
             .padding(12)
             .width(244)
             .height(Fill)
-            .style(|theme| card(theme, PANEL, 8))
+            .style(|theme| surface(theme, TERMINAL_MONITOR_PANEL, 8))
             .into()
     }
 }

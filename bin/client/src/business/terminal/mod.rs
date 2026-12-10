@@ -411,6 +411,7 @@ impl Terminals {
         } else {
             self.terminal_view(&session.terminal)
         };
+        let terminal = style::panel::opaque_continuous(terminal, style::TERMINAL_PANEL, 8);
         let mut workspace = row![terminal].height(Fill);
         if self.monitor_visible {
             let label = session

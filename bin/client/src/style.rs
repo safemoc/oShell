@@ -1,3 +1,5 @@
+pub(crate) mod panel;
+
 use iced::{
     Border, Color, Element, Font, Theme,
     animation::{Animation, Easing},
@@ -44,6 +46,8 @@ impl From<Color> for UiColor {
 pub(crate) const CANVAS: UiColor = UiColor::new(color!(0x222326), color!(0xffffff));
 pub(crate) const SIDEBAR: UiColor = UiColor::new(color!(0x25262a), color!(0xf0f1f4));
 pub(crate) const HOSTS_PANEL: UiColor = UiColor::new(color!(0x1c1d21), color!(0xf0f1f4));
+pub(crate) const TERMINAL_PANEL: UiColor = UiColor::new(color!(0x1e1f22), color!(0xffffff));
+pub(crate) const TERMINAL_MONITOR_PANEL: UiColor = UiColor::new(color!(0x222326), color!(0xf8f9fb));
 pub(crate) const PANEL: UiColor = UiColor::new(color!(0x2b2d30), color!(0xf8f9fb));
 pub(crate) const FIELD: UiColor = UiColor::new(color!(0x303237), color!(0xffffff));
 pub(crate) const BORDER: UiColor = UiColor::new(color!(0x3d4046), color!(0xd4d8e0));
