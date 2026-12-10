@@ -82,13 +82,13 @@ pub(crate) fn color_palette(light: bool) -> ColorPalette {
         }
     } else {
         ColorPalette {
-            background: "#1b1e24".into(),
-            foreground: "#cbd6e5".into(),
+            background: "#1c1d21".into(),
+            foreground: "#b1b3b9".into(),
             black: "#343b49".into(),
             red: "#ea8792".into(),
-            green: "#8accaa".into(),
+            green: "#6bcc62".into(),
             yellow: "#e2bd82".into(),
-            blue: "#86a9e8".into(),
+            blue: "#5594fa".into(),
             magenta: "#bd9edb".into(),
             cyan: "#88c5d0".into(),
             white: "#d4dcea".into(),

@@ -35,7 +35,7 @@ pub(crate) fn run() -> iced::Result {
         .theme(|desktop: &Desktop| desktop.theme.clone())
         .subscription(Desktop::subscription)
         .window(iced::window::Settings {
-            size: Size::new(1120.0, 760.0),
+            size: Size::new(1400.0, 900.0),
             min_size: Some(Size::new(720.0, 460.0)),
             decorations: false,
             ..iced::window::Settings::default()
@@ -48,6 +48,9 @@ struct Desktop {
     background_preview: bool,
     hosts: Library,
     files: files::Files,
+    commands: command_templates::Commands,
+    notes: notes::Notes,
+    assistant: ai::Assistant,
     terminals: Terminals,
     settings: Settings,
     page: Page,
@@ -82,6 +85,9 @@ impl Page {
 enum Message {
     Hosts(hosts::Message),
     Files(files::Message),
+    Commands(command_templates::Message),
+    Notes(notes::Message),
+    Assistant(ai::Message),
     ShowPage(Page),
     Settings(settings::Message),
     Window(WindowAction),
@@ -100,6 +106,9 @@ impl Desktop {
             background_preview: true,
             hosts: Library::new(),
             files: files::Files::default(),
+            commands: command_templates::Commands::default(),
+            notes: notes::Notes::default(),
+            assistant: ai::Assistant::default(),
             terminals: Terminals::new(),
             settings: Settings::default(),
             page: Page::Hosts,
@@ -126,12 +135,22 @@ impl Desktop {
             }
             Message::ShowPage(page) => {
                 self.page = page;
+                if matches!(page, Page::CommandTemplates | Page::Notes | Page::Ai) {
+                    self.background_preview = false;
+                }
                 if page == Page::Files {
                     self.background_preview = false;
                     return self.files.enter().map(Message::Files);
                 }
             }
             Message::Files(message) => return self.files.update(message).map(Message::Files),
+            Message::Commands(message) => {
+                return self.commands.update(message).map(Message::Commands);
+            }
+            Message::Notes(message) => return self.notes.update(message).map(Message::Notes),
+            Message::Assistant(message) => {
+                return self.assistant.update(message).map(Message::Assistant);
+            }
             Message::Settings(message) => self.settings.update(message),
             Message::Window(action) => return action.run(),
             Message::Terminal(message) => {
@@ -151,6 +170,15 @@ impl Desktop {
             }
             Message::FocusSearch if self.terminals.has_prompt() => {}
             Message::FocusSearch => {
+                if self.page == Page::CommandTemplates {
+                    return self.commands.focus_search().map(Message::Commands);
+                }
+                if self.page == Page::Notes {
+                    return self.notes.focus_search().map(Message::Notes);
+                }
+                if self.page == Page::Ai {
+                    return self.assistant.focus_search().map(Message::Assistant);
+                }
                 if self.page == Page::Settings {
                     return self.settings.focus_search().map(Message::Settings);
                 }
@@ -172,6 +200,9 @@ impl Desktop {
                 return self.update(Message::Terminal(terminal::Message::CancelSshPrompt));
             }
             Message::Escape if self.page == Page::Hosts => self.hosts.dismiss(),
+            Message::Escape if self.page == Page::CommandTemplates => self.commands.dismiss(),
+            Message::Escape if self.page == Page::Notes => self.notes.dismiss(),
+            Message::Escape if self.page == Page::Ai => self.assistant.dismiss(),
             Message::Escape if self.page == Page::Settings => {
                 self.settings.update(settings::Message::Back)
             }
@@ -293,10 +324,10 @@ impl Desktop {
                         .collect(),
                 )
                 .map(Message::Files),
-            Page::CommandTemplates => command_templates::view(),
-            Page::Notes => notes::view(),
+            Page::CommandTemplates => self.commands.view().map(Message::Commands),
+            Page::Notes => self.notes.view().map(Message::Notes),
             Page::Sql => sql::view(),
-            Page::Ai => ai::view(),
+            Page::Ai => self.assistant.view().map(Message::Assistant),
             Page::Plugins => plugins::view(),
             Page::Tasks => tasks::view(),
         };

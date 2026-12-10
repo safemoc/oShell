@@ -53,10 +53,12 @@ pub(super) fn titlebar(page: Page) -> Element<'static, Message> {
     ]
     .align_y(iced::Center)
     .spacing(4);
-    let search_label = if page == Page::Settings {
-        "搜索设置"
-    } else {
-        "搜索主机"
+    let search_label = match page {
+        Page::Settings => "搜索设置",
+        Page::CommandTemplates => "搜索命令",
+        Page::Notes => "搜索笔记",
+        Page::Ai => "搜索会话",
+        _ => "搜索主机",
     };
     let search = button(
         row![

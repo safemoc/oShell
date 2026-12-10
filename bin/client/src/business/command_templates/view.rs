@@ -1,0 +1,562 @@
+use iced::{
+    Border, Center, Element, Fill, Theme, color,
+    widget::{
+        Space, button, column, container, row, rule, scrollable, sensor, text::Wrapping,
+        text_editor, text_input, tooltip,
+    },
+};
+
+use super::{CATEGORIES, Commands, Filter, Menu, Message, QUERY_ID, Snippet, variable_names};
+use crate::{
+    config,
+    style::{
+        self, ACCENT, FIELD, GOLD, Icon, MUTED, TEXT, UiColor, caption, heading, icon, quiet,
+        secondary, selected, surface, ui_input, ui_text,
+    },
+};
+
+const BACK: UiColor = UiColor::new(color!(0x171719), color!(0xffffff));
+const LINE: UiColor = UiColor::new(color!(0x28292c), color!(0xe4e6ea));
+const PREVIEW: UiColor = UiColor::new(color!(0x1e1e21), color!(0xf2f4f8));
+const BLUE_BAR: UiColor = UiColor::new(color!(0x17263b), color!(0xe9f1ff));
+const ACTIVE: UiColor = UiColor::new(color!(0x142437), color!(0xe2efff));
+
+pub(super) fn render(state: &Commands) -> Element<'_, Message> {
+    let narrow = state.width < 870.0;
+    let divider = || {
+        rule::vertical(1).style(|theme| rule::Style {
+            color: LINE.resolve(theme),
+            ..rule::default(theme)
+        })
+    };
+    let page = container(
+        row![
+            sidebar(state, narrow),
+            divider(),
+            listing(state, narrow),
+            divider(),
+            detail(state, narrow),
+        ]
+        .height(Fill),
+    )
+    .style(|t| surface(t, BACK, 0))
+    .width(Fill)
+    .height(Fill);
+    sensor(page)
+        .key("command-library")
+        .anticipate(2)
+        .on_show(|size| Message::Resize(size.width))
+        .on_resize(|size| Message::Resize(size.width))
+        .into()
+}
+
+fn sidebar(state: &Commands, narrow: bool) -> Element<'_, Message> {
+    let nav = |label: &str, symbol, filter| {
+        let count = state
+            .snippets
+            .iter()
+            .filter(|s| state.scope(s, filter))
+            .count();
+        let label = truncate(label, if narrow { 5 } else { 14 });
+        let content = row![icon(symbol, MUTED, 14), heading(label).size(12).width(Fill)]
+            .push_optional((count > 0).then(|| heading(count.to_string()).size(12)))
+            .spacing(8)
+            .align_y(Center);
+        button(content)
+            .width(Fill)
+            .padding([6, 9])
+            .style(if state.filter == filter {
+                secondary
+            } else {
+                quiet
+            })
+            .on_press(Message::Filter(filter))
+            .into()
+    };
+    let mut groups = column![
+        row![
+            caption("分组").size(11),
+            Space::new().width(Fill),
+            icon_button(Icon::Plus, "新建分组", Message::Group, MUTED)
+        ]
+        .align_y(Center)
+        .padding([0, 8])
+    ];
+    for (index, name) in state.groups.iter().enumerate() {
+        let item: Element<'_, Message> = nav(name, Icon::Folder, Filter::Group(index));
+        groups = groups.push(item);
+    }
+    let mut categories = column![
+        container(caption("内置模板").size(11)).padding([5, 9]),
+        nav("全部模板", Icon::Tools, Filter::Templates),
+    ];
+    for (index, name) in CATEGORIES.iter().enumerate() {
+        let item: Element<'_, Message> = nav(name, Icon::Tools, Filter::Category(index));
+        categories = categories.push(item);
+    }
+    let column = column![
+        container(caption("命令片段").size(11)).padding([3, 9]),
+        nav("全部片段", Icon::Code, Filter::All),
+        nav("收藏", Icon::Star, Filter::Favorites),
+        nav("最近使用", Icon::Clock, Filter::Recent),
+        Space::new().height(5),
+        groups,
+        Space::new().height(6),
+        categories,
+    ];
+    container(scrollable(column).height(Fill))
+        .padding([7, 6])
+        .width(if narrow { 124 } else { 216 })
+        .height(Fill)
+        .into()
+}
+
+fn title(state: &Commands) -> &str {
+    match state.filter {
+        Filter::All => "全部片段",
+        Filter::Favorites => "收藏",
+        Filter::Recent => "最近使用",
+        Filter::Group(group) => &state.groups[group],
+        Filter::Templates => "全部模板",
+        Filter::Category(cat) => CATEGORIES[cat],
+    }
+}
+
+fn listing(state: &Commands, narrow: bool) -> Element<'_, Message> {
+    let items = state.visible();
+    let mut list = column![].spacing(2).width(Fill);
+    if items.is_empty() {
+        let (name, hint) = if !state.query.trim().is_empty() {
+            ("没有匹配的命令", "试试其他关键词。")
+        } else {
+            ("还没有命令片段", "新建片段，或从内置模板另存。")
+        };
+        list = list
+            .push(container(column![heading(name), caption(hint).size(12)].spacing(7)).padding(9));
+    }
+    for s in &items {
+        list = list.push(snippet_card(state, s, narrow));
+    }
+    let count = caption(format!("{} 个", items.len())).size(12);
+    let controls = row![
+        column![
+            heading(truncate(title(state), if narrow { 6 } else { 11 })).size(if narrow {
+                17
+            } else {
+                20
+            }),
+            count
+        ]
+        .spacing(3)
+        .width(Fill),
+        icon_button(Icon::More, "列表选项", Message::Menu(Menu::List), MUTED),
+        button(
+            row![
+                icon(Icon::Plus, style::ON_PRIMARY, 13),
+                heading("新建")
+                    .size(12)
+                    .style(|_| iced::widget::text::Style {
+                        color: Some(style::ON_PRIMARY)
+                    })
+            ]
+            .spacing(4)
+            .align_y(Center)
+        )
+        .padding([5, 8])
+        .style(blue_button)
+        .on_press(Message::New),
+    ]
+    .align_y(Center)
+    .spacing(5);
+    let search = ui_input("搜索名称、命令、标签或变量", &state.query)
+        .id(QUERY_ID)
+        .size(12)
+        .width(Fill)
+        .padding([5, 4])
+        .on_input(Message::Search)
+        .style(|t, s| text_input::Style {
+            background: FIELD.resolve(t).into(),
+            border: Border::default(),
+            ..style::input(t, s)
+        });
+    let searchbar = row![icon(Icon::Search, MUTED, 13), search]
+        .push_optional((!state.query.is_empty()).then(|| {
+            icon_button(
+                Icon::Close,
+                "清除搜索",
+                Message::Search(String::new()),
+                MUTED,
+            )
+        }))
+        .padding([0, 7])
+        .align_y(Center);
+    let mut content = column![
+        controls,
+        container(searchbar).style(|t| surface(t, FIELD, 6))
+    ]
+    .spacing(8);
+    if state.menu == Some(Menu::List) {
+        content = content.push(bar(row![
+            plain(
+                if state.sort {
+                    "恢复默认排序"
+                } else {
+                    "按名称排序"
+                },
+                Message::Sort
+            ),
+            plain("关闭", Message::Dismiss),
+        ]
+        .spacing(6)));
+    }
+    let list = scrollable(list)
+        .height(Fill)
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width(4)
+                .scroller_width(4)
+                .spacing(3),
+        ));
+    container(content.push(list))
+        .padding([10, 8])
+        .width(if narrow { 205 } else { 300 })
+        .height(Fill)
+        .into()
+}
+
+fn snippet_card<'a>(state: &'a Commands, s: &'a Snippet, narrow: bool) -> Element<'a, Message> {
+    let count = variable_names(&s.command).len();
+    let mut category = state.category(s).to_owned();
+    if count > 0 {
+        category.push_str(&format!(" · {count} 个变量"));
+    }
+    if state.recent.contains(&s.id) {
+        category.push_str(" · 最近使用");
+    }
+    let label = row![
+        heading(truncate(&s.name, if narrow { 10 } else { 15 }))
+            .size(13)
+            .width(Fill)
+    ]
+    .push_optional(s.builtin.then(|| {
+        container(caption("模板").size(10))
+            .padding([2, 4])
+            .style(|t| surface(t, FIELD, 4))
+    }))
+    .push_optional(s.favorite.then(|| icon(Icon::Star, GOLD, 12)))
+    .spacing(4)
+    .align_y(Center);
+    button(
+        column![
+            label,
+            caption(truncate(
+                s.command.lines().next().unwrap_or_default(),
+                if narrow { 21 } else { 34 }
+            ))
+            .size(12),
+            caption(category).size(10),
+        ]
+        .width(Fill)
+        .spacing(1),
+    )
+    .width(Fill)
+    .padding([5, 8])
+    .on_press(Message::Select(s.id))
+    .style(move |theme, status| {
+        if state.selected == Some(s.id) {
+            selected(theme, status).with_background(ACTIVE.resolve(theme))
+        } else {
+            quiet(theme, status)
+        }
+    })
+    .into()
+}
+
+fn detail(state: &Commands, narrow: bool) -> Element<'_, Message> {
+    let mut content = column![].spacing(10).width(Fill);
+    if let Some(group) = &state.group_name {
+        content = content
+            .push(heading("新建分组").size(20))
+            .push(field("分组名称", group, Message::GroupName).on_submit(Message::Save))
+            .push(form_buttons());
+    } else if let Some(d) = &state.draft {
+        content = content
+            .push(
+                heading(if d.id.is_some() {
+                    "编辑命令片段"
+                } else {
+                    "新建命令片段"
+                })
+                .size(20),
+            )
+            .push(caption(format!("分组：{} · 仅当前会话", state.groups[d.group])).size(12))
+            .push(field("名称", &d.name, Message::Name))
+            .push(field(
+                "用途说明（可选）",
+                &d.description,
+                Message::Description,
+            ))
+            .push(
+                text_editor(&d.command)
+                    .height(170)
+                    .placeholder("输入命令，变量可写成 {{name}}")
+                    .font(config::typography().font())
+                    .line_height(style::line_height())
+                    .on_action(Message::Command)
+                    .style(|theme, status| text_editor::Style {
+                        background: BACK.resolve(theme).into(),
+                        value: TEXT.resolve(theme),
+                        placeholder: MUTED.resolve(theme),
+                        ..text_editor::default(theme, status)
+                    }),
+            )
+            .push(form_buttons());
+    } else if let Some(s) = state.current() {
+        let symbol = if s.favorite { GOLD } else { MUTED };
+        content = content.push(
+            row![
+                heading(&s.name).size(20).width(Fill),
+                icon_button(
+                    Icon::Star,
+                    if s.favorite { "取消收藏" } else { "收藏" },
+                    Message::Favorite,
+                    symbol
+                ),
+                icon_button(Icon::More, "片段选项", Message::Menu(Menu::Detail), MUTED),
+            ]
+            .spacing(8)
+            .align_y(Center),
+        );
+        if state.menu == Some(Menu::Detail) {
+            content = content.push(bar(row![plain("另存为片段", Message::Duplicate),]
+                .push_optional((!s.builtin).then(|| plain("编辑", Message::Edit)))
+                .spacing(6)));
+        }
+        if s.builtin {
+            content = content.push(
+                container(
+                    row![
+                        icon(Icon::Tools, ACCENT, 15),
+                        heading("内置模板只读，适用于 Linux / POSIX Shell；另存后可修改。")
+                            .size(12),
+                    ]
+                    .spacing(8)
+                    .align_y(Center),
+                )
+                .padding([7, 10])
+                .width(Fill)
+                .style(|t| surface(t, BLUE_BAR, 6)),
+            );
+        }
+        if !s.description.is_empty() {
+            content = content.push(caption(&s.description).size(12));
+        }
+        content = content.push(caption("命令").size(11)).push(
+            container(ui_text(&s.command).size(12).wrapping(Wrapping::WordOrGlyph))
+                .width(Fill)
+                .height(if narrow { 120 } else { 184 })
+                .padding([9, 12])
+                .style(|t| style::card(t, BACK, 8)),
+        );
+        if !state.variables.is_empty() {
+            content = content.push(caption("变量 · 填写后可查看完整命令").size(11));
+            for (index, (name, value)) in state.variables.iter().enumerate() {
+                let idx = index;
+                content = content.push(
+                    row![
+                        heading(name).size(12).width(72),
+                        field(name, value, move |v| Message::Variable(idx, v)),
+                    ]
+                    .align_y(Center)
+                    .spacing(8),
+                );
+            }
+        }
+        content = content
+            .push(Space::new().height(4))
+            .push(
+                row![
+                    heading("完整命令").size(11),
+                    caption("核对命令和目标；原型不会实际发送。").size(11)
+                ]
+                .spacing(10)
+                .align_y(Center),
+            )
+            .push(
+                container(
+                    ui_text(state.preview(&s.command))
+                        .size(12)
+                        .wrapping(Wrapping::WordOrGlyph),
+                )
+                .padding([10, 12])
+                .width(Fill)
+                .style(|t| surface(t, PREVIEW, 6)),
+            );
+        let target = button(
+            row![
+                icon(Icon::Terminal, MUTED, 14),
+                caption(if state.demo_local {
+                    "本地终端（演示）"
+                } else {
+                    "当前终端（演示）"
+                })
+                .size(11),
+                icon(Icon::ChevronDown, MUTED, 12),
+            ]
+            .spacing(4)
+            .align_y(Center),
+        )
+        .style(quiet)
+        .padding([4, 5])
+        .on_press(Message::Menu(Menu::Target));
+        let buttons = row![
+            action("复制", Message::Copy, state.ready(), false),
+            action(
+                "填入终端",
+                Message::TerminalAction(false),
+                state.ready(),
+                false
+            ),
+            action(
+                "终端执行",
+                Message::TerminalAction(true),
+                state.ready(),
+                true
+            ),
+        ]
+        .spacing(5);
+        content = if narrow {
+            content.push(target).push(buttons)
+        } else {
+            content.push(row![target, Space::new().width(Fill), buttons].align_y(Center))
+        };
+        if state.menu == Some(Menu::Target) {
+            content = content.push(bar(row![
+                plain("当前终端", Message::Target(false)),
+                plain("本地终端", Message::Target(true)),
+            ]
+            .spacing(6)));
+        }
+    } else {
+        content = content.push(
+            container(
+                column![
+                    icon(Icon::Code, MUTED, 28),
+                    heading("没有选中的命令"),
+                    caption("选择左边的片段，或新建一条。").size(12),
+                ]
+                .align_x(Center)
+                .spacing(9),
+            )
+            .center_x(Fill)
+            .padding([54, 0]),
+        );
+    }
+    if let Some(notice) = state.notice {
+        content = content.push(caption(notice).size(12));
+    }
+    container(scrollable(content).height(Fill))
+        .padding(if narrow { 10 } else { 24 })
+        .height(Fill)
+        .width(Fill)
+        .into()
+}
+
+fn form_buttons<'a>() -> Element<'a, Message> {
+    row![
+        action("保存", Message::Save, true, true),
+        plain("取消", Message::Dismiss)
+    ]
+    .spacing(7)
+    .into()
+}
+
+fn field<'a>(
+    label: &str,
+    value: &str,
+    on_input: impl Fn(String) -> Message + 'a,
+) -> text_input::TextInput<'a, Message> {
+    ui_input(label, value)
+        .width(Fill)
+        .padding([7, 9])
+        .size(12)
+        .style(style::input)
+        .on_input(on_input)
+}
+
+fn blue_button(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = style::primary(theme, status);
+    if status != button::Status::Disabled {
+        style.background = Some(
+            (if status == button::Status::Active {
+                color!(0x0074dd)
+            } else {
+                color!(0x0067c6)
+            })
+            .into(),
+        );
+    }
+    style
+}
+
+fn icon_button<'a>(
+    symbol: Icon,
+    label: &'a str,
+    msg: Message,
+    tone: UiColor,
+) -> Element<'a, Message> {
+    tooltip(
+        button(icon(symbol, tone, 15))
+            .padding(4)
+            .style(quiet)
+            .on_press(msg),
+        container(caption(label).size(11))
+            .padding(5)
+            .style(|t| surface(t, FIELD, 5)),
+        tooltip::Position::Bottom,
+    )
+    .into()
+}
+
+fn action<'a>(label: &'a str, msg: Message, enabled: bool, accent: bool) -> Element<'a, Message> {
+    button(ui_text(label).size(12))
+        .padding([6, 8])
+        .style(if accent { blue_button } else { secondary })
+        .on_press_maybe(enabled.then_some(msg))
+        .into()
+}
+
+fn plain<'a>(label: &'a str, msg: Message) -> Element<'a, Message> {
+    action(label, msg, true, false)
+}
+
+fn bar<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content)
+        .width(Fill)
+        .padding(5)
+        .style(|t| surface(t, PREVIEW, 6))
+        .into()
+}
+
+fn truncate(value: &str, max: usize) -> String {
+    let mut chars = value.chars();
+    let mut result: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        result.push('…');
+    }
+    result
+}
+
+trait OptionalRow<'a> {
+    fn push_optional(self, child: Option<impl Into<Element<'a, Message>>>) -> Self;
+}
+
+impl<'a> OptionalRow<'a> for iced::widget::Row<'a, Message> {
+    fn push_optional(self, child: Option<impl Into<Element<'a, Message>>>) -> Self {
+        if let Some(child) = child {
+            self.push(child)
+        } else {
+            self
+        }
+    }
+}

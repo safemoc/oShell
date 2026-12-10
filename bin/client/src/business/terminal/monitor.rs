@@ -11,8 +11,8 @@ use iced::{
 use super::Message;
 use crate::{
     style::{
-        ACCENT, BORDER, MUTED, RED, SUCCESS, TERMINAL_MONITOR_PANEL, TERMINAL_PANEL, UiColor,
-        caption, heading, quiet, selected, surface, ui_text,
+        ACCENT, BORDER, LARGE_PANEL, MUTED, RED, SUCCESS, TERMINAL_MONITOR_PANEL, UiColor, caption,
+        heading, quiet, selected, surface, ui_text,
     },
     system::terminal::metrics::{Cpu, Sample, Target, collect},
 };
@@ -336,7 +336,7 @@ impl Monitor {
         .padding(9)
         .width(304)
         .height(Fill)
-        .style(|theme| surface(theme, TERMINAL_PANEL, 12))
+        .style(|theme| surface(theme, LARGE_PANEL, 12))
         .into()
     }
 

@@ -18,7 +18,7 @@ pub(crate) struct UiColor {
 }
 
 impl UiColor {
-    const fn new(dark: Color, light: Color) -> Self {
+    pub(crate) const fn new(dark: Color, light: Color) -> Self {
         Self { dark, light }
     }
 
@@ -45,9 +45,10 @@ impl From<Color> for UiColor {
 
 pub(crate) const CANVAS: UiColor = UiColor::new(color!(0x222326), color!(0xffffff));
 pub(crate) const SIDEBAR: UiColor = UiColor::new(color!(0x25262a), color!(0xf0f1f4));
-pub(crate) const HOSTS_PANEL: UiColor = UiColor::new(color!(0x1c1d21), color!(0xf0f1f4));
-pub(crate) const TERMINAL_CANVAS: UiColor = UiColor::new(color!(0x1b1e24), color!(0xf4f6f9));
-pub(crate) const TERMINAL_PANEL: UiColor = UiColor::new(color!(0x1e1f22), color!(0xffffff));
+const LARGE_PANEL_DARK: Color = color!(0x1c1d21);
+pub(crate) const HOSTS_PANEL: UiColor = UiColor::new(LARGE_PANEL_DARK, color!(0xf0f1f4));
+pub(crate) const TERMINAL_CANVAS: UiColor = UiColor::new(LARGE_PANEL_DARK, color!(0xf4f6f9));
+pub(crate) const LARGE_PANEL: UiColor = UiColor::new(LARGE_PANEL_DARK, color!(0xffffff));
 pub(crate) const TERMINAL_MONITOR_PANEL: UiColor = UiColor::new(color!(0x222326), color!(0xf8f9fb));
 pub(crate) const PANEL: UiColor = UiColor::new(color!(0x2b2d30), color!(0xf8f9fb));
 pub(crate) const FIELD: UiColor = UiColor::new(color!(0x303237), color!(0xffffff));

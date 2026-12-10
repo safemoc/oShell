@@ -19,9 +19,10 @@ use super::{
 use crate::{
     config,
     style::{
-        ACCENT, ACCENT_SURFACE, BORDER, CANVAS, FIELD, GOLD, Icon, MUTED, ON_PRIMARY, PANEL, RED,
-        SCRIM, SIDEBAR, SUCCESS, TEXT, UiColor, caption, card, heading, icon, input, line_height,
-        primary, quiet, secondary, section_heading, selected, surface, ui_input, ui_text,
+        ACCENT, ACCENT_SURFACE, BORDER, FIELD, GOLD, Icon, LARGE_PANEL, MUTED, ON_PRIMARY, PANEL,
+        RED, SCRIM, SIDEBAR, SUCCESS, TEXT, UiColor, caption, card, heading, icon, input,
+        line_height, primary, quiet, secondary, section_heading, selected, surface, ui_input,
+        ui_text,
     },
     system::{credentials::Secret, ssh::Auth},
 };
@@ -465,7 +466,7 @@ impl Library {
                 .center_x(Fill)
                 .height(255)
                 .align_y(iced::Center)
-                .style(|theme| card(theme, CANVAS, 12)),
+                .style(|theme| card(theme, LARGE_PANEL, 12)),
             );
         } else {
             if self.display == HostDisplay::List {
