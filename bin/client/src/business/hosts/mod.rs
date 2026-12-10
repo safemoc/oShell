@@ -16,7 +16,7 @@ use model::{Draft, host_address, valid_key_path, valid_name};
 use crate::style::sidebar_animation;
 use crate::system::{
     credentials::{self, Secret, Source},
-    ssh::{Auth, ConnectionResult, Endpoint},
+    ssh::{Auth, ConnectionResult, Endpoint, validate_hop, validate_jump_destination},
     storage::hosts::{Group, Host, Inventory, SavedCredential, Status, StatusProbe, Store},
 };
 use uuid::Uuid;
@@ -260,6 +260,9 @@ enum Event {
     ClearFilters,
     OpenHost(Option<i64>),
     SelectEditorTab(EditorTab),
+    AddHop(i64),
+    RemoveHop(usize),
+    MoveHop(usize, bool),
     ToggleEditorTags,
     EditHostTags,
     SearchHostTags(String),
@@ -316,6 +319,7 @@ enum Event {
 
 pub(crate) struct Request {
     pub(crate) endpoint: Endpoint,
+    pub(crate) hops: Vec<Endpoint>,
     pub(crate) title: String,
     pub(crate) test: bool,
     pub(crate) credential: Source,
@@ -746,20 +750,8 @@ impl Library {
                 if matches!(self.dialog, Some(Dialog::HostContext(..))) {
                     self.dialog = None;
                 }
-                if let Some(host) = self.host(id).cloned()
-                    && let Some(saved) =
-                        self.start_attempt(id, &host.endpoint, host.credential_id.as_deref())
-                {
-                    return Effect::Connect(Box::new(Request {
-                        endpoint: host.endpoint,
-                        title: host.name,
-                        test: false,
-                        credential: host.credential_id.map_or(Source::Prompt, Source::Saved),
-                        target: Target {
-                            saved: Some(saved),
-                            draft: None,
-                        },
-                    }));
+                if let Some(request) = self.mcp_connect(id) {
+                    return Effect::Connect(request);
                 }
             }
             Event::Test => {
@@ -1025,6 +1017,18 @@ impl Library {
             return None;
         }
         let endpoint = editor.endpoint()?;
+        let hops = match resolve_hops(
+            &self.inventory,
+            editor.draft.id,
+            &endpoint,
+            &editor.draft.jump_ids,
+        ) {
+            Ok(hops) => hops,
+            Err(reason) => {
+                editor.error = Some(reason.into());
+                return None;
+            }
+        };
         self.next_test += 1;
         let token = self.next_test;
         editor.pending = Some(token);
@@ -1034,9 +1038,10 @@ impl Library {
             && !editor.draft.password.expose().is_empty())
         .then(|| editor.draft.password.clone());
         let reuse = supplied.is_none() && !editor.draft.clear_password;
+        let editor_hops = editor.draft.jump_ids.clone();
         let matching = id
             .and_then(|id| self.host(id))
-            .filter(|host| host.endpoint == endpoint && reuse);
+            .filter(|host| host.endpoint == endpoint && host.jump_ids == editor_hops && reuse);
         let saved_credential = matching.and_then(|host| host.credential_id.clone());
         let saved = matching
             .map(|host| host.id)
@@ -1049,6 +1054,7 @@ impl Library {
         Some(Request {
             title: format!("测试 · {}", endpoint.address),
             endpoint,
+            hops,
             test: true,
             credential,
             target: Target {
@@ -1154,6 +1160,15 @@ impl Library {
         let Some(endpoint) = editor.endpoint() else {
             return Task::none();
         };
+        if let Err(reason) = resolve_hops(
+            &self.inventory,
+            editor.draft.id,
+            &endpoint,
+            &editor.draft.jump_ids,
+        ) {
+            editor.error = Some(reason.into());
+            return Task::none();
+        }
         let status = editor
             .result
             .as_ref()
@@ -1193,23 +1208,39 @@ impl Library {
             .collect()
     }
 
-    pub(crate) fn mcp_endpoint(&self, id: i64) -> Option<&Endpoint> {
-        self.host(id).map(|host| &host.endpoint)
+    pub(crate) fn mcp_target(&self, id: i64) -> Option<(&Endpoint, Vec<Endpoint>)> {
+        let host = self.host(id)?;
+        let hops = resolve_hops(&self.inventory, Some(id), &host.endpoint, &host.jump_ids).ok()?;
+        Some((&host.endpoint, hops))
     }
 
     pub(crate) fn mcp_review(&self, id: i64) -> Option<String> {
         let host = self.host(id)?;
-        Some(format!(
-            "{} · [{}]:{}",
-            host.name, host.endpoint.address, host.endpoint.port
-        ))
+        let hops = resolve_hops(&self.inventory, Some(id), &host.endpoint, &host.jump_ids).ok()?;
+        let mut route: Vec<String> = hops
+            .iter()
+            .map(|hop| format!("[{}]:{}", hop.address, hop.port))
+            .collect();
+        route.push(format!(
+            "[{}]:{}",
+            host.endpoint.address, host.endpoint.port
+        ));
+        Some(format!("{} · {}", host.name, route.join(" → ")))
     }
 
     pub(crate) fn mcp_connect(&mut self, id: i64) -> Option<Box<Request>> {
         let host = self.host(id)?.clone();
+        let hops = match resolve_hops(&self.inventory, Some(id), &host.endpoint, &host.jump_ids) {
+            Ok(hops) => hops,
+            Err(reason) => {
+                self.error = Some(reason.into());
+                return None;
+            }
+        };
         let saved = self.start_attempt(id, &host.endpoint, host.credential_id.as_deref())?;
         Some(Box::new(Request {
             endpoint: host.endpoint,
+            hops,
             title: host.name,
             test: false,
             credential: host.credential_id.map_or(Source::Prompt, Source::Saved),
@@ -1310,6 +1341,46 @@ fn commit_host(
     }
 }
 
+fn resolve_hops(
+    inventory: &Inventory,
+    target_id: Option<i64>,
+    target: &Endpoint,
+    ids: &[i64],
+) -> Result<Vec<Endpoint>, &'static str> {
+    if ids.len() > 6 {
+        return Err("最多支持六台跳板。");
+    }
+    if !ids.is_empty() && !validate_jump_destination(target) {
+        return Err("跳板链路目标需使用不带区域后缀的 IP 或域名，以及普通 SSH 用户名。");
+    }
+    let socket = |ep: &Endpoint| {
+        (
+            ep.address
+                .parse::<std::net::IpAddr>()
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|_| ep.address.trim_end_matches('.').to_ascii_lowercase()),
+            ep.port,
+        )
+    };
+    let mut seen = HashSet::from([socket(target)]);
+    let mut hops = Vec::new();
+    for id in ids {
+        let hop = inventory
+            .hosts
+            .iter()
+            .find(|host| host.id == *id)
+            .ok_or("保存的跳板已不可用，请重新配置。")?;
+        if Some(*id) == target_id || !seen.insert(socket(&hop.endpoint)) {
+            return Err("连接链路不能重复使用目标或同一跳板。");
+        }
+        if !hop.jump_ids.is_empty() || !validate_hop(&hop.endpoint) {
+            return Err("请使用未配置跳板的主机作为中转，且采用默认密钥、私钥文件或 SSH Agent。");
+        }
+        hops.push(hop.endpoint.clone());
+    }
+    Ok(hops)
+}
+
 impl Editor {
     fn endpoint(&mut self) -> Option<Endpoint> {
         match self.draft.endpoint() {
@@ -1345,6 +1416,29 @@ impl Editor {
     fn update(&mut self, event: Event) {
         self.error = None;
         match event {
+            Event::AddHop(id)
+                if self.draft.jump_ids.len() < 6
+                    && self.draft.id != Some(id)
+                    && !self.draft.jump_ids.contains(&id) =>
+            {
+                self.draft.jump_ids.push(id);
+                self.result = None;
+            }
+            Event::RemoveHop(index) if index < self.draft.jump_ids.len() => {
+                self.draft.jump_ids.remove(index);
+                self.result = None;
+            }
+            Event::MoveHop(index, down) if index < self.draft.jump_ids.len() => {
+                let other = if down {
+                    index.checked_add(1)
+                } else {
+                    index.checked_sub(1)
+                };
+                if let Some(other) = other.filter(|n| *n < self.draft.jump_ids.len()) {
+                    self.draft.jump_ids.swap(index, other);
+                    self.result = None;
+                }
+            }
             Event::EditField(field, value) => match field {
                 Field::Name => self.draft.name = value,
                 Field::Address => self.draft.address = value,

@@ -119,6 +119,7 @@ pub(super) struct Draft {
     pub(super) notes: String,
     pub(super) tags: Vec<String>,
     pub(super) new_tag: String,
+    pub(super) jump_ids: Vec<i64>,
     pub(super) auth: Auth,
     pub(super) key_path: String,
     pub(super) command: String,
@@ -138,6 +139,7 @@ impl Draft {
             notes: String::new(),
             tags: tag.into_iter().map(str::to_owned).collect(),
             new_tag: String::new(),
+            jump_ids: Vec::new(),
             auth: Auth::Password,
             key_path: String::new(),
             command: String::new(),
@@ -155,6 +157,7 @@ impl Draft {
             user: host.endpoint.user.clone(),
             notes: host.notes.clone(),
             tags: host.tags.clone(),
+            jump_ids: host.jump_ids.clone(),
             auth: host.endpoint.auth,
             key_path: host.endpoint.key_path.clone(),
             ..Self::new(host.group.clone(), None)
@@ -168,6 +171,7 @@ impl Draft {
             group_id: self.group.id,
             notes: &self.notes,
             tags: &self.tags,
+            jump_ids: &self.jump_ids,
             clear_password: self.clear_password,
         }
     }

@@ -277,10 +277,9 @@ impl Desktop {
                 host,
                 check,
             } => {
-                let target = self
-                    .hosts
-                    .mcp_endpoint(host)
-                    .and_then(|endpoint| self.terminals.diagnostic_target(host, endpoint));
+                let target = self.hosts.mcp_target(host).and_then(|(endpoint, hops)| {
+                    self.terminals.diagnostic_target(host, endpoint, &hops)
+                });
                 let Some(target) = target else {
                     self.mcp.finish(
                         request,

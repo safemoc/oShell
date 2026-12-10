@@ -1,6 +1,9 @@
 mod askpass;
 
-use std::{fs, io};
+use std::{
+    fs,
+    io::{self, Write},
+};
 
 use iced_term::Terminal;
 use tempfile::{Builder, TempDir, TempPath};
@@ -48,6 +51,7 @@ pub(crate) enum ConnectionResult {
 pub(crate) struct SshSession {
     trace: TempPath,
     control: Option<TempDir>,
+    _jump_config: Option<TempPath>,
     bridge: Option<Bridge>,
     pub(crate) pending: bool,
 }
@@ -56,6 +60,7 @@ impl SshSession {
     pub(crate) fn open(
         id: u64,
         endpoint: &Endpoint,
+        hops: &[Endpoint],
         test: bool,
         credential: Source,
     ) -> io::Result<(Terminal, Self)> {
@@ -68,6 +73,13 @@ impl SshSession {
             .then(|| Builder::new().prefix("os-mux-").tempdir().ok())
             .flatten()
             .filter(|dir| dir.path().join("s").as_os_str().len() <= 75);
+        if !hops.is_empty() && !validate_jump_destination(endpoint) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "跳板链路目标地址或账户无效",
+            ));
+        }
+        let jump = jump_profile(hops)?;
         let mut args = vec![
             "-v".into(),
             "-o".into(),
@@ -88,6 +100,14 @@ impl SshSession {
             "-p".into(),
             endpoint.port.to_string(),
         ];
+        if let Some((config, aliases)) = &jump {
+            args.extend([
+                "-F".into(),
+                config.to_string_lossy().into_owned(),
+                "-J".into(),
+                aliases.clone(),
+            ]);
+        }
         if control.is_some() {
             args.extend([
                 "-o".into(),
@@ -136,6 +156,7 @@ impl SshSession {
             Self {
                 trace,
                 control,
+                _jump_config: jump.map(|(path, _)| path),
                 bridge: Some(bridge),
                 pending: true,
             },
@@ -188,6 +209,80 @@ impl SshSession {
     }
 }
 
+pub(crate) fn validate_jump_destination(endpoint: &Endpoint) -> bool {
+    let basic = |value: &str, punctuation: &[u8]| {
+        !value.starts_with('-')
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || punctuation.contains(&b))
+    };
+    !endpoint.address.is_empty()
+        && basic(&endpoint.address, b".-_:")
+        && basic(&endpoint.user, b".-_")
+        && endpoint.port != 0
+}
+
+fn config_key_path(endpoint: &Endpoint) -> String {
+    if cfg!(windows) {
+        endpoint.key_path.replace('\\', "/")
+    } else {
+        endpoint.key_path.clone()
+    }
+}
+
+pub(crate) fn validate_hop(endpoint: &Endpoint) -> bool {
+    matches!(
+        endpoint.auth,
+        Auth::Default | Auth::Agent | Auth::IdentityFile
+    ) && validate_jump_destination(endpoint)
+        && (endpoint.auth != Auth::IdentityFile
+            || (!endpoint.key_path.is_empty()
+                && !config_key_path(endpoint)
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '"' | '\\' | '$' | '%'))))
+}
+
+fn jump_profile(hops: &[Endpoint]) -> io::Result<Option<(TempPath, String)>> {
+    if hops.is_empty() {
+        return Ok(None);
+    }
+    let mut config = Builder::new().prefix("oshell-jump-").tempfile()?;
+    let mut aliases = Vec::new();
+    for (i, endpoint) in hops.iter().enumerate() {
+        if i >= 6 || !validate_hop(endpoint) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "跳板地址、账户或认证方式无效",
+            ));
+        }
+        let alias = format!("oshell-hop-{i}");
+        aliases.push(alias.clone());
+        writeln!(
+            config,
+            "Host {alias}\n  HostName {}\n  Port {}",
+            endpoint.address, endpoint.port
+        )?;
+        writeln!(
+            config,
+            "  BatchMode yes\n  StrictHostKeyChecking yes\n  ForwardAgent no\n  PreferredAuthentications publickey\n  ConnectTimeout 10"
+        )?;
+        if !endpoint.user.is_empty() {
+            writeln!(config, "  User {}", endpoint.user)?;
+        }
+        match endpoint.auth {
+            Auth::Agent => writeln!(config, "  IdentityFile none\n  IdentitiesOnly no")?,
+            Auth::IdentityFile => writeln!(
+                config,
+                "  IdentityFile \"{}\"\n  IdentitiesOnly yes",
+                config_key_path(endpoint)
+            )?,
+            _ => {}
+        }
+    }
+    config.flush()?;
+    Ok(Some((config.into_temp_path(), aliases.join(","))))
+}
+
 fn authenticated_line(line: &str) -> bool {
     // Both messages are emitted only after SSH2_MSG_USERAUTH_SUCCESS.
     (line.starts_with("Authenticated to ") && line.contains(" using \"") && line.ends_with("\"."))
@@ -196,7 +291,38 @@ fn authenticated_line(line: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::authenticated_line;
+    use super::{Auth, Endpoint, authenticated_line, jump_profile, validate_hop};
+
+    #[test]
+    fn config_preserves_order_and_does_not_offer_password_or_unverified_hops() {
+        let mut hop = Endpoint {
+            address: "hop-alpha.example".into(),
+            port: 2222,
+            user: "jump".into(),
+            auth: Auth::Agent,
+            key_path: String::new(),
+        };
+        let second = Endpoint {
+            address: "::1".into(),
+            auth: Auth::IdentityFile,
+            key_path: "~/.ssh/work key".into(),
+            ..hop.clone()
+        };
+        let (profile, aliases) = jump_profile(&[hop.clone(), second]).unwrap().unwrap();
+        assert_eq!(aliases, "oshell-hop-0,oshell-hop-1");
+        let rules = std::fs::read_to_string(&profile).unwrap();
+        assert_eq!(rules.matches("StrictHostKeyChecking yes").count(), 2);
+        assert_eq!(rules.matches("BatchMode yes").count(), 2);
+        assert!(rules.contains("Host oshell-hop-1\n  HostName ::1"));
+        assert!(rules.contains("IdentityFile \"~/.ssh/work key\""));
+        hop.auth = Auth::Password;
+        assert!(!validate_hop(&hop));
+        assert!(jump_profile(&[hop.clone()]).is_err());
+        hop.auth = Auth::Agent;
+        hop.address = "host\nMatch all".into();
+        assert!(jump_profile(&[hop]).is_err());
+        assert!(jump_profile(&[]).unwrap().is_none());
+    }
 
     #[test]
     fn recognizes_authentication_success_from_openssh_8_and_9() {

@@ -252,7 +252,13 @@ impl Terminals {
         hosts: &mut Library,
     ) -> Navigation {
         let credential = std::mem::take(&mut request.credential);
-        match SshSession::open(self.next_id, &request.endpoint, request.test, credential) {
+        match SshSession::open(
+            self.next_id,
+            &request.endpoint,
+            &request.hops,
+            request.test,
+            credential,
+        ) {
             Ok((terminal, ssh)) => {
                 let id =
                     self.add_terminal(terminal, request.title.clone(), Some((request, ssh)), light);
@@ -382,6 +388,7 @@ impl Terminals {
         &self,
         host: i64,
         endpoint: &crate::system::ssh::Endpoint,
+        hops: &[crate::system::ssh::Endpoint],
     ) -> Option<Target> {
         self.sessions.iter().rev().find_map(|session| {
             let (request, ssh) = session.ssh.as_ref()?;
@@ -389,6 +396,7 @@ impl Terminals {
                 || ssh.pending
                 || request.saved_host() != Some(host)
                 || &request.endpoint != endpoint
+                || request.hops != hops
             {
                 return None;
             }
