@@ -3,6 +3,7 @@ use std::{env, fs, io, path::PathBuf, time::Duration};
 use rusqlite::Connection;
 
 pub(crate) mod hosts;
+pub(crate) mod sql_workspace;
 
 fn open(filename: &str) -> Result<Connection, Box<dyn std::error::Error>> {
     let base = if cfg!(windows) {

@@ -1,7 +1,581 @@
-//! SQL 管理模块入口。管理外部数据源、SQL 编辑和查询结果。
+//! Native SQL workspace. Connections and statement results are owned by the database layer.
+mod view;
 
-use iced::{Element, Fill, widget::Space};
+use crate::system::{
+    credentials::Secret,
+    database::{self, Engine, Options, QueryResult, Session},
+    storage::sql_workspace::{self as storage, History, Kind, Profile},
+};
+use iced::{Element, Task, widget::text_editor};
+use std::{
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
-pub(crate) fn view<Message: 'static>() -> Element<'static, Message> {
-    Space::new().width(Fill).height(Fill).into()
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Field {
+    Name,
+    Host,
+    Port,
+    Database,
+    User,
+    File,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Message {
+    Load,
+    Profiles(Result<Vec<Profile>, String>),
+    HistoryLoaded(String, Result<Vec<History>, String>),
+    New,
+    EditProfile,
+    Cancel,
+    Pick(String),
+    Kind(Kind),
+    EditField(Field, String),
+    ReadOnly(bool),
+    Loopback(bool),
+    Save,
+    Saved(Profile, Result<(), String>),
+    Password(Secret),
+    Connect,
+    Connected(String, Result<Session, String>),
+    Disconnect,
+    Sql(text_editor::Action),
+    Execute,
+    Executed(
+        String,
+        Result<QueryResult, String>,
+        Result<Vec<History>, String>,
+    ),
+    ShowHistory(bool),
+    Restore(usize),
+    RequestClear,
+    Clear,
+    Cleared(String, Result<(), String>),
+}
+
+#[derive(Clone)]
+struct Edit {
+    profile: Profile,
+    port: String,
+}
+
+impl Edit {
+    fn new() -> Self {
+        Self {
+            profile: Profile {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: String::new(),
+                kind: Kind::Pg,
+                host: "localhost".into(),
+                port: 5432,
+                db: String::new(),
+                user: String::new(),
+                file: String::new(),
+                loopback: false,
+                read_only: true,
+            },
+            port: "5432".into(),
+        }
+    }
+
+    fn normalized(&self) -> Result<Profile, &'static str> {
+        let mut item = self.profile.clone();
+        item.name = item.name.trim().to_owned();
+        if item.name.is_empty() {
+            return Err("请填写连接名称。");
+        }
+        match item.kind {
+            Kind::Sqlite => {
+                item.file = item.file.trim().to_owned();
+                if item.file.is_empty() {
+                    return Err("请输入现有 SQLite 文件的完整路径。");
+                }
+                if !std::path::Path::new(&item.file).is_absolute() {
+                    return Err("SQLite 请使用完整路径，例如 /home/user/data.sqlite。");
+                }
+                item.host.clear();
+                item.db.clear();
+                item.user.clear();
+                item.loopback = false;
+            }
+            _ => {
+                item.host = item.host.trim().to_owned();
+                item.db = item.db.trim().to_owned();
+                item.user = item.user.trim().to_owned();
+                item.port = self
+                    .port
+                    .trim()
+                    .parse()
+                    .ok()
+                    .filter(|port| *port > 0)
+                    .ok_or("端口必须是 1–65535。")?;
+                if item.host.is_empty() || item.db.is_empty() || item.user.is_empty() {
+                    return Err("请填写主机、数据库和用户名。");
+                }
+                if item.loopback
+                    && !(["127.0.0.1", "::1", "localhost"].contains(&item.host.as_str()))
+                {
+                    return Err("只有本机回环地址才能关闭 TLS。");
+                }
+                item.file.clear();
+            }
+        }
+        Ok(item)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Workspace {
+    profiles: Vec<Profile>,
+    selected: Option<String>,
+    edit: Option<Edit>,
+    session: Option<Session>,
+    password: Secret,
+    editor: text_editor::Content,
+    result: Option<QueryResult>,
+    log: Vec<History>,
+    show_history: bool,
+    confirm_clear: bool,
+    busy: Option<&'static str>,
+    status: Option<String>,
+    warning: bool,
+    loaded: bool,
+}
+
+impl Workspace {
+    pub(crate) fn enter(&mut self) -> Task<Message> {
+        self.update(Message::Load)
+    }
+
+    pub(crate) fn dismiss(&mut self) {
+        if self.busy.is_none() {
+            self.edit = None;
+            self.confirm_clear = false;
+        }
+    }
+
+    fn current(&self) -> Option<&Profile> {
+        self.profiles
+            .iter()
+            .find(|p| self.selected.as_deref() == Some(&p.id))
+    }
+
+    fn select(&mut self, id: String) -> Task<Message> {
+        if self.selected.as_ref() != Some(&id) {
+            self.session = None;
+            self.password = Secret::default();
+            self.result = None;
+            self.log.clear();
+            self.confirm_clear = false;
+            self.editor = text_editor::Content::new();
+            self.selected = Some(id.clone());
+        }
+        Task::perform(
+            async move {
+                let query_id = id.clone();
+                let history = local(move || storage::history(&query_id)).await;
+                (id, history)
+            },
+            |(id, result)| Message::HistoryLoaded(id, result),
+        )
+    }
+
+    fn err(&mut self, error: impl Into<String>) {
+        self.warning = true;
+        self.status = Some(error.into());
+    }
+    fn info(&mut self, message: impl Into<String>) {
+        self.warning = false;
+        self.status = Some(message.into());
+    }
+
+    pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Load if !self.loaded && self.busy.is_none() => {
+                self.busy = Some("加载连接");
+                return Task::perform(local(storage::profiles), Message::Profiles);
+            }
+            Message::Profiles(result) => {
+                self.busy = None;
+                self.loaded = true;
+                match result {
+                    Ok(list) => {
+                        self.profiles = list;
+                        if let Some(profile) = self.profiles.first() {
+                            return self.select(profile.id.clone());
+                        }
+                    }
+                    Err(error) => self.err(error),
+                }
+            }
+            Message::HistoryLoaded(id, result) if self.selected.as_ref() == Some(&id) => {
+                match result {
+                    Ok(items) => self.log = items,
+                    Err(error) => self.err(error),
+                }
+            }
+            Message::New if self.busy.is_none() => {
+                self.edit = Some(Edit::new());
+                self.status = None;
+            }
+            Message::EditProfile if self.busy.is_none() => {
+                self.edit = self.current().map(|p| Edit {
+                    profile: p.clone(),
+                    port: p.port.to_string(),
+                });
+                self.status = None;
+            }
+            Message::Cancel => {
+                self.dismiss();
+                self.status = None;
+            }
+            Message::Pick(id)
+                if self.busy.is_none() && self.profiles.iter().any(|p| p.id == id) =>
+            {
+                self.edit = None;
+                self.status = None;
+                return self.select(id);
+            }
+            Message::Kind(kind) => {
+                if let Some(edit) = &mut self.edit {
+                    if edit.profile.kind != kind {
+                        edit.profile.kind = kind;
+                        edit.port = match kind {
+                            Kind::Pg => "5432",
+                            Kind::MySql => "3306",
+                            Kind::Sqlite => "",
+                        }
+                        .into();
+                    }
+                }
+            }
+            Message::EditField(field, value) if value.len() <= 4096 => {
+                if let Some(edit) = &mut self.edit {
+                    match field {
+                        Field::Name => edit.profile.name = value,
+                        Field::Host => edit.profile.host = value,
+                        Field::Port => edit.port = value,
+                        Field::Database => edit.profile.db = value,
+                        Field::User => edit.profile.user = value,
+                        Field::File => edit.profile.file = value,
+                    }
+                }
+            }
+            Message::ReadOnly(value) => {
+                if let Some(edit) = &mut self.edit {
+                    edit.profile.read_only = value;
+                }
+            }
+            Message::Loopback(value) => {
+                if let Some(edit) = &mut self.edit {
+                    edit.profile.loopback = value;
+                }
+            }
+            Message::Save if self.busy.is_none() => {
+                if let Some(edit) = &self.edit {
+                    match edit.normalized() {
+                        Ok(profile) => {
+                            self.busy = Some("保存配置");
+                            return Task::perform(
+                                async move {
+                                    let saving = profile.clone();
+                                    let result = local(move || storage::save(&saving)).await;
+                                    (profile, result)
+                                },
+                                |(profile, result)| Message::Saved(profile, result),
+                            );
+                        }
+                        Err(reason) => self.err(reason),
+                    }
+                }
+            }
+            Message::Saved(profile, result) => {
+                self.busy = None;
+                match result {
+                    Ok(()) => {
+                        self.edit = None;
+                        self.session = None;
+                        self.password = Secret::default();
+                        self.result = None;
+                        if let Some(p) = self.profiles.iter_mut().find(|p| p.id == profile.id) {
+                            *p = profile.clone();
+                        } else {
+                            self.profiles.insert(0, profile.clone());
+                        }
+                        self.info("连接配置已保存，尚未连接。");
+                        return self.select(profile.id);
+                    }
+                    Err(reason) => self.err(reason),
+                }
+            }
+            Message::Password(secret) if self.busy.is_none() && self.session.is_none() => {
+                self.password = secret
+            }
+            Message::Connect if self.busy.is_none() && self.session.is_none() => {
+                if let Some(profile) = self.current().cloned() {
+                    let options = Options {
+                        engine: match profile.kind {
+                            Kind::Pg => Engine::Postgres,
+                            Kind::MySql => Engine::MySql,
+                            Kind::Sqlite => Engine::Sqlite,
+                        },
+                        host: profile.host,
+                        port: profile.port,
+                        database: profile.db,
+                        user: profile.user,
+                        password: std::mem::take(&mut self.password),
+                        sqlite_path: PathBuf::from(profile.file),
+                        allow_insecure_loopback: profile.loopback,
+                        read_only: profile.read_only,
+                    };
+                    self.busy = Some("连接数据库");
+                    self.status = None;
+                    self.result = None;
+                    return Task::perform(
+                        async move { (profile.id, database::connect(options).await) },
+                        |(id, result)| Message::Connected(id, result),
+                    );
+                }
+            }
+            Message::Connected(id, result) if self.selected.as_ref() == Some(&id) => {
+                self.busy = None;
+                match result {
+                    Ok(session) => {
+                        self.session = Some(session);
+                        self.info("已连接数据库。");
+                    }
+                    Err(reason) => self.err(reason),
+                }
+            }
+            Message::Disconnect if self.busy.is_none() => {
+                self.session = None;
+                self.password = Secret::default();
+                self.info("已断开连接。");
+            }
+            Message::Sql(action) => self.editor.perform(action),
+            Message::Execute if self.busy.is_none() => {
+                let query = self.editor.text().trim().to_owned();
+                if query.is_empty() {
+                    self.err("请输入一条 SQL。");
+                    return Task::none();
+                }
+                if query.len() > 128 * 1024 {
+                    self.err("SQL 超出 128 KB 上限。");
+                    return Task::none();
+                }
+                if let (Some(session), Some(id)) = (self.session.clone(), self.selected.clone()) {
+                    self.busy = Some("执行 SQL");
+                    self.status = None;
+                    self.result = None;
+                    self.show_history = false;
+                    return Task::perform(
+                        async move {
+                            let result = session.execute(query.clone()).await;
+                            let profile = id.clone();
+                            let ok = result.is_ok();
+                            let history =
+                                local(move || storage::append(&profile, &query, ok)).await;
+                            (id, result, history)
+                        },
+                        |(id, result, history)| Message::Executed(id, result, history),
+                    );
+                }
+            }
+            Message::Executed(id, result, history) if self.selected.as_ref() == Some(&id) => {
+                self.busy = None;
+                match result {
+                    Ok(result) => {
+                        self.result = Some(result);
+                        self.info("SQL 执行完成。");
+                    }
+                    Err(reason) => {
+                        if reason.contains("连接已断开") {
+                            self.session = None;
+                        }
+                        self.err(reason);
+                    }
+                }
+                match history {
+                    Ok(items) => self.log = items,
+                    Err(reason) => {
+                        let previous = self.status.take().unwrap_or_default();
+                        self.err(format!("{previous} {reason}"));
+                    }
+                }
+            }
+            Message::ShowHistory(v) => {
+                self.show_history = v;
+                self.confirm_clear = false;
+            }
+            Message::Restore(index) => {
+                if let Some(entry) = self.log.get(index) {
+                    self.editor = text_editor::Content::with_text(&entry.sql);
+                    self.info("已加载到编辑器，未执行。");
+                }
+            }
+            Message::RequestClear => self.confirm_clear = true,
+            Message::Clear if self.confirm_clear && self.busy.is_none() => {
+                self.confirm_clear = false;
+                if let Some(id) = self.selected.clone() {
+                    self.busy = Some("清空历史");
+                    return Task::perform(
+                        async move {
+                            let profile = id.clone();
+                            (id, local(move || storage::clear(&profile)).await)
+                        },
+                        |(id, result)| Message::Cleared(id, result),
+                    );
+                }
+            }
+            Message::Cleared(id, result) if self.selected.as_ref() == Some(&id) => {
+                self.busy = None;
+                match result {
+                    Ok(()) => {
+                        self.log.clear();
+                        self.info("当前连接的 SQL 历史已清空。");
+                    }
+                    Err(reason) => self.err(reason),
+                }
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    pub(crate) fn view(&self) -> Element<'_, Message> {
+        view::render(self)
+    }
+}
+
+async fn local<T: Send + 'static>(
+    action: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(action)
+        .await
+        .unwrap_or_else(|_| Err("本地工作区操作未完成".into()))
+}
+
+fn age(time: u64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let delta = now.saturating_sub(time);
+    if delta < 60 {
+        "刚刚".into()
+    } else if delta < 3600 {
+        format!("{} 分钟前", delta / 60)
+    } else if delta < 86400 {
+        format!("{} 小时前", delta / 3600)
+    } else {
+        format!("{} 天前", delta / 86400)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_requires_complete_network_settings() {
+        let mut edit = Edit::new();
+        assert!(edit.profile.read_only);
+        assert!(edit.normalized().is_err());
+        edit.profile.name = " 测试 PG ".into();
+        edit.profile.db = "sandbox".into();
+        edit.profile.user = "tester".into();
+        assert_eq!(edit.normalized().unwrap().name, "测试 PG");
+        edit.port = "0".into();
+        assert!(edit.normalized().is_err());
+        edit.port = "5432".into();
+        edit.profile.loopback = true;
+        edit.profile.host = "example.invalid".into();
+        assert!(edit.normalized().is_err());
+    }
+
+    #[test]
+    fn restoring_history_never_executes_it() {
+        let mut ws = Workspace::default();
+        ws.log.push(History {
+            sql: "SELECT 42".into(),
+            ok: true,
+            timestamp: 0,
+        });
+        drop(ws.update(Message::Restore(0)));
+        assert_eq!(ws.editor.text().trim(), "SELECT 42");
+        assert!(ws.busy.is_none() && ws.result.is_none());
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod desktop_flow {
+    use super::*;
+    use futures_util::StreamExt;
+    use iced_runtime::{Action, task};
+
+    async fn settle(workspace: &mut Workspace, first: Task<Message>) {
+        let mut tasks = std::collections::VecDeque::from([first]);
+        while let Some(task) = tasks.pop_front() {
+            if let Some(mut stream) = task::into_stream(task) {
+                while let Some(action) = stream.next().await {
+                    if let Action::Output(msg) = action {
+                        tasks.push_back(workspace.update(msg));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires explicitly isolated XDG_DATA_HOME; run only with the documented fixture"]
+    fn create_connect_execute_and_reopen_history() {
+        let home = std::env::var_os("OSHELL_SQL_UI_TEST_ROOT").expect("isolated test root");
+        let root = std::path::PathBuf::from(home);
+        assert_eq!(
+            std::env::var_os("XDG_DATA_HOME").unwrap(),
+            root.join("data").into_os_string()
+        );
+        assert!(root.is_absolute() && root.starts_with("/tmp"));
+        let file = root.join("fixture.sqlite");
+        let db = rusqlite::Connection::open(&file).unwrap();
+        db.execute_batch(
+            "CREATE TABLE example(value TEXT); INSERT INTO example VALUES('verified');",
+        )
+        .unwrap();
+        drop(db);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let mut workspace = Workspace::default();
+            for message in [
+                Message::New,
+                Message::Kind(Kind::Sqlite),
+                Message::EditField(Field::Name, "Temporary SQLite".into()),
+                Message::EditField(Field::File, file.to_string_lossy().into_owned()),
+                Message::Save,
+                Message::Connect,
+            ] {
+                let task = workspace.update(message);
+                settle(&mut workspace, task).await;
+            }
+            assert!(workspace.session.is_some(), "{:?}", workspace.status);
+            workspace.editor = text_editor::Content::with_text("SELECT value FROM example");
+            let task = workspace.update(Message::Execute);
+            settle(&mut workspace, task).await;
+            assert_eq!(
+                workspace.result.as_ref().unwrap().rows,
+                vec![vec!["verified"]]
+            );
+            assert_eq!(workspace.log.len(), 1);
+            let mut reopened = Workspace::default();
+            let task = reopened.enter();
+            settle(&mut reopened, task).await;
+            assert!(reopened.session.is_none());
+            assert_eq!(reopened.log[0].sql, "SELECT value FROM example");
+            assert!(reopened.log[0].ok);
+        });
+    }
 }

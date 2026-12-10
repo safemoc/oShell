@@ -47,6 +47,7 @@ struct Desktop {
     commands: command_templates::Commands,
     notes: notes::Notes,
     assistant: ai::Assistant,
+    sql: sql::Workspace,
     mcp: mcp::Hub,
     mcp_panel: bool,
     ai_work_area: f32,
@@ -88,6 +89,7 @@ enum Message {
     Commands(command_templates::Message),
     Notes(notes::Message),
     Assistant(ai::Message),
+    Sql(sql::Message),
     Mcp(mcp::Message),
     ResizeAi(f32),
     ShowPage(Page),
@@ -112,6 +114,7 @@ impl Desktop {
             commands: command_templates::Commands::default(),
             notes: notes::Notes::default(),
             assistant: ai::Assistant::default(),
+            sql: sql::Workspace::default(),
             mcp: mcp::Hub::default(),
             mcp_panel: false,
             ai_work_area: 1100.0,
@@ -148,6 +151,9 @@ impl Desktop {
             Message::ShowPage(page) => {
                 self.page = page;
                 self.mcp_panel = false;
+                if page == Page::Sql {
+                    return self.sql.enter().map(Message::Sql);
+                }
                 if page == Page::Files {
                     return self.files.enter().map(Message::Files);
                 }
@@ -161,6 +167,7 @@ impl Desktop {
                 return self.assistant.update(message).map(Message::Assistant);
             }
             Message::Mcp(message) => return self.update_mcp(message),
+            Message::Sql(message) => return self.sql.update(message).map(Message::Sql),
             Message::ResizeAi(width) => self.ai_work_area = width,
             Message::Settings(message) => self.settings.update(message),
             Message::Window(action) => return action.run(),
@@ -208,6 +215,7 @@ impl Desktop {
             Message::Escape if self.page == Page::Hosts => self.hosts.dismiss(),
             Message::Escape if self.page == Page::CommandTemplates => self.commands.dismiss(),
             Message::Escape if self.page == Page::Notes => self.notes.dismiss(),
+            Message::Escape if self.page == Page::Sql => self.sql.dismiss(),
             Message::Escape if self.page == Page::Ai && self.mcp_panel => self.mcp_panel = false,
             Message::Escape if self.page == Page::Ai => self.assistant.dismiss(),
             Message::Escape if self.page == Page::Settings => {
@@ -425,7 +433,7 @@ impl Desktop {
                 .map(Message::Files),
             Page::CommandTemplates => self.commands.view().map(Message::Commands),
             Page::Notes => self.notes.view().map(Message::Notes),
-            Page::Sql => sql::view(),
+            Page::Sql => self.sql.view().map(Message::Sql),
             Page::Ai => self.ai_workspace(),
             Page::Plugins => plugins::view(),
             Page::Tasks => tasks::view(),
