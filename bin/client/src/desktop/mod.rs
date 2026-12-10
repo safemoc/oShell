@@ -128,6 +128,12 @@ impl Desktop {
                         );
                         self.navigate_terminal(navigation)
                     }
+                    hosts::Effect::OpenSyncSettings => {
+                        self.settings
+                            .update(settings::Message::Section(settings::Section::Sync));
+                        self.page = Page::Settings;
+                        Task::none()
+                    }
                 };
             }
             Message::ShowPage(page) => {

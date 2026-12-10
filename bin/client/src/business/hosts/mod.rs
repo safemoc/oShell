@@ -256,6 +256,7 @@ enum Event {
     OpenCategory(Category, Option<i64>),
     CloseDialog,
     OpenHostActions,
+    OpenSyncSettings,
     RefreshHostStatus,
     HostStatusesRefreshed(Vec<(i64, i64, Status)>),
     ProbeHostStatus(i64),
@@ -315,6 +316,7 @@ struct Target {
 pub(crate) enum Effect {
     Ui(Task<Message>),
     Connect(Box<Request>),
+    OpenSyncSettings,
 }
 
 impl Library {
@@ -490,6 +492,10 @@ impl Library {
             Event::ViewHostNotes(id) => self.dialog = Some(Dialog::HostNotes(id)),
             Event::CloseDialog => self.dismiss(),
             Event::OpenHostActions => return self.show_popup(Dialog::HostActions),
+            Event::OpenSyncSettings => {
+                self.dialog = None;
+                return Effect::OpenSyncSettings;
+            }
             Event::RefreshHostStatus => return Effect::Ui(self.refresh_host_status()),
             Event::ProbeHostStatus(id) => return Effect::Ui(self.probe_saved_host(id)),
             Event::HostStatusProbed((id, attempt, status)) => {
