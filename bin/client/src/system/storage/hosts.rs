@@ -288,6 +288,27 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn update_host_tags<'a>(
+        &mut self,
+        id: i64,
+        added: impl IntoIterator<Item = &'a str>,
+        removed: impl IntoIterator<Item = &'a str>,
+    ) -> Result<()> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for tag in removed {
+            tx.execute(
+                "DELETE FROM host_tags WHERE host_id=?1 AND tag_id=(SELECT id FROM tags WHERE name=?2)",
+                params![id, tag],
+            )?;
+        }
+        for tag in added {
+            attach_host_tag(&tx, id, tag)?;
+        }
+        tx.commit()
+    }
+
     pub(crate) fn save(
         &mut self,
         draft: HostUpdate<'_>,
@@ -354,14 +375,7 @@ impl Store {
             )?,
         };
         for tag in draft.tags {
-            tx.execute(
-                "INSERT INTO tags(name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
-                [tag],
-            )?;
-            tx.execute(
-                "INSERT INTO host_tags(host_id,tag_id) SELECT ?1,id FROM tags WHERE name=?2",
-                params![id, tag],
-            )?;
+            attach_host_tag(&tx, id, tag)?;
         }
         let removed = (old_credential.as_deref() != credential)
             .then_some(old_credential)
@@ -424,6 +438,19 @@ impl Store {
         }
         tx.commit()
     }
+}
+
+fn attach_host_tag(connection: &Connection, id: i64, tag: &str) -> Result<()> {
+    connection.execute(
+        "INSERT INTO tags(name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
+        [tag],
+    )?;
+    connection.execute(
+        "INSERT INTO host_tags(host_id,tag_id) SELECT ?1,id FROM tags WHERE name=?2
+         ON CONFLICT(host_id,tag_id) DO NOTHING",
+        params![id, tag],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

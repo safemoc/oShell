@@ -1,14 +1,20 @@
 use iced::{
     Fill, Length, Padding, Shrink,
-    widget::{Space, button, column, container, opaque, pick_list, row, scrollable, text},
+    widget::{
+        Space, button, column, container, mouse_area, opaque, pick_list, pin, responsive, row,
+        scrollable, stack, text,
+    },
 };
 
 use super::{
-    GROUP_COLORS, GroupChoice, View, control_icon, divider, dot, field, group_color, icon_button,
-    labeled, panel, panel_scroll, status_color,
+    GROUP_COLORS, GroupChoice, PAGE_INSET, View, control_icon, divider, dot, field, group_color,
+    icon_button, labeled, panel, panel_scroll, selection_checkbox, status_color,
 };
 use crate::{
-    business::hosts::{Category, CategoryManager, Dialog, Event, Group, Host, Library, Message},
+    business::hosts::{
+        Category, CategoryManager, Dialog, Event, Group, Host, Library, Message, TagEditor,
+        model::valid_name,
+    },
     style::{
         ACCENT, BORDER, FIELD, Icon, MUTED, ON_PRIMARY, PANEL, RED, SCRIM, SIDEBAR, TEXT, UiColor,
         caption, card, heading, icon, input, line_height, primary, quiet, secondary, selected,
@@ -302,6 +308,155 @@ impl Library {
         .into()
     }
 
+    pub(super) fn host_tags<'a>(&'a self, editor: &'a TagEditor) -> View<'a> {
+        stack![
+            mouse_area(Space::new().width(Fill).height(Fill)).on_press(Message(Event::CloseDialog)),
+            responsive(move |size| {
+                let inset = PAGE_INSET as f32;
+                let width = 320.0_f32.min((size.width - 2.0 * inset).max(0.0));
+                let latest_top = (size.height - 200.0 - inset).max(inset);
+                let top = (editor.anchor.y + 24.0).clamp(inset, latest_top);
+                let height = 400.0_f32.min((size.height - top - inset).max(0.0));
+                pin(opaque(self.host_tags_panel(editor, width, height)))
+                    .x(size.width - width - inset)
+                    .y(top)
+                    .into()
+            }),
+        ]
+        .into()
+    }
+
+    fn host_tags_panel<'a>(&'a self, editor: &'a TagEditor, width: f32, height: f32) -> View<'a> {
+        let query = editor.query.trim();
+        let filter = query.to_lowercase();
+        let mut tags: Vec<_> = self
+            .inventory
+            .tags
+            .iter()
+            .chain(
+                editor
+                    .selected
+                    .iter()
+                    .filter(|tag| !self.inventory.tags.contains(tag)),
+            )
+            .filter(|tag| tag.to_lowercase().contains(&filter))
+            .collect();
+        tags.sort_unstable();
+
+        let mut choices = column![].spacing(2);
+        for tag in tags {
+            let checked = editor.selected.contains(tag);
+            let count = self
+                .inventory
+                .hosts
+                .iter()
+                .filter(|host| host.tags.contains(tag))
+                .count();
+            let entry = row![
+                selection_checkbox(checked, |_| Message(Event::ToggleHostTag(tag.clone())))
+                    .size(14),
+                dot(MUTED),
+                ui_text(tag.as_str())
+                    .width(Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                caption(count.to_string()),
+            ]
+            .spacing(8)
+            .align_y(iced::Center);
+            choices = choices.push(
+                mouse_area(container(entry).width(Fill).padding([5, 4]))
+                    .on_press(Message(Event::ToggleHostTag(tag.clone())))
+                    .interaction(iced::mouse::Interaction::Pointer),
+            );
+        }
+        let new_tag = editor.new_tag(&self.inventory.tags);
+        if let Some(name) = new_tag {
+            choices = choices.push(
+                button(
+                    row![
+                        icon(Icon::Plus, ACCENT, 14),
+                        ui_text(format!("新建「{name}」")).wrapping(text::Wrapping::WordOrGlyph)
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Center),
+                )
+                .style(quiet)
+                .padding([5, 4])
+                .width(Fill)
+                .on_press(Message(Event::CreateHostTag)),
+            );
+        } else if !query.is_empty() && !valid_name(query) {
+            choices = choices.push(
+                caption("标签名称需要 1–40 个字符，且不能包含控制字符。").style(RED.text_style()),
+            );
+        } else if self.inventory.tags.is_empty() && editor.selected.is_empty() {
+            choices = choices.push(caption("暂无标签"));
+        }
+
+        let title = row![
+            heading("设置标签").width(Fill),
+            control_icon(Icon::Close, "关闭", Event::CloseDialog, false),
+        ]
+        .align_y(iced::Center);
+        let search = container(
+            row![
+                icon(Icon::Search, MUTED, 14),
+                ui_input("搜索或新建标签", &editor.query)
+                    .id("host-tag-search")
+                    .padding([6, 2])
+                    .style(|theme, status| {
+                        let mut style = input(theme, status);
+                        style.border.width = 0.0;
+                        style
+                    })
+                    .on_input(|query| Message(Event::SearchHostTags(query)))
+                    .on_submit_maybe(new_tag.map(|_| Message(Event::CreateHostTag))),
+            ]
+            .align_y(iced::Center)
+            .spacing(6),
+        )
+        .padding([0, 8])
+        .style(|theme| card(theme, FIELD, 7));
+        let changed = editor.initial != editor.selected;
+        let status = if let Some(error) = &editor.error {
+            caption(error).style(RED.text_style())
+        } else {
+            caption(if changed {
+                "更改未应用"
+            } else {
+                "还没有修改"
+            })
+        };
+        let footer = row![
+            status.width(Fill).wrapping(text::Wrapping::WordOrGlyph),
+            button(ui_text("取消"))
+                .style(quiet)
+                .padding([6, 8])
+                .on_press(Message(Event::CloseDialog)),
+            button(ui_text("应用"))
+                .style(primary)
+                .padding([6, 12])
+                .on_press_maybe(changed.then_some(Message(Event::ApplyHostTags))),
+        ]
+        .align_y(iced::Center)
+        .spacing(6);
+        container(
+            column![
+                title,
+                caption("1 台主机"),
+                search,
+                panel_scroll(choices, true),
+                footer
+            ]
+            .spacing(6),
+        )
+        .width(width)
+        .height(height)
+        .padding(12)
+        .style(|theme| card(theme, PANEL, 10))
+        .into()
+    }
+
     pub(super) fn host_details<'a>(&'a self, host: &'a Host) -> View<'a> {
         let endpoint = &host.endpoint;
         let id = host.id;
@@ -321,7 +476,10 @@ impl Library {
         } else {
             (host.status.label(), status_color(host.status))
         };
-        let actions_open = matches!(self.dialog, Some(Dialog::HostDetailActions(_, _)));
+        let actions_open = matches!(
+            self.dialog,
+            Some(Dialog::HostDetailActions(..) | Dialog::HostTags(_))
+        );
         let overview = column![
             container(icon(Icon::Server, MUTED, 22))
                 .padding(10)
@@ -426,15 +584,13 @@ impl Library {
         ]
         .spacing(9)
         .padding(Padding::ZERO.bottom(4));
-        let header = row![
-            button(ui_text("编辑").style(ACCENT.text_style()))
-                .style(quiet)
-                .padding([4, 6])
-                .on_press(Message(Event::OpenHost(Some(id)))),
-            Space::new().width(Fill),
-            control_icon(Icon::Close, "收起", Event::CloseHostDetails, false),
-        ]
-        .align_y(iced::Center);
+        let header = container(control_icon(
+            Icon::Close,
+            "收起",
+            Event::CloseHostDetails,
+            false,
+        ))
+        .align_right(Fill);
         let details = scrollable(content)
             .direction(scrollable::Direction::Vertical(
                 scrollable::Scrollbar::hidden(),

@@ -41,7 +41,7 @@ const CHECKBOX_SIZE: u32 = 16;
 const CONTEXT_MENU_WIDTH: u32 = 224;
 const CONTEXT_MENU_MAX_HEIGHT: u32 = 350;
 const DETAIL_MENU_WIDTH: f32 = 184.0;
-const DETAIL_MENU_MAX_HEIGHT: f32 = 168.0;
+const DETAIL_MENU_MAX_HEIGHT: f32 = 196.0;
 
 const GROUP_COLORS: [(&str, Color); 10] = [
     ("灰色", color!(0x94a5ad)),
@@ -159,6 +159,7 @@ impl Library {
                     !self.probing_hosts.contains(id),
                 ))
                 .into(),
+            Some(Dialog::HostTags(editor)) => layout.push(self.host_tags(editor)).into(),
             Some(Dialog::HostNotes(id)) => match self.host(*id) {
                 Some(host) => layout.push(host_notes_dialog(host)).into(),
                 None => layout.into(),
@@ -757,9 +758,7 @@ impl Library {
         .spacing(5)
         .wrap();
         let tag_input = row![
-            entry(Field::NewTag, "输入标签名", &draft.new_tag)
-                .id("host-tags")
-                .on_submit(Message(Event::AddTag)),
+            entry(Field::NewTag, "输入标签名", &draft.new_tag).on_submit(Message(Event::AddTag)),
             button(ui_text("添加"))
                 .style(secondary)
                 .padding([8, 10])
@@ -1667,7 +1666,8 @@ fn host_detail_actions(id: i64, position: Point, can_probe: bool) -> View<'stati
                     "复制主机信息",
                     Some(Event::CopyHostInfo(id)),
                 ),
-                (Icon::Tag, "设置标签…", Some(Event::EditHostTags(id))),
+                (Icon::Tag, "设置标签…", Some(Event::EditHostTags)),
+                (Icon::Pencil, "编辑", Some(Event::OpenHost(Some(id)))),
                 (Icon::Notebook, "查看笔记", Some(Event::ViewHostNotes(id))),
             ];
             let menu = column(items.into_iter().map(|(glyph, label, event)| {

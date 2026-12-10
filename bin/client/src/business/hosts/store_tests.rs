@@ -2,6 +2,37 @@ use super::{Draft, Status, Store};
 use rusqlite::Result;
 
 #[test]
+fn tag_changes_only_update_the_requested_host_links() -> Result<()> {
+    let mut store = Store::in_memory()?;
+    let group = store.create_group("研发", None, 0)?;
+    let mut draft = Draft::new(group, Some("共享"));
+    for address in ["127.0.0.1", "127.0.0.2"] {
+        draft.address = address.into();
+        store.save(
+            draft.storage_update(),
+            &draft.endpoint().unwrap(),
+            Some(Status::Online),
+            None,
+        )?;
+    }
+    let before = store.read()?;
+    let first = &before.hosts[0];
+    store.update_host_tags(first.id, ["另一处添加"], [])?;
+    store.update_host_tags(first.id, ["新标签"], ["共享"])?;
+    store.update_host_tags(first.id, ["新标签"], ["共享"])?;
+
+    let after = store.read()?;
+    assert_eq!(after.hosts[0].tags, ["另一处添加", "新标签"]);
+    assert_eq!(after.hosts[0].endpoint, first.endpoint);
+    assert_eq!(after.hosts[0].status, Status::Online);
+    assert_eq!(after.hosts[1].tags, ["共享"]);
+    assert!(after.tags.iter().any(|tag| tag == "共享"));
+    assert!(store.update_host_tags(-1, ["失败时不保留"], []).is_err());
+    assert_eq!(store.read()?.tags, after.tags);
+    Ok(())
+}
+
+#[test]
 fn saves_subgroups_and_detaches_credentials_when_host_identity_changes() -> Result<()> {
     let mut store = Store::in_memory()?;
     let parent = store.create_group("工作", None, 0)?;

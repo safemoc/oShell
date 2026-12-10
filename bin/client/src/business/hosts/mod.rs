@@ -101,8 +101,31 @@ enum Dialog {
     HostActions,
     HostContext(i64, Point),
     HostDetailActions(i64, Point),
+    HostTags(TagEditor),
     HostNotes(i64),
     CategoryManager(CategoryManager),
+}
+
+#[derive(Debug, Clone)]
+struct TagEditor {
+    host_id: i64,
+    anchor: Point,
+    query: String,
+    initial: HashSet<String>,
+    selected: HashSet<String>,
+    error: Option<String>,
+}
+
+impl TagEditor {
+    fn new_tag(&self, known: &[String]) -> Option<&str> {
+        let name = self.query.trim();
+        (valid_name(name)
+            && !known
+                .iter()
+                .chain(&self.selected)
+                .any(|tag| tag.eq_ignore_ascii_case(name)))
+        .then_some(name)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -224,7 +247,11 @@ enum Event {
     Search(String),
     ClearFilters,
     OpenHost(Option<i64>),
-    EditHostTags(i64),
+    EditHostTags,
+    SearchHostTags(String),
+    ToggleHostTag(String),
+    CreateHostTag,
+    ApplyHostTags,
     ViewHostNotes(i64),
     OpenCategory(Category, Option<i64>),
     CloseDialog,
@@ -420,9 +447,46 @@ impl Library {
                 };
                 return Effect::Ui(self.open_host_editor(id, focus));
             }
-            Event::EditHostTags(id) => {
-                return Effect::Ui(self.open_host_editor(Some(id), "host-tags"));
+            Event::EditHostTags => {
+                if let Some(Dialog::HostDetailActions(id, anchor)) = self.dialog
+                    && let Some(host) = self.host(id)
+                {
+                    let initial: HashSet<_> = host.tags.iter().cloned().collect();
+                    self.dialog = Some(Dialog::HostTags(TagEditor {
+                        host_id: id,
+                        anchor,
+                        query: String::new(),
+                        selected: initial.clone(),
+                        initial,
+                        error: None,
+                    }));
+                    return Effect::Ui(widget::operation::focus(widget::Id::new(
+                        "host-tag-search",
+                    )));
+                }
             }
+            Event::SearchHostTags(query) => {
+                if let Some(Dialog::HostTags(editor)) = &mut self.dialog {
+                    editor.query = query;
+                }
+            }
+            Event::ToggleHostTag(tag) => {
+                if let Some(Dialog::HostTags(editor)) = &mut self.dialog {
+                    if !editor.selected.remove(&tag) {
+                        editor.selected.insert(tag);
+                    }
+                    editor.error = None;
+                }
+            }
+            Event::CreateHostTag => {
+                if let Some(Dialog::HostTags(editor)) = &mut self.dialog
+                    && let Some(name) = editor.new_tag(&self.inventory.tags)
+                {
+                    editor.selected.insert(name.to_owned());
+                    editor.error = None;
+                }
+            }
+            Event::ApplyHostTags => self.apply_host_tags(),
             Event::ViewHostNotes(id) => self.dialog = Some(Dialog::HostNotes(id)),
             Event::CloseDialog => self.dismiss(),
             Event::OpenHostActions => return self.show_popup(Dialog::HostActions),
@@ -772,6 +836,31 @@ impl Library {
 
     fn host(&self, id: i64) -> Option<&Host> {
         self.inventory.hosts.iter().find(|host| host.id == id)
+    }
+
+    fn apply_host_tags(&mut self) {
+        let (Some(Dialog::HostTags(editor)), Some(store)) = (&mut self.dialog, &mut self.store)
+        else {
+            return;
+        };
+        if editor.selected == editor.initial {
+            return;
+        }
+        let added = editor
+            .selected
+            .difference(&editor.initial)
+            .map(String::as_str);
+        let removed = editor
+            .initial
+            .difference(&editor.selected)
+            .map(String::as_str);
+        match store.update_host_tags(editor.host_id, added, removed) {
+            Ok(()) => {
+                self.dialog = None;
+                self.reload();
+            }
+            Err(error) => editor.error = Some(format!("无法保存标签。{error}")),
+        }
     }
 
     fn open_host_editor(&mut self, id: Option<i64>, focus: &'static str) -> Task<Message> {
