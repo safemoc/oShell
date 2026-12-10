@@ -1,13 +1,14 @@
 //! 文件管理：左侧本机目录与右侧远程工作区。
 use crate::{
     style::{
-        self, ACCENT, CANVAS, GOLD, HOSTS_PANEL, Icon, MUTED, PANEL, RED, TEXT, caption, heading,
-        icon, quiet, secondary, surface, ui_input, ui_text,
+        self, ACCENT, ACCENT_SURFACE, BORDER, CANVAS, FIELD, GOLD, HOSTS_PANEL, Icon, MUTED, PANEL,
+        RED, TEXT, caption, heading, icon, quiet, secondary, surface, ui_input, ui_text,
     },
     system::transfer::{self, Entry, Kind, Listing},
 };
 use iced::{
-    Element, Fill, Task,
+    Border, Color, Element, Fill, Length, Shadow, Task, Theme, Vector,
+    overlay::menu,
     widget::{
         Space, button, column, container, mouse_area, pick_list, row, rule, scrollable, sensor,
         text::Wrapping,
@@ -390,16 +391,7 @@ impl Files {
     }
 
     fn remote_pane(&self, hosts: Vec<HostChoice>, narrow: bool) -> Element<'_, Message> {
-        let selected = hosts.iter().find(|h| Some(h.id) == self.remote).cloned();
-        let has_hosts = !hosts.is_empty();
-        let choice = pick_list(hosts, selected, Message::Pick)
-            .placeholder(if has_hosts {
-                "选择 SSH 主机"
-            } else {
-                "主机库暂无主机"
-            })
-            .width(Fill)
-            .padding([4, 6]);
+        let choice = host_picker(hosts, self.remote);
         let title = row![
             icon(Icon::Server, ACCENT, 15),
             heading("远程"),
@@ -445,6 +437,83 @@ impl Files {
             ],
             narrow,
         )
+    }
+}
+
+/// The picker uses Iced's overlay to avoid moving the remote toolbar when it opens.
+fn host_picker(hosts: Vec<HostChoice>, selected: Option<i64>) -> Element<'static, Message> {
+    if hosts.is_empty() {
+        return container(
+            row![
+                icon(Icon::Server, MUTED, 14),
+                caption("主机库暂无主机").size(12),
+            ]
+            .align_y(iced::Center)
+            .spacing(7),
+        )
+        .width(Fill)
+        .padding([8, 11])
+        .style(|theme| surface(theme, PANEL, 8))
+        .into();
+    }
+
+    let selected = hosts.iter().find(|host| Some(host.id) == selected).cloned();
+    let menu_height = if hosts.len() > 6 {
+        Length::Fixed(218.0)
+    } else {
+        Length::Shrink
+    };
+    pick_list(hosts, selected, Message::Pick)
+        .placeholder("选择 SSH 主机")
+        .width(Fill)
+        .menu_height(menu_height)
+        .padding([8, 11])
+        .text_size(12)
+        .text_line_height(style::line_height())
+        .text_shaping(iced::widget::text::Shaping::Advanced)
+        .handle(pick_list::Handle::Arrow {
+            size: Some(iced::Pixels(12.0)),
+        })
+        .style(host_picker_style)
+        .menu_style(host_menu_style)
+        .into()
+}
+
+fn host_picker_style(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
+    let (background, line, handle) = match status {
+        pick_list::Status::Active => (PANEL, BORDER, MUTED),
+        pick_list::Status::Hovered => (FIELD, BORDER, TEXT),
+        pick_list::Status::Opened { .. } => (FIELD, ACCENT, ACCENT),
+    };
+    pick_list::Style {
+        text_color: TEXT.resolve(theme),
+        placeholder_color: MUTED.resolve(theme),
+        handle_color: handle.resolve(theme),
+        background: background.resolve(theme).into(),
+        border: Border {
+            color: line.resolve(theme),
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+    }
+}
+
+fn host_menu_style(theme: &Theme) -> menu::Style {
+    menu::Style {
+        background: PANEL.resolve(theme).into(),
+        border: Border {
+            color: BORDER.resolve(theme),
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        text_color: TEXT.resolve(theme),
+        selected_text_color: TEXT.resolve(theme),
+        selected_background: ACCENT_SURFACE.resolve(theme).into(),
+        shadow: Shadow {
+            color: Color::BLACK.scale_alpha(if style::is_light(theme) { 0.13 } else { 0.32 }),
+            offset: Vector::new(0.0, 4.0),
+            blur_radius: 12.0,
+        },
     }
 }
 
@@ -539,6 +608,35 @@ fn modified(time: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn file_manager_starts_at_home_and_remote_selection_does_not_change_local_path() {
+        let mut files = Files::default();
+        let home = transfer::home();
+        assert_eq!(files.path, home);
+        assert_eq!(Path::new(&files.path_input), home);
+        let _ = files.update(Message::Pick(HostChoice {
+            id: 3,
+            name: "测试主机".into(),
+        }));
+        assert_eq!(files.remote, Some(3));
+        assert_eq!(files.path, home);
+        assert_eq!(files.request, 0);
+    }
+
+    #[test]
+    fn file_picker_uses_rounded_themed_surfaces() {
+        for theme in [Theme::Dark, Theme::Light] {
+            let base = host_picker_style(&theme, pick_list::Status::Active);
+            let opened = host_picker_style(&theme, pick_list::Status::Opened { is_hovered: false });
+            let menu = host_menu_style(&theme);
+            assert_eq!(base.border.radius, 8.0.into());
+            assert_eq!(menu.border.radius, base.border.radius);
+            assert_eq!(base.background, menu.background);
+            assert_ne!(base.border.color, opened.border.color);
+            assert_ne!(menu.background, menu.selected_background);
+        }
+    }
+
     #[test]
     fn date_and_size_are_stable() {
         assert_eq!(modified(UNIX_EPOCH), "01-01 00:00");
