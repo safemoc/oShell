@@ -17,13 +17,45 @@ pub(crate) const DEFAULT_CJK_FAMILY: &str = "Noto Sans CJK SC";
 #[serde(default)]
 struct Config {
     font: Typography,
+    appearance: Appearance,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct Appearance {
+    pub(crate) light: bool,
+    // None keeps the original oShell palette.
+    pub(crate) accent: Option<Accent>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "String", into = "String")]
+pub(crate) struct Accent(pub(crate) u8, pub(crate) u8, pub(crate) u8);
+
+impl TryFrom<String> for Accent {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let value = value.trim().strip_prefix('#').unwrap_or(value.trim());
+        if value.len() != 6 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("请输入六位十六进制颜色，例如 #4285D7。");
+        }
+        let rgb = u32::from_str_radix(value, 16).map_err(|_| "颜色格式不正确")?;
+        Ok(Self((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8))
+    }
+}
+
+impl From<Accent> for String {
+    fn from(color: Accent) -> Self {
+        format!("#{:02X}{:02X}{:02X}", color.0, color.1, color.2)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct Typography {
-    family: String,
-    cjk_family: String,
+    pub(crate) family: String,
+    pub(crate) cjk_family: String,
     pub(crate) size: f32,
     pub(crate) line_height: f32,
 }
@@ -57,8 +89,70 @@ impl Typography {
 }
 
 pub(crate) fn typography() -> &'static Typography {
+    &startup().font
+}
+
+fn startup() -> &'static Config {
     static CONFIG: OnceLock<Config> = OnceLock::new();
-    &CONFIG.get_or_init(load).font
+    CONFIG.get_or_init(load)
+}
+
+pub(crate) fn appearance() -> Appearance {
+    startup().appearance
+}
+
+pub(crate) fn save_appearance(appearance: Appearance) -> Result<(), Box<dyn Error>> {
+    save("appearance", |values| {
+        values.insert("light".into(), appearance.light.into());
+        if let Some(accent) = appearance.accent {
+            values.insert("accent".into(), String::from(accent).into());
+        } else {
+            values.remove("accent");
+        }
+    })
+}
+
+pub(crate) fn save_typography(font: &Typography) -> Result<(), Box<dyn Error>> {
+    validate_font(font)?;
+    save("font", |values| {
+        values.insert("family".into(), font.family.clone().into());
+        values.insert("cjk_family".into(), font.cjk_family.clone().into());
+        values.insert("size".into(), f64::from(font.size).into());
+        values.insert("line_height".into(), f64::from(font.line_height).into());
+    })
+}
+
+fn save(section: &str, edit: impl FnOnce(&mut toml::Table)) -> Result<(), Box<dyn Error>> {
+    let path = config_path().ok_or_else(|| io::Error::other("找不到配置目录"))?;
+    save_at(&path, section, edit)
+}
+
+fn save_at(
+    path: &Path,
+    section: &str,
+    edit: impl FnOnce(&mut toml::Table),
+) -> Result<(), Box<dyn Error>> {
+    let mut table = match fs::read_to_string(path) {
+        Ok(source) => source.parse::<toml::Table>()?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => toml::Table::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let values = table
+        .entry(section.to_owned())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| io::Error::other("配置节不是一个表"))?;
+    edit(values);
+
+    let directory = path
+        .parent()
+        .ok_or_else(|| io::Error::other("找不到配置目录"))?;
+    fs::create_dir_all(directory)?;
+    let mut file = NamedTempFile::new_in(directory)?;
+    file.write_all(toml::to_string_pretty(&table)?.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
 }
 
 fn config_path() -> Option<PathBuf> {
@@ -81,7 +175,7 @@ fn load() -> Config {
     };
     read_or_create(&path).unwrap_or_else(|error| {
         eprintln!(
-            "无法使用配置文件 {}，已使用默认字体。{error}",
+            "无法使用配置文件 {}，已使用默认设置。{error}",
             path.display()
         );
         Config::default()
@@ -113,7 +207,11 @@ fn read_or_create(path: &Path) -> Result<Config, Box<dyn Error>> {
 
 fn parse(source: &str) -> Result<Config, Box<dyn Error>> {
     let config: Config = toml::from_str(source)?;
-    let font = &config.font;
+    validate_font(&config.font)?;
+    Ok(config)
+}
+
+fn validate_font(font: &Typography) -> Result<(), Box<dyn Error>> {
     if font.family.trim().is_empty()
         || font.cjk_family().is_empty()
         || !font.size.is_finite()
@@ -124,12 +222,63 @@ fn parse(source: &str) -> Result<Config, Box<dyn Error>> {
     {
         return Err(io::Error::other("字体名称不能为空，字号和行高须为有限正数").into());
     }
-    Ok(config)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appearance_round_trip_and_reset_preserves_other_toml_values() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("oShell/config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            "[font]\nsize = 16.0\n[unmanaged]\nflags = [true, false]\n[appearance]\nfuture_key = 42\n",
+        )
+        .unwrap();
+        save_at(&path, "appearance", |values| {
+            values.insert("light".into(), true.into());
+            values.insert("accent".into(), String::from(Accent(60, 15, 240)).into());
+        })
+        .unwrap();
+        let restored = read_or_create(&path).unwrap();
+        assert_eq!(
+            restored.appearance,
+            Appearance {
+                light: true,
+                accent: Some(Accent(60, 15, 240)),
+            }
+        );
+        assert_eq!(restored.font.size, 16.0);
+        save_at(&path, "appearance", |values| {
+            values.remove("accent");
+        })
+        .unwrap();
+        let source = fs::read_to_string(path).unwrap();
+        let preserved = source.parse::<toml::Table>().unwrap();
+        assert!(parse(&source).unwrap().appearance.accent.is_none());
+        assert_eq!(preserved["appearance"]["future_key"].as_integer(), Some(42));
+        assert_eq!(preserved["unmanaged"]["flags"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn invalid_config_is_not_overwritten_and_hex_is_strict() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        fs::write(&path, "[font\n").unwrap();
+        assert!(save_at(&path, "appearance", |_| {}).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "[font\n");
+        assert_eq!(
+            Accent::try_from(" #ffA103 ".to_owned()).unwrap(),
+            Accent(255, 161, 3)
+        );
+        assert!(Accent::try_from("#12345".to_owned()).is_err());
+        assert!(Accent::try_from("#123456ff".to_owned()).is_err());
+        assert!(Accent::try_from("１２３".to_owned()).is_err());
+    }
 
     #[test]
     fn existing_yahei_config_resolves_to_bundled_noto() {
