@@ -1,4 +1,5 @@
 //! 文件管理：左侧本机目录与右侧远程工作区。
+mod remote;
 use crate::{
     style::{
         self, ACCENT, ACCENT_SURFACE, BORDER, CANVAS, FIELD, GOLD, HOSTS_PANEL, Icon, MUTED, PANEL,
@@ -48,6 +49,18 @@ pub(crate) enum Message {
     Home,
     Refresh,
     Pick(HostChoice),
+    Connect,
+    Disconnect,
+    RemotePath(String),
+    RemoteSubmit,
+    RemoteGo(String),
+    RemoteUp,
+    RemoteRefresh,
+    RemoteSelect(String),
+    RemoteLoaded(u64, Result<transfer::sftp::Directory, String>),
+    Upload,
+    Download,
+    TransferDone(u64, remote::Direction, Result<u64, String>),
     Loaded(u64, PathBuf, Move, Result<Listing, String>),
 }
 
@@ -68,6 +81,7 @@ pub(crate) struct Files {
     forward: Vec<PathBuf>,
     selected: Option<PathBuf>,
     remote: Option<i64>,
+    sftp: remote::Pane,
     listing: Option<Listing>,
     error: Option<String>,
     request: u64,
@@ -87,6 +101,7 @@ impl Default for Files {
             forward: vec![],
             selected: None,
             remote: None,
+            sftp: remote::Pane::default(),
             listing: None,
             error: None,
             request: 0,
@@ -145,7 +160,47 @@ impl Files {
             Message::Go(path) => return self.load(path, Move::New),
             Message::Select(path) => self.selected = Some(path),
             Message::Clear => self.selected = None,
-            Message::Pick(host) => self.remote = Some(host.id),
+            Message::Pick(host) => {
+                if self.remote != Some(host.id)
+                    && !self.sftp.transferring
+                    && self.sftp.pending.is_none()
+                {
+                    self.remote = Some(host.id);
+                    self.sftp.reset();
+                }
+            }
+            Message::Connect => {}
+            Message::Disconnect => {
+                if !self.sftp.transferring {
+                    self.sftp.reset();
+                }
+            }
+            Message::RemotePath(path) => self.sftp.path_input = path,
+            Message::RemoteSubmit => {
+                if !self.sftp.path_input.trim().is_empty() {
+                    let path = self.sftp.resolve(&self.sftp.path_input);
+                    return self.sftp.load(path);
+                }
+            }
+            Message::RemoteGo(path) => return self.sftp.load(path),
+            Message::RemoteUp => return self.sftp.up(),
+            Message::RemoteRefresh => return self.sftp.load(self.sftp.current()),
+            Message::RemoteSelect(path) => self.sftp.selected = Some(path),
+            Message::RemoteLoaded(id, result) => self.sftp.loaded(id, result),
+            Message::Upload => {
+                if let Some(file) = self.local_upload() {
+                    return self.sftp.upload(file.to_path_buf());
+                }
+            }
+            Message::Download => return self.sftp.download(self.path.clone()),
+            Message::TransferDone(id, direction, result) => {
+                if self.sftp.finished(id, direction, result) {
+                    return match direction {
+                        remote::Direction::Upload => self.sftp.load(self.sftp.current()),
+                        remote::Direction::Download => self.load(self.path.clone(), Move::Refresh),
+                    };
+                }
+            }
             Message::Back => {
                 if let Some(p) = self.back.last() {
                     return self.load(p.clone(), Move::Back);
@@ -225,7 +280,7 @@ impl Files {
                 row![
                     self.local_pane(wide, narrow),
                     middle,
-                    self.remote_pane(hosts, narrow)
+                    self.remote_pane(hosts, wide, narrow)
                 ]
                 .height(Fill),
             ]
@@ -275,8 +330,16 @@ impl Files {
         ]
         .spacing(3)
         .align_y(iced::Center);
-        let mut actions =
-            row![action("上传", None), action("主目录", Some(Message::Home))].spacing(5);
+        let mut actions = row![
+            action(
+                "上传",
+                self.local_upload()
+                    .filter(|_| self.sftp.can_transfer())
+                    .map(|_| Message::Upload)
+            ),
+            action("主目录", Some(Message::Home))
+        ]
+        .spacing(5);
         if !narrow {
             actions = actions
                 .push(action("重命名", None))
@@ -390,53 +453,14 @@ impl Files {
         column![area, rule::horizontal(1).style(thin_rule)].into()
     }
 
-    fn remote_pane(&self, hosts: Vec<HostChoice>, narrow: bool) -> Element<'_, Message> {
-        let choice = host_picker(hosts, self.remote);
-        let title = row![
-            icon(Icon::Server, ACCENT, 15),
-            heading("远程"),
-            Space::new().width(Fill),
-            action("连接", None)
-        ]
-        .align_y(iced::Center)
-        .spacing(5);
-        let nav = row![
-            tool(Icon::ChevronLeft, None),
-            tool(Icon::Chevron, None),
-            tool(Icon::ChevronDown, None),
-            container(caption("远程路径").wrapping(Wrapping::None))
-                .width(Fill)
-                .padding([4, 6])
-                .style(|t| surface(t, PANEL, 5)),
-            tool(Icon::Refresh, None)
-        ]
-        .spacing(4)
-        .align_y(iced::Center);
-        let mut actions = row![action("下载", None), action("预览", None)].spacing(5);
-        if !narrow {
-            actions = actions
-                .push(action("复制", None))
-                .push(action("重命名", None))
-                .push(action("删除", None));
-        }
-        let empty = column![
-            icon(Icon::Server, MUTED, 25),
-            heading("连接后浏览远程文件"),
-            caption("此版仅提供界面，远程连接与传输尚未接入。").wrapping(Wrapping::WordOrGlyph),
-        ]
-        .align_x(iced::Center)
-        .spacing(9);
-        pane_card(
-            column![
-                title,
-                choice,
-                nav,
-                actions,
-                rule::horizontal(1).style(thin_rule),
-                container(empty).center_x(Fill).center_y(Fill).padding(8)
-            ],
-            narrow,
-        )
+    fn local_upload(&self) -> Option<&Path> {
+        let selected = self.selected.as_ref()?;
+        self.listing
+            .as_ref()?
+            .entries
+            .iter()
+            .find(|entry| &entry.path == selected && entry.kind == Kind::File)
+            .map(|entry| entry.path.as_path())
     }
 }
 

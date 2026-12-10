@@ -1,4 +1,5 @@
 //! 只读文件浏览与未来的远程传输。
+pub(crate) mod sftp;
 use std::{
     fs, io,
     path::{Path, PathBuf},

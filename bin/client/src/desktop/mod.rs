@@ -152,7 +152,23 @@ impl Desktop {
                     return self.files.enter().map(Message::Files);
                 }
             }
-            Message::Files(message) => return self.files.update(message).map(Message::Files),
+            Message::Files(files::Message::Connect) => return self.connect_files(),
+            Message::Files(message) => {
+                if matches!(
+                    message,
+                    files::Message::Upload
+                        | files::Message::Download
+                        | files::Message::RemoteSubmit
+                        | files::Message::RemoteGo(_)
+                        | files::Message::RemoteUp
+                        | files::Message::RemoteRefresh
+                ) && self.files.remote_progress()
+                {
+                    let refresh = self.refresh_file_connection();
+                    return Task::batch([refresh, self.files.update(message).map(Message::Files)]);
+                }
+                return self.files.update(message).map(Message::Files);
+            }
             Message::Commands(message) => {
                 return self.commands.update(message).map(Message::Commands);
             }
@@ -178,6 +194,7 @@ impl Desktop {
                 return Task::batch([
                     task.map(Message::Terminal),
                     self.navigate_terminal(navigation),
+                    self.refresh_file_connection(),
                 ]);
             }
             Message::FocusSearch if self.terminals.has_prompt() => {}
@@ -230,6 +247,54 @@ impl Desktop {
             Message::Escape => {}
         }
         Task::none()
+    }
+
+    fn file_target(&self, host: i64) -> Option<crate::system::transfer::sftp::Target> {
+        use crate::system::{terminal::metrics::Target, transfer::sftp};
+        let endpoint = self.hosts.mcp_endpoint(host)?;
+        match self.terminals.diagnostic_target(host, endpoint)? {
+            Target::Remote { socket, endpoint } => Some(sftp::Target { socket, endpoint }),
+            Target::Local => None,
+        }
+    }
+
+    fn connect_files(&mut self) -> Task<Message> {
+        let Some(host) = self.files.remote_host() else {
+            return Task::none();
+        };
+        if !cfg!(unix) || self.files.remote_progress() || self.terminals.has_prompt() {
+            return Task::none();
+        }
+        if let Some(target) = self.file_target(host) {
+            return self.files.attach_remote(target).map(Message::Files);
+        }
+        let Some(request) = self.hosts.mcp_connect(host) else {
+            self.files.remote_error("主机不存在或已有 SSH 连接请求。");
+            return Task::none();
+        };
+        match self
+            .terminals
+            .open_ssh(request, style::is_light(&self.theme), &mut self.hosts)
+        {
+            Navigation::Select(id) => self.files.wait_remote(id),
+            _ => self.files.remote_error("无法启动 SSH 连接。"),
+        }
+        Task::none()
+    }
+
+    fn refresh_file_connection(&mut self) -> Task<Message> {
+        if !self.files.remote_progress() {
+            return Task::none();
+        }
+        let target = self
+            .files
+            .remote_host()
+            .and_then(|host| self.file_target(host));
+        let alive = self
+            .files
+            .remote_session()
+            .is_some_and(|id| self.terminals.has_session(id));
+        self.files.check_remote(target, alive).map(Message::Files)
     }
 
     fn update_mcp(&mut self, message: mcp::Message) -> Task<Message> {
