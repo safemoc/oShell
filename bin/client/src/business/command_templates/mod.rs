@@ -137,6 +137,17 @@ impl Commands {
         }
     }
 
+    pub(crate) fn mcp_templates(&self) -> Vec<super::mcp::Template> {
+        self.snippets
+            .iter()
+            .take(256)
+            .map(|entry| super::mcp::Template {
+                name: entry.name.chars().take(128).collect(),
+                command: entry.builtin.then(|| entry.command.clone()),
+            })
+            .collect()
+    }
+
     fn visible(&self) -> Vec<&Snippet> {
         let query = self.query.trim().to_lowercase();
         let mut list: Vec<_> = self

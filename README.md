@@ -18,7 +18,8 @@ bin/
         command_templates/ # 命令模板入口
         notes/             # 笔记随记入口
         sql/               # SQL 管理入口
-        ai/                # AI 助手入口
+        ai/                # Anthropic 内置对话和设置
+        mcp/               # 本机 MCP 界面、权限与请求
         plugins/           # 插件入口
         search/            # 全局搜索入口
         tasks/             # 运行任务入口
@@ -56,6 +57,12 @@ cargo run --locked
 主机、分组、标签和上次连接结果保存在本地 `hosts.sqlite3`。使用 SSH 连接时，系统需要提供 `ssh` 命令。选择密码认证时，可以在新增或编辑主机的表单填写密码。密码写入系统凭据库，SQLite 只记录引用。未填写时，在连接弹窗中输入。首次连接未知主机时，核对弹窗中的 SHA256 指纹并选择信任。私钥文件方式保存本地路径。
 
 在仓库根目录可以运行 `cargo build --locked -p oshell-server` 单独构建服务端骨架，或运行 `cargo test --locked --workspace` 检查整个工作区。服务端骨架启动时会提示功能待实现并退出。
+
+## AI 对话与本地 MCP
+
+- **AI 助手 → AI 选项**：保存 Anthropic API Key，并可更改模型 ID。Key 只写入系统凭据库。只有点击发送才将输入和当前对话必要的历史发给 Anthropic，不会读取主机库或运行命令。
+- **AI 助手 → 本地 MCP**：展开右侧栏，开启服务，按需要勾选权限及主机。点击 **复制连接配置**，将地址和 Authorization 请求头填入支持 Streamable HTTP 的外部客户端。令牌等同于访问权限，只交给信任的客户端；每次开启服务时重新生成。
+- 主机连接和只读诊断需在 oShell 对明确的目标逐条确认。诊断首版只提供磁盘空间、运行时长，复用已认证的 SSH 通道。MCP 不读取 SSH 凭证，也不接受任意命令。
 
 ## 打包
 

@@ -322,6 +322,12 @@ pub(crate) struct Request {
     target: Target,
 }
 
+impl Request {
+    pub(crate) fn saved_host(&self) -> Option<i64> {
+        self.target.saved.map(|(host, _)| host)
+    }
+}
+
 struct Target {
     saved: Option<(i64, i64)>,
     draft: Option<u64>,
@@ -1174,6 +1180,44 @@ impl Library {
                 .filter(|host| host.status == Status::Online)
                 .count(),
         )
+    }
+
+    pub(crate) fn mcp_hosts(&self) -> Vec<super::mcp::Host> {
+        self.inventory
+            .hosts
+            .iter()
+            .map(|host| super::mcp::Host {
+                id: host.id,
+                name: host.name.chars().take(128).collect(),
+            })
+            .collect()
+    }
+
+    pub(crate) fn mcp_endpoint(&self, id: i64) -> Option<&Endpoint> {
+        self.host(id).map(|host| &host.endpoint)
+    }
+
+    pub(crate) fn mcp_review(&self, id: i64) -> Option<String> {
+        let host = self.host(id)?;
+        Some(format!(
+            "{} · [{}]:{}",
+            host.name, host.endpoint.address, host.endpoint.port
+        ))
+    }
+
+    pub(crate) fn mcp_connect(&mut self, id: i64) -> Option<Box<Request>> {
+        let host = self.host(id)?.clone();
+        let saved = self.start_attempt(id, &host.endpoint, host.credential_id.as_deref())?;
+        Some(Box::new(Request {
+            endpoint: host.endpoint,
+            title: host.name,
+            test: false,
+            credential: host.credential_id.map_or(Source::Prompt, Source::Saved),
+            target: Target {
+                saved: Some(saved),
+                draft: None,
+            },
+        }))
     }
 
     pub(crate) fn file_hosts(&self) -> impl Iterator<Item = (i64, &str)> {

@@ -6,7 +6,7 @@ use iced::{
     animation::Animation,
     keyboard,
     time::{Duration, Instant},
-    widget::{column, row, stack},
+    widget::{column, row, rule, sensor, stack},
     window,
 };
 
@@ -14,7 +14,7 @@ use crate::{
     business::{
         ai, command_templates, files,
         hosts::{self, Library},
-        notes, plugins,
+        mcp, notes, plugins,
         settings::{self, Settings},
         sql, tasks,
         terminal::{self, Navigation, Terminals},
@@ -47,6 +47,9 @@ struct Desktop {
     commands: command_templates::Commands,
     notes: notes::Notes,
     assistant: ai::Assistant,
+    mcp: mcp::Hub,
+    mcp_panel: bool,
+    ai_work_area: f32,
     terminals: Terminals,
     settings: Settings,
     page: Page,
@@ -85,6 +88,8 @@ enum Message {
     Commands(command_templates::Message),
     Notes(notes::Message),
     Assistant(ai::Message),
+    Mcp(mcp::Message),
+    ResizeAi(f32),
     ShowPage(Page),
     Settings(settings::Message),
     Window(WindowAction),
@@ -107,6 +112,9 @@ impl Desktop {
             commands: command_templates::Commands::default(),
             notes: notes::Notes::default(),
             assistant: ai::Assistant::default(),
+            mcp: mcp::Hub::default(),
+            mcp_panel: false,
+            ai_work_area: 1100.0,
             terminals: Terminals::new(),
             settings: Settings::default(),
             page: Page::Hosts,
@@ -139,6 +147,7 @@ impl Desktop {
             }
             Message::ShowPage(page) => {
                 self.page = page;
+                self.mcp_panel = false;
                 if page == Page::Files {
                     return self.files.enter().map(Message::Files);
                 }
@@ -151,6 +160,8 @@ impl Desktop {
             Message::Assistant(message) => {
                 return self.assistant.update(message).map(Message::Assistant);
             }
+            Message::Mcp(message) => return self.update_mcp(message),
+            Message::ResizeAi(width) => self.ai_work_area = width,
             Message::Settings(message) => self.settings.update(message),
             Message::Window(action) => return action.run(),
             Message::WindowGeometryChanged(id) => {
@@ -178,6 +189,9 @@ impl Desktop {
                     return self.notes.focus_search().map(Message::Notes);
                 }
                 if self.page == Page::Ai {
+                    if self.mcp_panel && self.ai_work_area < 950.0 {
+                        return Task::none();
+                    }
                     return self.assistant.focus_search().map(Message::Assistant);
                 }
                 if self.page == Page::Settings {
@@ -194,6 +208,7 @@ impl Desktop {
             Message::Escape if self.page == Page::Hosts => self.hosts.dismiss(),
             Message::Escape if self.page == Page::CommandTemplates => self.commands.dismiss(),
             Message::Escape if self.page == Page::Notes => self.notes.dismiss(),
+            Message::Escape if self.page == Page::Ai && self.mcp_panel => self.mcp_panel = false,
             Message::Escape if self.page == Page::Ai => self.assistant.dismiss(),
             Message::Escape if self.page == Page::Settings => {
                 self.settings.update(settings::Message::Back)
@@ -215,6 +230,77 @@ impl Desktop {
             Message::Escape => {}
         }
         Task::none()
+    }
+
+    fn update_mcp(&mut self, message: mcp::Message) -> Task<Message> {
+        if matches!(message, mcp::Message::Open) {
+            self.mcp_panel = true;
+            return Task::none();
+        }
+        if matches!(message, mcp::Message::Close) {
+            self.mcp_panel = false;
+            return Task::none();
+        }
+        let action = self.mcp.update(message);
+        if self.mcp.running() {
+            self.mcp
+                .sync(self.hosts.mcp_hosts(), || self.commands.mcp_templates());
+        }
+        match action {
+            mcp::Action::None => Task::none(),
+            mcp::Action::Clipboard(text) => iced::clipboard::write(text),
+            mcp::Action::Connect { request, host } => {
+                let Some(connection) = self.hosts.mcp_connect(host) else {
+                    self.mcp
+                        .finish(request, "failed", "主机不存在或已有连接请求".into());
+                    return Task::none();
+                };
+                let nav = self.terminals.open_ssh(
+                    connection,
+                    style::is_light(&self.theme),
+                    &mut self.hosts,
+                );
+                match &nav {
+                    Navigation::Select(_) => self.mcp.finish(
+                        request,
+                        "connection_opening",
+                        "已打开 SSH 标签；认证和指纹确认由用户在 oShell 完成".into(),
+                    ),
+                    _ => self
+                        .mcp
+                        .finish(request, "failed", "无法启动 SSH；请查看 oShell".into()),
+                }
+                self.navigate_terminal(nav)
+            }
+            mcp::Action::Diagnostic {
+                request,
+                host,
+                check,
+            } => {
+                let target = self
+                    .hosts
+                    .mcp_endpoint(host)
+                    .and_then(|endpoint| self.terminals.diagnostic_target(host, endpoint));
+                let Some(target) = target else {
+                    self.mcp.finish(
+                        request,
+                        "failed",
+                        "目标没有已认证的 SSH 共享通道，请先连接".into(),
+                    );
+                    return Task::none();
+                };
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            crate::system::terminal::metrics::approved_diagnostic(target, check)
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("诊断任务未完成".into()))
+                    },
+                    move |result| Message::Mcp(mcp::Message::Finished(request, result)),
+                )
+            }
+        }
     }
 
     fn navigate_terminal(&mut self, navigation: Navigation) -> Task<Message> {
@@ -242,6 +328,12 @@ impl Desktop {
                 .subscription(self.page.terminal())
                 .map(Message::Terminal),
         ];
+        if self.mcp.running() {
+            subscriptions.push(
+                iced::time::every(Duration::from_millis(250))
+                    .map(|_| Message::Mcp(mcp::Message::Tick)),
+            );
+        }
         if cfg!(target_os = "linux") {
             subscriptions.push(window::events().filter_map(|(id, event)| match event {
                 window::Event::Opened { .. } | window::Event::Resized(_) => {
@@ -275,6 +367,30 @@ impl Desktop {
         Subscription::batch(subscriptions)
     }
 
+    fn ai_workspace(&self) -> Element<'_, Message> {
+        let compact = self.ai_work_area < 950.0;
+        let chat = self
+            .assistant
+            .view(!self.mcp_panel || !compact)
+            .map(Message::Assistant);
+        let mut content = row![chat].width(Fill).height(Fill);
+        if self.mcp_panel {
+            content = content.push(rule::vertical(1)).push(
+                self.mcp
+                    .view(self.hosts.mcp_hosts(), if compact { 240 } else { 334 })
+                    .map(Message::Mcp),
+            );
+        }
+        sensor(
+            column![self.mcp.badge(self.mcp_panel).map(Message::Mcp), content]
+                .width(Fill)
+                .height(Fill),
+        )
+        .key("ai-with-mcp")
+        .on_resize(|size| Message::ResizeAi(size.width))
+        .into()
+    }
+
     fn view(&self) -> Element<'_, Message> {
         let light = style::is_light(&self.theme);
         let mut layout = column![chrome::titlebar(self.page)]
@@ -284,6 +400,9 @@ impl Desktop {
 
         if let Some(error) = self.terminals.error_view() {
             layout = layout.push(error.map(Message::Terminal));
+        }
+        if let Some(review) = self.mcp.banner(|id| self.hosts.mcp_review(id)) {
+            layout = layout.push(review.map(Message::Mcp));
         }
         let page = match self.page {
             Page::Hosts => self.hosts.view().map(Message::Hosts),
@@ -307,7 +426,7 @@ impl Desktop {
             Page::CommandTemplates => self.commands.view().map(Message::Commands),
             Page::Notes => self.notes.view().map(Message::Notes),
             Page::Sql => sql::view(),
-            Page::Ai => self.assistant.view().map(Message::Assistant),
+            Page::Ai => self.ai_workspace(),
             Page::Plugins => plugins::view(),
             Page::Tasks => tasks::view(),
         };

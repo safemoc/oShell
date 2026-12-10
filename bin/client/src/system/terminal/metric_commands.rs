@@ -98,6 +98,28 @@ impl Target {
     }
 }
 
+pub(super) fn approved_diagnostic(
+    target: &Target,
+    probe: crate::business::mcp::Diagnostic,
+) -> Result<String, String> {
+    use crate::business::mcp::Diagnostic;
+    if !matches!(target, Target::Remote { .. }) {
+        return Err("诊断只可使用已认证的目标 SSH 通道".into());
+    }
+    let output = match probe {
+        Diagnostic::Disk => target.call("df", &["-h"], false),
+        Diagnostic::Uptime => target.call("uptime", &[], false),
+    };
+    output
+        .map(|s| {
+            s.chars()
+                .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+                .take(8192)
+                .collect()
+        })
+        .ok_or_else(|| "诊断失败、超时或共享通道已关闭".into())
+}
+
 pub(super) fn sample(target: &Target) -> Result<Sample, String> {
     if let Target::Remote { socket, .. } = target
         && !socket.exists()

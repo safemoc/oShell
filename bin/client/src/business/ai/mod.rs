@@ -1,6 +1,9 @@
-//! AI 助手原型：本地内存中的对话和选项，不调用模型、终端或工具。
+//! 本地 AI 对话：显式提交文本到 Anthropic，不授予任何 oShell 工具权限。
+mod anthropic;
 mod view;
 
+use crate::system::credentials::Secret;
+use anthropic::{DEFAULT_MODEL, Turn};
 use iced::{
     Element, Task,
     widget::{operation, text_editor},
@@ -16,33 +19,19 @@ pub(crate) enum Mode {
     Agent,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Target {
-    None,
-    LocalPreview,
-}
-
-impl std::fmt::Display for Target {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::None => "oShell 工作区 · 选择终端",
-            Self::LocalPreview => "本地终端（演示）",
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Model {
-    Default,
-    Custom,
-}
-
-impl std::fmt::Display for Model {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Default => "oShell 默认 AI",
-            Self::Custom => "自定义模型（演示）",
-        })
+impl Mode {
+    fn instruction(self) -> &'static str {
+        match self {
+            Self::Ops => {
+                "你是 oShell 的技术助手。用简明中文解释排查步骤和风险；没有用户主机、文件、工具或终端访问权，不能声称已执行命令。"
+            }
+            Self::General => {
+                "你是 oShell 的对话助手。请清楚、简洁地回答。你不能读取本地数据、执行命令或操作终端。"
+            }
+            Self::Agent => {
+                "你是 oShell 的技术计划助手。帮用户把任务拆成步骤；只提供文字建议，没有工具、主机或终端访问权，不要声称已执行操作。"
+            }
+        }
     }
 }
 
@@ -63,23 +52,36 @@ pub(crate) enum Message {
     Edit(text_editor::Action),
     Clear,
     Submit,
-    SetTarget(Target),
-    SetModel(Model),
-    SetTools(bool),
+    Retry,
+    EditKey(Secret),
+    SaveKey,
+    RemoveKey,
+    KeyUpdated(Result<bool, &'static str>),
+    EditModel(String),
+    ApplyModel,
+    Reply(Result<String, &'static str>),
 }
 
 struct Chat {
     mode: Mode,
-    prompts: Vec<String>,
+    turns: Vec<Turn>,
+    failed: Option<(String, &'static str)>,
 }
 
 impl Chat {
     fn title(&self) -> &str {
-        self.prompts
+        self.turns
             .first()
+            .map(|turn| turn.content.as_str())
+            .or(self.failed.as_ref().map(|(prompt, _)| prompt.as_str()))
             .and_then(|first| first.lines().next())
             .unwrap_or("新对话")
     }
+}
+
+struct Pending {
+    index: usize,
+    prompt: String,
 }
 
 #[derive(Default)]
@@ -96,9 +98,14 @@ pub(crate) struct Assistant {
     active: Option<usize>,
     query: String,
     draft: text_editor::Content,
-    target: Target,
-    model: Model,
-    tools: bool,
+    model: String,
+    model_draft: String,
+    key_draft: Secret,
+    key_exists: Option<bool>,
+    key_busy: bool,
+    settings_notice: Option<&'static str>,
+    request_notice: Option<&'static str>,
+    pending: Option<Pending>,
     history: bool,
     pane: Pane,
     width: f32,
@@ -112,9 +119,14 @@ impl Default for Assistant {
             active: None,
             query: String::new(),
             draft: text_editor::Content::new(),
-            target: Target::None,
-            model: Model::Default,
-            tools: true,
+            model: DEFAULT_MODEL.into(),
+            model_draft: DEFAULT_MODEL.into(),
+            key_draft: Secret::default(),
+            key_exists: None,
+            key_busy: false,
+            settings_notice: None,
+            request_notice: None,
+            pending: None,
             history: true,
             pane: Pane::None,
             width: 1200.0,
@@ -133,6 +145,9 @@ impl Assistant {
 
     pub(crate) fn dismiss(&mut self) {
         self.pane = Pane::None;
+        self.key_draft = Secret::default();
+        self.model_draft.clone_from(&self.model);
+        self.settings_notice = None;
     }
 
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
@@ -148,6 +163,7 @@ impl Assistant {
             Message::New => {
                 self.active = None;
                 self.query.clear();
+                self.request_notice = None;
                 self.draft = text_editor::Content::new();
                 self.dismiss();
                 return operation::focus(PROMPT_ID);
@@ -156,6 +172,7 @@ impl Assistant {
                 if let Some(chat) = self.chats.get(index) {
                     self.mode = chat.mode;
                     self.active = Some(index);
+                    self.request_notice = None;
                     self.draft = text_editor::Content::new();
                     self.dismiss();
                 }
@@ -171,16 +188,24 @@ impl Assistant {
                 return self.focus_search();
             }
             Message::Options => {
-                self.pane = if matches!(self.pane, Pane::Options) {
-                    Pane::None
+                if matches!(self.pane, Pane::Options) {
+                    self.dismiss();
                 } else {
-                    Pane::Options
-                };
+                    self.dismiss();
+                    self.pane = Pane::Options;
+                    if self.key_exists.is_none() && !self.key_busy {
+                        self.key_busy = true;
+                        return Task::perform(anthropic::saved_key(), Message::KeyUpdated);
+                    }
+                }
             }
-            Message::RequestClearHistory if !self.chats.is_empty() => {
+            Message::RequestClearHistory if !self.chats.is_empty() && self.pending.is_none() => {
+                self.dismiss();
                 self.pane = Pane::ConfirmClearHistory;
             }
-            Message::ConfirmClearHistory if matches!(self.pane, Pane::ConfirmClearHistory) => {
+            Message::ConfirmClearHistory
+                if matches!(self.pane, Pane::ConfirmClearHistory) && self.pending.is_none() =>
+            {
                 self.chats.clear();
                 return self.update(Message::New);
             }
@@ -190,34 +215,138 @@ impl Assistant {
                 self.draft = text_editor::Content::with_text(prompt);
                 return operation::focus(PROMPT_ID);
             }
-            Message::Edit(action) => self.draft.perform(action),
+            Message::Edit(action) => {
+                self.draft.perform(action);
+                self.request_notice = None;
+            }
             Message::Clear => {
                 self.draft = text_editor::Content::new();
+                self.request_notice = None;
                 return operation::focus(PROMPT_ID);
             }
             Message::Submit => {
                 let input = self.draft.text();
-                let prompt = input.trim();
-                if !prompt.is_empty() {
-                    if let Some(index) = self.active {
-                        self.chats[index].prompts.push(prompt.into());
-                    } else {
-                        self.active = Some(self.chats.len());
-                        self.chats.push(Chat {
-                            mode: self.mode,
-                            prompts: vec![prompt.into()],
-                        });
+                return self.submit(input.trim().to_owned());
+            }
+            Message::Retry if self.pending.is_none() => {
+                if let Some((prompt, _)) = self
+                    .active
+                    .and_then(|index| self.chats[index].failed.as_ref())
+                {
+                    let draft = self.draft.text();
+                    if draft.trim().is_empty() {
+                        self.draft = text_editor::Content::with_text(prompt);
                     }
-                    self.query.clear();
-                    self.draft = text_editor::Content::new();
-                    return scrollable_end();
+                    return operation::focus(PROMPT_ID);
                 }
             }
-            Message::SetTarget(target) => self.target = target,
-            Message::SetModel(model) => self.model = model,
-            Message::SetTools(enabled) => self.tools = enabled,
+            Message::Retry => {}
+            Message::Reply(result) => {
+                if let Some(Pending { index, prompt }) = self.pending.take()
+                    && let Some(chat) = self.chats.get_mut(index)
+                {
+                    match result {
+                        Ok(text) => {
+                            self.key_exists = Some(true);
+                            chat.turns.push(Turn {
+                                role: "user",
+                                content: prompt,
+                            });
+                            chat.turns.push(Turn {
+                                role: "assistant",
+                                content: text,
+                            });
+                            chat.failed = None;
+                        }
+                        Err(error) => {
+                            chat.failed = Some((prompt, error));
+                        }
+                    }
+                    if self.active == Some(index) {
+                        return scrollable_end();
+                    }
+                }
+            }
+            Message::EditKey(key) if matches!(self.pane, Pane::Options) => self.key_draft = key,
+            Message::EditKey(_) => {}
+            Message::SaveKey
+                if matches!(self.pane, Pane::Options)
+                    && !self.key_busy
+                    && self.pending.is_none()
+                    && !self.key_draft.expose().is_empty() =>
+            {
+                let key = std::mem::take(&mut self.key_draft);
+                self.key_busy = true;
+                self.settings_notice = None;
+                return Task::perform(anthropic::change_key(Some(key)), Message::KeyUpdated);
+            }
+            Message::RemoveKey
+                if matches!(self.pane, Pane::Options)
+                    && !self.key_busy
+                    && self.pending.is_none() =>
+            {
+                self.key_busy = true;
+                self.settings_notice = None;
+                return Task::perform(anthropic::change_key(None), Message::KeyUpdated);
+            }
+            Message::SaveKey | Message::RemoveKey => {}
+            Message::KeyUpdated(result) => {
+                self.key_busy = false;
+                match result {
+                    Ok(exists) => self.key_exists = Some(exists),
+                    Err(error) => self.settings_notice = Some(error),
+                }
+            }
+            Message::EditModel(model) if model.len() <= 100 => self.model_draft = model,
+            Message::EditModel(_) => {}
+            Message::ApplyModel => {
+                let model = self.model_draft.trim();
+                if anthropic::valid_model(model) {
+                    self.model = model.into();
+                    self.settings_notice = Some("已应用模型设置。");
+                } else {
+                    self.settings_notice = Some("请输入有效的 Anthropic 模型 ID。");
+                }
+            }
         }
         Task::none()
+    }
+
+    fn submit(&mut self, prompt: String) -> Task<Message> {
+        if prompt.is_empty() || self.pending.is_some() || self.key_busy {
+            return Task::none();
+        }
+        if prompt.len() > anthropic::PROMPT_LIMIT {
+            self.request_notice = Some("消息太长，请缩短后再发送。");
+            return Task::none();
+        }
+        if self.key_exists == Some(false) {
+            self.request_notice = Some("请先在 AI 选项中保存 Anthropic API Key。");
+            return Task::none();
+        }
+        let index = self.active.unwrap_or_else(|| {
+            let index = self.chats.len();
+            self.chats.push(Chat {
+                mode: self.mode,
+                turns: vec![],
+                failed: None,
+            });
+            self.active = Some(index);
+            index
+        });
+        self.chats[index].failed = None;
+        let messages = anthropic::history(&self.chats[index].turns, &prompt);
+        self.pending = Some(Pending { index, prompt });
+        self.query.clear();
+        self.request_notice = None;
+        self.draft = text_editor::Content::new();
+        Task::batch([
+            Task::perform(
+                anthropic::reply(self.mode.instruction(), self.model.clone(), messages),
+                Message::Reply,
+            ),
+            scrollable_end(),
+        ])
     }
 
     fn matching_chats(&self) -> impl DoubleEndedIterator<Item = (usize, &Chat)> {
@@ -225,14 +354,15 @@ impl Assistant {
         self.chats.iter().enumerate().filter(move |(_, chat)| {
             query.is_empty()
                 || chat
-                    .prompts
+                    .turns
                     .iter()
-                    .any(|prompt| prompt.to_lowercase().contains(&query))
+                    .any(|turn| turn.content.to_lowercase().contains(&query))
+                || chat.title().to_lowercase().contains(&query)
         })
     }
 
-    pub(crate) fn view(&self) -> Element<'_, Message> {
-        view::render(self)
+    pub(crate) fn view(&self, space_for_history: bool) -> Element<'_, Message> {
+        view::render(self, space_for_history)
     }
 }
 
@@ -251,49 +381,54 @@ mod tests {
     }
 
     #[test]
-    fn suggested_prompt_creates_searchable_local_chat_on_submit() {
+    fn completed_reply_goes_to_originating_chat() {
         let mut ai = Assistant::default();
-        assert_eq!(ai.mode, Mode::Agent);
         send(&mut ai, Message::UsePrompt("解释这个错误"));
         assert!(ai.chats.is_empty());
         send(&mut ai, Message::Submit);
-        assert_eq!(ai.active, Some(0));
-        assert_eq!(ai.chats[0].prompts, ["解释这个错误"]);
+        assert_eq!(ai.pending.as_ref().map(|pending| pending.index), Some(0));
         send(&mut ai, Message::New);
+        send(&mut ai, Message::Reply(Ok("原对话的回答".into())));
+        assert_eq!(ai.active, None);
+        assert_eq!(&ai.chats[0].turns[1].content, "原对话的回答");
         send(&mut ai, Message::Search("错误".into()));
         assert_eq!(ai.matching_chats().count(), 1);
-        send(&mut ai, Message::Select(0));
-        assert_eq!(ai.active, Some(0));
     }
 
     #[test]
-    fn clear_requires_confirmation_and_draft_clear_keeps_history() {
+    fn failed_request_is_not_included_in_model_history() {
+        let mut ai = Assistant::default();
+        send(&mut ai, Message::UsePrompt("失败提示"));
+        send(&mut ai, Message::Submit);
+        send(&mut ai, Message::Reply(Err("模拟错误")));
+        assert!(ai.chats[0].turns.is_empty());
+        send(&mut ai, Message::Retry);
+        assert_eq!(ai.draft.text().trim(), "失败提示");
+    }
+
+    #[test]
+    fn blank_or_unconfigured_does_not_send() {
+        let mut ai = Assistant {
+            key_exists: Some(false),
+            ..Default::default()
+        };
+        send(&mut ai, Message::UsePrompt("保留草稿"));
+        send(&mut ai, Message::Submit);
+        assert!(ai.pending.is_none() && ai.chats.is_empty());
+        assert_eq!(ai.draft.text().trim(), "保留草稿");
+    }
+
+    #[test]
+    fn clear_requires_confirmation_after_request_finishes() {
         let mut ai = Assistant::default();
         send(&mut ai, Message::UsePrompt("测试"));
         send(&mut ai, Message::Submit);
-        send(&mut ai, Message::UsePrompt("草稿"));
-        send(&mut ai, Message::Clear);
-        assert_eq!(ai.chats.len(), 1);
-        assert!(ai.draft.text().trim().is_empty());
-        send(&mut ai, Message::RequestClearHistory);
-        ai.dismiss();
-        send(&mut ai, Message::ConfirmClearHistory);
-        assert_eq!(ai.chats.len(), 1);
         send(&mut ai, Message::RequestClearHistory);
         send(&mut ai, Message::ConfirmClearHistory);
-        assert!(ai.chats.is_empty());
-    }
-
-    #[test]
-    fn options_change_preview_only() {
-        let mut ai = Assistant::default();
-        send(&mut ai, Message::SetTarget(Target::LocalPreview));
-        send(&mut ai, Message::SetModel(Model::Custom));
-        send(&mut ai, Message::SetTools(false));
-        send(&mut ai, Message::Submit);
-        assert_eq!(ai.target, Target::LocalPreview);
-        assert_eq!(ai.model, Model::Custom);
-        assert!(!ai.tools);
+        assert_eq!(ai.chats.len(), 1);
+        send(&mut ai, Message::Reply(Ok("测试响应".into())));
+        send(&mut ai, Message::RequestClearHistory);
+        send(&mut ai, Message::ConfirmClearHistory);
         assert!(ai.chats.is_empty());
     }
 }

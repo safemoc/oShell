@@ -378,6 +378,29 @@ impl Terminals {
         Navigation::Stay
     }
 
+    pub(crate) fn diagnostic_target(
+        &self,
+        host: i64,
+        endpoint: &crate::system::ssh::Endpoint,
+    ) -> Option<Target> {
+        self.sessions.iter().rev().find_map(|session| {
+            let (request, ssh) = session.ssh.as_ref()?;
+            if request.test
+                || ssh.pending
+                || request.saved_host() != Some(host)
+                || &request.endpoint != endpoint
+            {
+                return None;
+            }
+            ssh.monitor_socket()
+                .filter(|path| path.exists())
+                .map(|socket| Target::Remote {
+                    socket,
+                    endpoint: request.endpoint.clone(),
+                })
+        })
+    }
+
     pub(crate) fn refresh_monitor(&mut self, active: Option<u64>) -> Task<Message> {
         let active = active.filter(|_| self.monitor_visible && self.ssh_prompt.is_none());
         self.monitor.sync(active);

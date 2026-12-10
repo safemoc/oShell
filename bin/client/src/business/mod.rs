@@ -2,6 +2,7 @@ pub(crate) mod ai;
 pub(crate) mod command_templates;
 pub(crate) mod files;
 pub(crate) mod hosts;
+pub(crate) mod mcp;
 pub(crate) mod notes;
 pub(crate) mod plugins;
 pub(crate) mod search;
