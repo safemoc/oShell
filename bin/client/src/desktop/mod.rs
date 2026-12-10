@@ -149,6 +149,9 @@ impl Desktop {
                 };
             }
             Message::ShowPage(page) => {
+                if self.page == Page::Settings && page != Page::Settings {
+                    self.settings.leave();
+                }
                 self.page = page;
                 self.mcp_panel = false;
                 if page == Page::Sql {
@@ -188,6 +191,9 @@ impl Desktop {
             Message::Mcp(message) => return self.update_mcp(message),
             Message::Sql(message) => return self.sql.update(message).map(Message::Sql),
             Message::ResizeAi(width) => self.ai_work_area = width,
+            Message::Settings(settings::Message::Sync(message)) => {
+                return self.settings.update_sync(message).map(Message::Settings);
+            }
             Message::Settings(message) => self.update_settings(message),
             Message::Window(action) => return action.run(),
             Message::WindowGeometryChanged(id) => {
@@ -391,6 +397,9 @@ impl Desktop {
     }
 
     fn navigate_terminal(&mut self, navigation: Navigation) -> Task<Message> {
+        if self.page == Page::Settings && !matches!(navigation, Navigation::Stay) {
+            self.settings.leave();
+        }
         match navigation {
             Navigation::Select(id) => {
                 if let Some(focus) = self.terminals.focus(id) {

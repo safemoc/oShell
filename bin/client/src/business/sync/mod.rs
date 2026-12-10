@@ -1,1 +1,222 @@
-//! 同步客户端模块入口。管理设备绑定、变更提交、增量拉取和冲突提示。
+//! Desktop-side setup and verification for the personal sync service.
+mod protocol;
+
+use crate::{
+    config,
+    style::{
+        self, ACCENT, FIELD, Icon, RED, SUCCESS, caption, heading, icon, primary, secondary,
+        surface, ui_input, ui_text,
+    },
+    system::credentials::Secret,
+};
+use iced::{
+    Center, Element, Fill, Task,
+    widget::{button, column, container, row},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, Clone)]
+pub(crate) enum Message {
+    EditEndpoint(String),
+    EditPhrase(Secret),
+    SaveAddress,
+    Verify,
+    Verified(Result<(), String>),
+}
+
+#[derive(Serialize, Deserialize)]
+struct Stored {
+    endpoint: String,
+}
+
+pub(crate) struct Settings {
+    endpoint: String,
+    phrase: Secret,
+    busy: bool,
+    info: Option<(bool, String)>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let endpoint = load_address().unwrap_or_default();
+        Self {
+            endpoint,
+            phrase: Secret::default(),
+            busy: false,
+            info: None,
+        }
+    }
+}
+
+impl Settings {
+    pub(crate) fn discard_input(&mut self) {
+        self.phrase = Secret::default();
+    }
+
+    pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::EditEndpoint(value) if !self.busy && value.len() <= 768 => {
+                self.endpoint = value;
+                self.info = None;
+            }
+            Message::EditPhrase(phrase) if !self.busy && phrase.expose().len() <= 512 => {
+                self.phrase = phrase;
+                self.info = None;
+            }
+            Message::SaveAddress if !self.busy => {
+                let result =
+                    protocol::endpoint(&self.endpoint).and_then(|url| save_address(url.as_str()));
+                self.info = Some(match result {
+                    Ok(()) => (true, "已保存服务器地址。不保存口令短语。".into()),
+                    Err(reason) => (false, reason),
+                });
+            }
+            Message::Verify if !self.busy => {
+                let endpoint = match protocol::endpoint(&self.endpoint) {
+                    Ok(endpoint) => endpoint,
+                    Err(reason) => {
+                        self.info = Some((false, reason));
+                        return Task::none();
+                    }
+                };
+                let phrase = std::mem::take(&mut self.phrase);
+                if phrase.expose().chars().count() < 6 {
+                    self.info = Some((
+                        false,
+                        "口令短语至少需要 6 个字符。建议使用 16 个以上。".into(),
+                    ));
+                    return Task::none();
+                }
+                self.busy = true;
+                self.info = None;
+                return Task::perform(protocol::verify(endpoint, phrase), Message::Verified);
+            }
+            Message::Verified(result) => {
+                self.busy = false;
+                self.info = Some(match result {
+                    Ok(()) => (true, "验证通过。没有拉取、覆盖或上传数据。".into()),
+                    Err(reason) => (false, reason),
+                });
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    pub(crate) fn view(&self) -> Element<'_, Message> {
+        let ready = !self.busy;
+        let mut form = column![
+            row![
+                icon(Icon::Cloud, ACCENT, 21),
+                heading("自建同步服务").size(19)
+            ]
+            .align_y(Center)
+            .spacing(8),
+            caption("不用账号或设备绑定。服务器地址可以保存；短语仅用于本次验证。"),
+            heading("HTTPS 服务器地址").size(12),
+            ui_input("https://sync.example.com", &self.endpoint)
+                .padding([8, 10])
+                .style(style::input)
+                .on_input(Message::EditEndpoint),
+            heading("同步口令短语").size(12),
+            ui_input("至少 6 个字符，建议 16 个以上", self.phrase.expose())
+                .secure(true)
+                .padding([8, 10])
+                .style(style::input)
+                .on_input(|text| Message::EditPhrase(Secret::new(text)))
+                .on_submit(Message::Verify),
+            row![
+                button(ui_text("保存地址"))
+                    .style(secondary)
+                    .padding([6, 10])
+                    .on_press_maybe(ready.then_some(Message::SaveAddress)),
+                button(ui_text(if ready {
+                    "验证连接"
+                } else {
+                    "正在验证…"
+                }))
+                .style(primary)
+                .padding([6, 10])
+                .on_press_maybe(ready.then_some(Message::Verify)),
+            ]
+            .spacing(8),
+            caption("需要可信 HTTPS 证书。验证连接不会改动当前电脑或服务器里的同步数据。").size(11),
+        ]
+        .spacing(10)
+        .width(Fill);
+        if let Some((ok, info)) = &self.info {
+            form = form.push(
+                ui_text(info)
+                    .style(if *ok { SUCCESS } else { RED }.text_style())
+                    .size(12),
+            );
+        }
+        container(form)
+            .max_width(620)
+            .width(Fill)
+            .padding(14)
+            .style(|theme| surface(theme, FIELD, 8))
+            .into()
+    }
+}
+
+fn address_file() -> Option<PathBuf> {
+    config::config_path().and_then(|p| p.parent().map(|dir| dir.join("sync-endpoint.toml")))
+}
+
+fn load_address() -> Option<String> {
+    let text = fs::read_to_string(address_file()?).ok()?;
+    let setting: Stored = toml::from_str(&text).ok()?;
+    protocol::endpoint(&setting.endpoint)
+        .ok()
+        .map(|url| url.to_string())
+}
+
+fn save_address(endpoint: &str) -> Result<(), String> {
+    let path = address_file().ok_or("找不到可写入的 oShell 配置目录。")?;
+    write_address(&path, endpoint).map_err(|_| "无法保存同步服务器地址。".into())
+}
+
+fn write_address(path: &Path, endpoint: &str) -> io::Result<()> {
+    let directory = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing config directory"))?;
+    fs::create_dir_all(directory)?;
+    let text = toml::to_string(&Stored {
+        endpoint: endpoint.into(),
+    })
+    .map_err(io::Error::other)?;
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(text.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn saving_address_only_records_endpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            endpoint: "https://sync.example.com/private".into(),
+            phrase: Secret::new("should-not-be-saved".into()),
+            busy: false,
+            info: None,
+        };
+        let path = tmp.path().join("sync-endpoint.toml");
+        write_address(&path, &settings.endpoint).unwrap();
+        let text = fs::read_to_string(path).unwrap();
+        assert!(!text.contains("should-not-be-saved"));
+        assert_eq!(
+            toml::from_str::<Stored>(&text).unwrap().endpoint,
+            settings.endpoint
+        );
+    }
+}

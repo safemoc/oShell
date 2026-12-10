@@ -8,6 +8,7 @@ use iced::{
     widget::{button, column, container, operation, row, rule, scrollable},
 };
 
+use super::sync;
 use crate::style::{
     ACCENT, ACCENT_SURFACE, BORDER, FIELD, Icon, MUTED, PANEL, SIDEBAR, TEXT, caption, card,
     heading, icon, input, quiet, secondary, selected, surface, ui_input, ui_text,
@@ -106,6 +107,7 @@ pub(crate) enum Message {
     Open(&'static str),
     Back,
     Appearance(AppearanceEdit),
+    Sync(sync::Message),
 }
 
 #[derive(Default)]
@@ -114,6 +116,7 @@ pub(crate) struct Settings {
     search: String,
     entry: Option<&'static str>,
     appearance: Preferences,
+    sync: sync::Settings,
 }
 
 impl Settings {
@@ -124,11 +127,17 @@ impl Settings {
     pub(crate) fn update(&mut self, message: Message) {
         match message {
             Message::Section(section) => {
+                if section != Section::Sync {
+                    self.sync.discard_input();
+                }
                 self.section = section;
                 self.search.clear();
                 self.entry = None;
             }
             Message::Search(query) => {
+                if !query.trim().is_empty() {
+                    self.sync.discard_input();
+                }
                 self.search = query;
                 self.entry = None;
             }
@@ -137,9 +146,21 @@ impl Settings {
                 self.search.clear();
                 self.entry = Some(entry);
             }
-            Message::Back => self.entry = None,
+            Message::Back => {
+                self.entry = None;
+                self.sync.discard_input();
+            }
             Message::Appearance(edit) => self.appearance.edit(edit),
+            Message::Sync(_) => {}
         }
+    }
+
+    pub(crate) fn update_sync(&mut self, message: sync::Message) -> Task<Message> {
+        self.sync.update(message).map(Message::Sync)
+    }
+
+    pub(crate) fn leave(&mut self) {
+        self.sync.discard_input();
     }
 
     pub(crate) fn focus_search(&self) -> Task<Message> {
@@ -220,6 +241,13 @@ impl Settings {
         ]
         .spacing(19);
         if !query.is_empty() {
+            if Section::Sync.matches(&query) {
+                content = content.push(
+                    button(ui_text("云同步 · 自建服务器"))
+                        .style(secondary)
+                        .on_press(Message::Section(Section::Sync)),
+                );
+            }
             content = content.push(search_results(&query));
         } else if let Some(entry) = self.entry {
             let details = match entry {
@@ -245,6 +273,8 @@ impl Settings {
                 .width(Fill)
                 .style(|theme| card(theme, PANEL, 9)),
             );
+        } else if self.section == Section::Sync {
+            content = content.push(self.sync.view().map(Message::Sync));
         } else if self.section == Section::Basic {
             for &(group, entries) in BASIC_GROUPS {
                 content = content.push(option_group(group, entries));

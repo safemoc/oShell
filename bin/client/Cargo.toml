@@ -7,6 +7,10 @@ description = "A local-first SSH desktop workspace"
 publish = false
 
 [dependencies]
+argon2 = "0.5"
+base64 = "0.22"
+opaque-ke = { version = "=4.0.1", features = ["argon2", "std"] }
+sha2 = "0.10"
 sqlx-core = { version = "=0.8.6", features = ["_rt-tokio", "_tls-rustls-ring-webpki"] }
 sqlx-postgres = { version = "=0.8.6", features = ["json", "uuid"] }
 sqlx-mysql = "=0.8.6"
