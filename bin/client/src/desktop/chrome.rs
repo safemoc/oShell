@@ -1,8 +1,8 @@
 use iced::{
-    Border, Color, ContentFit, Element, Fill, Length, Shadow, Size, Task, Theme, Vector, color,
-    mouse,
-    theme::{self, Base},
-    widget::{Space, button, column, container, mouse_area, row, scrollable, stack, svg, tooltip},
+    Border, ContentFit, Element, Fill, Length, Size, Task, Theme, color, mouse,
+    widget::{
+        Space, button, column, container, image, mouse_area, row, scrollable, stack, svg, tooltip,
+    },
     window::{self, Direction},
 };
 
@@ -16,72 +16,47 @@ use super::{
     },
 };
 
-const CLIENT_SHADOW: bool = cfg!(target_os = "linux");
-const SHADOW_MARGIN: f32 = 18.0;
-const OUTLINE_WIDTH: f32 = 1.0;
+const OUTLINE_WIDTH: f32 = if cfg!(target_os = "linux") { 1.0 } else { 0.0 };
 
 pub(super) fn window_settings() -> window::Settings {
-    // Keep the initial and minimum content sizes when the compositor needs us to draw the shadow.
-    let extra = if CLIENT_SHADOW {
-        2.0 * (SHADOW_MARGIN + OUTLINE_WIDTH)
-    } else {
-        0.0
-    };
+    let extra = 2.0 * OUTLINE_WIDTH;
+    let pixels = super::app_icon(include_bytes!("../../assets/icons/128.png"));
+    let (width, height) = pixels.dimensions();
     window::Settings {
         size: Size::new(1400.0 + extra, 900.0 + extra),
         min_size: Some(Size::new(720.0 + extra, 460.0 + extra)),
         decorations: false,
-        transparent: CLIENT_SHADOW,
-        #[cfg(target_os = "windows")]
+        icon: window::icon::from_rgba(pixels.into_raw(), width, height).ok(),
+        // Match the oShell.desktop basename on Wayland and the WM_CLASS on X11.
+        #[cfg(target_os = "linux")]
         platform_specific: window::settings::PlatformSpecific {
-            undecorated_shadow: true,
+            application_id: env!("CARGO_PKG_NAME").into(),
             ..Default::default()
         },
         ..Default::default()
     }
 }
 
-pub(super) fn window_style(theme: &Theme) -> theme::Style {
-    let mut style = theme.base();
-    if CLIENT_SHADOW {
-        style.background_color = Color::TRANSPARENT;
-    }
-    style
-}
-
 pub(super) fn window_surface(
     content: Element<'_, Message>,
     maximized: bool,
 ) -> Element<'_, Message> {
-    if !CLIENT_SHADOW {
+    if OUTLINE_WIDTH == 0.0 {
         return content;
     }
 
-    let shadowed = !maximized;
-    let surface = container(content)
-        .padding(if shadowed { OUTLINE_WIDTH } else { 0.0 })
+    let width = if maximized { 0.0 } else { OUTLINE_WIDTH };
+    container(content)
+        .padding(width)
         .width(Fill)
         .height(Fill)
         .style(move |theme| {
-            let mut style = surface(theme, CANVAS, 0);
-            if shadowed {
-                style.border = Border {
-                    color: BORDER.resolve(theme),
-                    width: OUTLINE_WIDTH,
-                    ..Border::default()
-                };
-                style.shadow = Shadow {
-                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.65),
-                    offset: Vector::new(0.0, 4.0),
-                    blur_radius: 14.0,
-                };
-            }
-            style
-        });
-    container(surface)
-        .padding(if shadowed { SHADOW_MARGIN } else { 0.0 })
-        .width(Fill)
-        .height(Fill)
+            surface(theme, CANVAS, 0).border(Border {
+                color: BORDER.resolve(theme),
+                width,
+                ..Border::default()
+            })
+        })
         .into()
 }
 
@@ -90,6 +65,7 @@ pub(super) enum WindowAction {
     Drag,
     Resize(Direction),
     Minimize,
+    Restore,
     Maximize,
     Close,
 }
@@ -100,6 +76,7 @@ impl WindowAction {
             Self::Drag => window::drag(id),
             Self::Resize(direction) => window::drag_resize(id, direction),
             Self::Minimize => window::minimize(id, true),
+            Self::Restore => window::minimize(id, false).chain(window::gain_focus(id)),
             Self::Maximize => window::toggle_maximize(id),
             Self::Close => window::close(id),
         })
@@ -111,15 +88,13 @@ const TITLEBAR_LOGO_SIZE: u32 = 26;
 const TITLEBAR_HEIGHT: f32 = 35.0;
 
 pub(super) fn titlebar(page: Page) -> Element<'static, Message> {
+    static LOGO: std::sync::LazyLock<image::Handle> = std::sync::LazyLock::new(|| {
+        image::Handle::from_bytes(include_bytes!("../../assets/icons/64.png").as_slice())
+    });
     let brand = row![
-        container(
-            svg(svg::Handle::from_memory(
-                include_bytes!("../../assets/icons/mo.svg").as_slice()
-            ))
+        image(LOGO.clone())
             .width(TITLEBAR_LOGO_SIZE)
             .height(TITLEBAR_LOGO_SIZE),
-        )
-        .padding(iced::padding::bottom(8)),
         heading("oShell"),
     ]
     .align_y(iced::Center)

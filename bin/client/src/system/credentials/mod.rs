@@ -2,7 +2,7 @@ use std::fmt;
 
 use zeroize::Zeroizing;
 
-const SERVICE: &str = "com.safemoc.oshell.ssh";
+const SERVICE: &str = super::PROFILE.ssh_service;
 
 #[derive(Clone, Default)]
 pub(crate) struct Secret(Zeroizing<String>);

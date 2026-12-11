@@ -17,7 +17,7 @@ pub(super) fn data_dir() -> io::Result<PathBuf> {
             .or_else(|| env::home_dir().map(|home| home.join(".local/share")))
     };
     base.filter(|base| base.is_absolute())
-        .map(|base| base.join("oShell"))
+        .map(|base| base.join(super::PROFILE.directory))
         .ok_or_else(|| io::Error::other("找不到应用数据目录"))
 }
 

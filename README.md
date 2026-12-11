@@ -48,6 +48,15 @@ Windows · macOS · Debian / Ubuntu
 
 主机配置保存在本机，选择保存的 SSH 密码会放在操作系统的凭据库里。不配置同步服务也能使用 oShell。
 
+默认情况下，`cargo run` 使用独立的开发数据。安装版和 `cargo run --release` 继续使用原有数据。首次以调试模式启动时，oShell 不会复制原有的主机、设置或凭据。
+
+| Linux 默认路径 | 调试版 | 正式版 |
+| --- | --- | --- |
+| 主机库、SQL 工作区和日志 | `~/.local/share/oShell-dev/` | `~/.local/share/oShell/` |
+| 外观设置和同步服务器地址 | `~/.config/oShell-dev/` | `~/.config/oShell/` |
+
+自定义了 `XDG_DATA_HOME` 或 `XDG_CONFIG_HOME` 时，对应目录会跟随这些设置。各平台都按 Rust 的 `debug_assertions` 区分环境，保存的 SSH 密码和 AI API Key 也分开存放。手动选择的 SSH 私钥和外部数据库仍指向原文件或服务。
+
 如果你有自建服务器，目前可以在**设置 → 云同步**验证连接，短语不会保存在客户端。**这版还不能把主机配置上传到服务器，或在另一台电脑上恢复。**
 
 ## 反馈问题

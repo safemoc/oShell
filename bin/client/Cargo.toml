@@ -1,5 +1,5 @@
 [package]
-name = "oshell-client"
+name = "oShell"
 version = "0.1.0"
 edition = "2024"
 authors = ["oShell contributors"]
@@ -19,7 +19,8 @@ axum = "0.8.9"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
 serde_json = "1"
 subtle = "2"
-iced = { version = "0.14.0", features = ["advanced", "svg", "tokio"] }
+iced = { version = "0.14.0", features = ["advanced", "image-without-codecs", "svg", "tokio"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 iced_term = "0.8.0"
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "async-secret-service", "tokio", "crypto-rust"] }
 rusqlite = { version = "0.37", features = ["bundled", "hooks"] }
@@ -32,6 +33,15 @@ unicode-script = "0.5"
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = "0.3"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+tray-icon = { version = "0.21", default-features = false }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
 [dev-dependencies]
 iced_runtime = "0.14"
 
@@ -40,6 +50,7 @@ product-name = "oShell"
 identifier = "com.safemoc.oshell"
 out-dir = "../../dist"
 category = "DeveloperTool"
+icons = ["assets/icons/*.png", "assets/icons/oShell.ico"]
 resources = [
     { src = "assets/fonts/OFL.txt", target = "licenses/JetBrainsMono-OFL.txt" },
     { src = "assets/fonts/NotoSansCJK-OFL.txt", target = "licenses/NotoSansCJK-OFL.txt" },

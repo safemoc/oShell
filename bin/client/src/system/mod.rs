@@ -5,3 +5,43 @@ pub(crate) mod ssh;
 pub(crate) mod storage;
 pub(crate) mod terminal;
 pub(crate) mod transfer;
+
+pub(crate) struct StorageProfile {
+    pub(crate) directory: &'static str,
+    pub(crate) ssh_service: &'static str,
+    pub(crate) ai_service: &'static str,
+}
+
+// Keep files and keyring entries in the same build profile.
+pub(crate) const PROFILE: StorageProfile = if cfg!(debug_assertions) {
+    StorageProfile {
+        directory: "oShell-dev",
+        ssh_service: "com.safemoc.oshell.dev.ssh",
+        ai_service: "com.safemoc.oshell.dev.ai",
+    }
+} else {
+    StorageProfile {
+        directory: "oShell",
+        ssh_service: "com.safemoc.oshell.ssh",
+        ai_service: "com.safemoc.oshell.ai",
+    }
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_and_keyring_use_the_same_build_profile() {
+        let (directory, service) = if cfg!(debug_assertions) {
+            ("oShell-dev", "com.safemoc.oshell.dev")
+        } else {
+            ("oShell", "com.safemoc.oshell")
+        };
+        assert!(storage::data_dir().unwrap().ends_with(directory));
+        let config = crate::config::config_path().unwrap();
+        assert!(config.ends_with(std::path::Path::new(directory).join("config.toml")));
+        assert_eq!(PROFILE.ssh_service, format!("{service}.ssh"));
+        assert_eq!(PROFILE.ai_service, format!("{service}.ai"));
+    }
+}

@@ -1,5 +1,6 @@
 mod chrome;
 mod fonts;
+mod tray;
 
 use iced::{
     Element, Fill, Pixels, Subscription, Task, Theme,
@@ -23,6 +24,12 @@ use crate::{
 };
 use chrome::WindowAction;
 
+fn app_icon(bytes: &[u8]) -> image::RgbaImage {
+    image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+        .expect("valid bundled oShell icon")
+        .into_rgba8()
+}
+
 pub(crate) fn run() -> iced::Result {
     let font = config::typography();
     fonts::configure(font.cjk_family());
@@ -34,13 +41,14 @@ pub(crate) fn run() -> iced::Result {
             ..iced::Settings::default()
         })
         .theme(|desktop: &Desktop| desktop.theme.clone())
-        .style(|_, theme| chrome::window_style(theme))
         .subscription(Desktop::subscription)
         .window(chrome::window_settings())
         .run()
 }
 
 struct Desktop {
+    #[cfg(any(windows, target_os = "macos"))]
+    tray: Option<tray_icon::TrayIcon>,
     theme: Theme,
     hosts: Library,
     files: files::Files,
@@ -95,6 +103,8 @@ enum Message {
     ShowPage(Page),
     Settings(settings::Message),
     Window(WindowAction),
+    #[cfg(any(windows, target_os = "macos"))]
+    StartTray,
     WindowGeometryChanged(window::Id),
     WindowMaximized(bool),
     Terminal(terminal::Message),
@@ -108,6 +118,8 @@ enum Message {
 impl Desktop {
     fn new() -> Self {
         Self {
+            #[cfg(any(windows, target_os = "macos"))]
+            tray: None,
             theme: style::theme(crate::config::appearance()),
             hosts: Library::new(),
             files: files::Files::default(),
@@ -196,6 +208,8 @@ impl Desktop {
             }
             Message::Settings(message) => self.update_settings(message),
             Message::Window(action) => return action.run(),
+            #[cfg(any(windows, target_os = "macos"))]
+            Message::StartTray => return tray::start(&mut self.tray),
             Message::WindowGeometryChanged(id) => {
                 return window::is_maximized(id).map(Message::WindowMaximized);
             }
@@ -425,6 +439,13 @@ impl Desktop {
                 .subscription(self.page.terminal())
                 .map(Message::Terminal),
         ];
+        #[cfg(target_os = "linux")]
+        subscriptions.push(Subscription::run(tray::events));
+        // Native tray icons need a running event loop on the UI thread.
+        #[cfg(any(windows, target_os = "macos"))]
+        if self.tray.is_none() {
+            subscriptions.push(window::open_events().map(|_| Message::StartTray));
+        }
         if self.mcp.running() {
             subscriptions.push(
                 iced::time::every(Duration::from_millis(250))

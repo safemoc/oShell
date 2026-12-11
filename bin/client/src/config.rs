@@ -166,7 +166,10 @@ pub(crate) fn config_path() -> Option<PathBuf> {
             .filter(|path| path.is_absolute())
             .or_else(|| env::home_dir().map(|home| home.join(".config")))
     };
-    base.map(|directory| directory.join("oShell/config.toml"))
+    base.map(|base| {
+        base.join(crate::system::PROFILE.directory)
+            .join("config.toml")
+    })
 }
 
 fn load() -> Config {
