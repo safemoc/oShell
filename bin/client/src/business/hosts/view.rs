@@ -23,16 +23,13 @@ use crate::{
     style::{
         ACCENT, ACCENT_SURFACE, BORDER, FIELD, GOLD, Icon, LARGE_PANEL, MUTED, ON_PRIMARY, PANEL,
         RED, SCRIM, SIDEBAR, SUCCESS, TEXT, UiColor, caption, card, heading, icon, input,
-        line_height, primary, quiet, secondary, section_heading, selected, surface, ui_input,
-        ui_text,
+        line_height,
+        panel::{PAGE_GAP, PAGE_INSET, PAGE_TOP_INSET, page_padding},
+        primary, quiet, secondary, section_heading, selected, surface, ui_input, ui_text,
     },
     system::{credentials::Secret, storage::hosts::SavedCredential},
 };
 
-const PAGE_INSET: u32 = 10;
-const PAGE_TOP_INSET: u32 = 4;
-const PAGE_LEFT_INSET: u32 = 2;
-const PAGE_GAP: u32 = 8;
 const CONTENT_INSET: u32 = 26;
 const HEADER_TOP: u32 = 24;
 const ACTION_TOP: u32 = 6;
@@ -121,14 +118,7 @@ impl Library {
                 .height(Fill);
                 content = content.push(drawer);
             }
-            container(content)
-                .padding(
-                    iced::padding::all(PAGE_INSET)
-                        .top(PAGE_TOP_INSET)
-                        .bottom(PAGE_TOP_INSET)
-                        .left(PAGE_LEFT_INSET),
-                )
-                .into()
+            container(content).padding(page_padding()).into()
         });
         let context_host = match self.dialog {
             Some(Dialog::HostContext(id, _)) => Some(id),
@@ -825,7 +815,7 @@ impl Library {
 }
 
 fn pane_widths(page: f32, progress: f32) -> (f32, f32, f32) {
-    let available = page - (PAGE_LEFT_INSET + PAGE_INSET + PAGE_GAP) as f32;
+    let available = page - page_padding().x() - PAGE_GAP as f32;
     let details = (page * 0.25).clamp(168.0, 268.0);
     let sidebar = if page < 510.0 { 174.0_f32 } else { 204.0 };
     let compact_sidebar = sidebar.min((available - details - PAGE_GAP as f32 - 194.0).max(114.0));

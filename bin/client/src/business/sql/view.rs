@@ -1,7 +1,7 @@
 use super::{Edit, Field, Kind, Message, Profile, QueryResult, Workspace, age};
 use crate::style::control::button;
 use crate::style::{
-    self, ACCENT, FIELD, Icon, MUTED, PANEL, RED, SUCCESS, caption, heading, icon, primary, quiet,
+    self, FIELD, Icon, MUTED, PANEL, RED, SUCCESS, caption, heading, icon, primary, quiet,
     secondary, selected, surface, ui_input, ui_text,
 };
 use iced::{
@@ -14,20 +14,14 @@ use iced::{
 type View<'a> = Element<'a, Message>;
 
 pub(super) fn render(ws: &Workspace) -> View<'_> {
-    let mut hosts = column![
-        row![
-            heading("连接")
-                .size(style::type_size(style::Type::Section))
-                .width(Fill),
-            button(icon(Icon::Plus, ACCENT, 15))
-                .compact()
-                .padding(5)
-                .style(quiet)
-                .on_press_maybe(ws.busy.is_none().then_some(Message::New)),
-        ]
-        .align_y(Center)
+    let header = row![
+        heading("连接")
+            .size(style::type_size(style::Type::Section))
+            .width(Fill),
+        action("新建连接", Message::New, ws.busy.is_none(), true),
     ]
-    .spacing(6);
+    .align_y(Center);
+    let mut hosts = column![].spacing(6);
     if ws.profiles.is_empty() {
         hosts = hosts.push(caption("还没有数据库连接").size(style::type_size(style::Type::Body)));
     }
@@ -58,13 +52,11 @@ pub(super) fn render(ws: &Workspace) -> View<'_> {
             .on_press_maybe(ws.busy.is_none().then(|| Message::Pick(profile.id.clone()))),
         );
     }
-    let connections = style::panel::card(
-        container(scrollable(hosts).height(Fill))
+    let connections = style::panel::pane(
+        container(column![header, scrollable(hosts).height(Fill)].spacing(8))
             .width(192)
             .padding(style::SPACE_MD)
             .height(Fill),
-        PANEL,
-        12.0,
     );
     let mut main = column![].spacing(9).width(Fill).height(Fill);
     if let Some(edit) = &ws.edit {
@@ -105,24 +97,13 @@ pub(super) fn render(ws: &Workspace) -> View<'_> {
             main = main.push(caption(status));
         }
     }
-    let main = container(main).padding([0, 10]).width(Fill).height(Fill);
-    container(
-        column![
-            row![
-                heading("SQL 管理")
-                    .size(style::type_size(style::Type::Title))
-                    .width(Fill),
-                action("新建连接", Message::New, ws.busy.is_none(), true)
-            ]
-            .align_y(Center),
-            row![connections, main].spacing(8).height(Fill)
-        ]
-        .spacing(10),
-    )
-    .padding(12)
-    .width(Fill)
-    .height(Fill)
-    .into()
+    let main = style::panel::pane(
+        container(main)
+            .padding(style::SPACE_MD)
+            .width(Fill)
+            .height(Fill),
+    );
+    style::panel::workspace(row![connections, main])
 }
 
 fn profile_form(edit: &Edit, enabled: bool) -> View<'_> {

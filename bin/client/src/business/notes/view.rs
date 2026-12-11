@@ -7,7 +7,7 @@ use crate::style::{
 use iced::{
     Color, Element, Fill, Length, Padding, Theme, color,
     widget::{
-        Space, button as native_button, column, container, row, rule, scrollable, sensor, svg,
+        Space, button as native_button, column, container, row, scrollable, sensor, svg,
         text::Wrapping, tooltip,
     },
 };
@@ -17,24 +17,30 @@ const HELP: &str = "记录服务器配置、部署步骤和服务备注。请勿
 pub(super) fn render(notes: &Notes) -> Element<'_, Message> {
     let visible = notes.visible();
     let (nav_width, list_width) = widths(notes.width);
-    let body = row![
-        container(nav(notes)).width(nav_width).height(Fill),
-        divider(),
-        container(list(notes, &visible, list_width))
-            .width(list_width)
-            .height(Fill),
-        divider(),
-        container(detail(notes)).width(Fill).height(Fill),
-    ]
-    .width(Fill)
-    .height(Fill);
+    let page = style::panel::workspace(row![
+        style::panel::pane(
+            container(nav(notes, nav_width < 120.0))
+                .width(nav_width)
+                .height(Fill)
+        ),
+        style::panel::pane(
+            container(list(notes, &visible, list_width))
+                .width(list_width)
+                .height(Fill)
+        ),
+        style::panel::pane(container(detail(notes)).width(Fill).height(Fill)),
+    ]);
 
-    sensor(style::panel::continuous(body.into(), style::LARGE_PANEL))
+    sensor(page)
         .key("notes")
         .anticipate(2)
         .on_show(|size| Message::Resize(size.width))
         .on_resize(|size| Message::Resize(size.width))
         .into()
+}
+
+fn column_space(width: f32) -> f32 {
+    width - style::panel::page_padding().x() - 2.0 * style::panel::PAGE_GAP as f32
 }
 
 fn widths(width: f32) -> (f32, f32) {
@@ -43,7 +49,10 @@ fn widths(width: f32) -> (f32, f32) {
     } else if width >= 760.0 {
         (158.0, 250.0)
     } else {
-        (108.0, 184.0)
+        (
+            108.0,
+            (column_space(width) - 108.0 - 200.0).clamp(160.0, 184.0),
+        )
     }
 }
 
@@ -51,18 +60,7 @@ fn tone(theme: &Theme, dark: Color, light: Color) -> Color {
     if style::is_light(theme) { light } else { dark }
 }
 
-fn divider() -> Element<'static, Message> {
-    rule::vertical(1)
-        .style(|theme| rule::Style {
-            color: tone(theme, color!(0x252527), color!(0xe0e2e7)),
-            radius: 0.0.into(),
-            fill_mode: rule::FillMode::Full,
-            snap: true,
-        })
-        .into()
-}
-
-fn nav(notes: &Notes) -> Element<'_, Message> {
+fn nav(notes: &Notes, compact: bool) -> Element<'_, Message> {
     let mut entries = column![
         container(caption("笔记").size(style::type_size(style::Type::Small))).padding([2, 8])
     ]
@@ -80,8 +78,8 @@ fn nav(notes: &Notes) -> Element<'_, Message> {
                     symbol,
                     heading(filter.label())
                         .size(style::type_size(style::Type::Body))
-                        .wrapping(Wrapping::None),
-                    Space::new().width(Fill),
+                        .wrapping(Wrapping::None)
+                        .width(Fill),
                     heading(
                         notes
                             .notes
@@ -92,11 +90,11 @@ fn nav(notes: &Notes) -> Element<'_, Message> {
                     )
                     .size(style::type_size(style::Type::Body)),
                 ]
-                .spacing(7)
+                .spacing(if compact { 3 } else { 7 })
                 .align_y(iced::Center),
             )
             .width(Fill)
-            .padding([6, 8])
+            .padding([6, if compact { 4 } else { 8 }])
             .on_press(Message::Filter(filter))
             .style(move |theme, status| row_style(theme, status, notes.filter == filter, false)),
         );
@@ -495,12 +493,12 @@ fn control<'a>(label: &'static str, message: Message) -> Element<'a, Message> {
 
 #[cfg(test)]
 mod tests {
-    use super::widths;
+    use super::{column_space, widths};
     #[test]
     fn compact_columns_leave_room_for_details() {
         for width in [500.0, 650.0, 770.0, 1050.0, 1350.0] {
             let (nav, list) = widths(width);
-            assert!(width - nav - list - 2.0 >= 200.0);
+            assert!(column_space(width) - nav - list >= 200.0);
         }
     }
 }

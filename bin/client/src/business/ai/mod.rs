@@ -5,7 +5,7 @@ mod view;
 use crate::system::credentials::Secret;
 use anthropic::{DEFAULT_MODEL, Turn};
 use iced::{
-    Element, Task,
+    Task,
     widget::{operation, text_editor},
 };
 
@@ -359,10 +359,6 @@ impl Assistant {
                     .any(|turn| turn.content.to_lowercase().contains(&query))
                 || chat.title().to_lowercase().contains(&query)
         })
-    }
-
-    pub(crate) fn view(&self, space_for_history: bool) -> Element<'_, Message> {
-        view::render(self, space_for_history)
     }
 }
 

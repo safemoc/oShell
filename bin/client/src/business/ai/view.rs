@@ -12,10 +12,6 @@ use iced::{
     },
 };
 
-fn workspace_color(theme: &Theme) -> Color {
-    style::LARGE_PANEL.resolve(theme)
-}
-
 fn divider(theme: &Theme) -> rule::Style {
     rule::Style {
         color: if style::is_light(theme) {
@@ -35,27 +31,42 @@ fn dim(theme: &Theme) -> Color {
     }
 }
 
-pub(super) fn render(ai: &Assistant, space_for_history: bool) -> Element<'_, Message> {
-    let compact = ai.width < 940.;
-    let mut layout = row![].width(Fill).height(Fill);
-    if ai.history && space_for_history {
-        layout = layout
-            .push(sidebar(ai, compact))
-            .push(rule::vertical(1).style(divider));
+impl Assistant {
+    pub(crate) fn view<'a, M: 'a>(
+        &'a self,
+        space_for_history: bool,
+        map: fn(Message) -> M,
+        badge: Element<'a, M>,
+    ) -> Element<'a, M> {
+        let compact = self.width < 940.0;
+        let mut layout = row![]
+            .spacing(style::panel::PAGE_GAP)
+            .width(Fill)
+            .height(Fill);
+        let mut chat_width = self.width;
+        if self.history && space_for_history {
+            let width = if compact { 212 } else { 280 };
+            chat_width -= (width + style::panel::PAGE_GAP) as f32;
+            layout = layout.push(style::panel::pane(sidebar(self, compact, width).map(map)));
+        }
+        let tight = chat_width < 400.0;
+        let header = row![toolbar(self, tight).map(map), badge]
+            .spacing(if tight { 4 } else { 8 })
+            .padding([8, if tight { 8 } else { 16 }])
+            .align_y(Center);
+        let chat = column![header, conversation(self, compact).map(map)]
+            .width(Fill)
+            .height(Fill);
+        sensor(layout.push(style::panel::pane(chat)))
+            .key("ai-assistant")
+            .anticipate(2)
+            .on_show(move |s| map(Message::Resize(s.width)))
+            .on_resize(move |s| map(Message::Resize(s.width)))
+            .into()
     }
-    let body = container(layout.push(workspace(ai, compact)))
-        .width(Fill)
-        .height(Fill);
-    sensor(style::panel::continuous(body.into(), style::LARGE_PANEL))
-        .key("ai-assistant")
-        .anticipate(2)
-        .on_show(|s| Message::Resize(s.width))
-        .on_resize(|s| Message::Resize(s.width))
-        .into()
 }
 
-fn sidebar(ai: &Assistant, compact: bool) -> Element<'_, Message> {
-    let width = if compact { 212 } else { 280 };
+fn sidebar(ai: &Assistant, compact: bool, width: u32) -> Element<'_, Message> {
     let heading_row = row![
         column![
             heading("AI").size(style::type_size(style::Type::Title)),
@@ -174,33 +185,42 @@ fn sidebar(ai: &Assistant, compact: bool) -> Element<'_, Message> {
         .into()
 }
 
-fn workspace(ai: &Assistant, compact: bool) -> Element<'_, Message> {
-    let controls = row![
+fn toolbar(ai: &Assistant, tight: bool) -> Element<'_, Message> {
+    let history = action_icon(
+        Icon::Clock,
+        if ai.history {
+            "隐藏会话"
+        } else {
+            "显示会话"
+        },
+        Some(Message::ToggleHistory),
+    );
+    let new = action_icon(Icon::Plus, "新对话", Some(Message::New));
+    if tight {
+        return row![
+            history,
+            new,
+            action_icon(Icon::Sliders, "AI 选项", Some(Message::Options))
+        ]
+        .spacing(2)
+        .width(Fill)
+        .wrap()
+        .into();
+    }
+    row![
         icon(Icon::Sparkles, MUTED, 17),
         heading("AI 助手").size(style::type_size(style::Type::Body)),
-        action_icon(
-            Icon::Clock,
-            if ai.history {
-                "隐藏会话"
-            } else {
-                "显示会话"
-            },
-            Some(Message::ToggleHistory)
-        ),
-        action_icon(Icon::Plus, "新对话", Some(Message::New)),
-    ]
-    .spacing(7)
-    .align_y(Center);
-    let header = row![
-        controls,
+        history,
+        new,
         Space::new().width(Fill),
         command_button("AI 选项", Message::Options, true, false),
     ]
-    .align_y(Center);
-    let header = container(header)
-        .padding([8, 16])
-        .width(Fill)
-        .style(|t| surface(t, workspace_color(t), 0));
+    .spacing(7)
+    .align_y(Center)
+    .into()
+}
+
+fn conversation(ai: &Assistant, compact: bool) -> Element<'_, Message> {
     let thread = match ai.active.and_then(|index| ai.chats.get(index)) {
         Some(chat) => transcript(
             chat,
@@ -214,7 +234,6 @@ fn workspace(ai: &Assistant, compact: bool) -> Element<'_, Message> {
         .height(Fill)
         .id("ai-preview-thread");
     column![
-        header,
         centered(dialog(ai), 848, [0, 16]),
         middle,
         centered(composer(ai, compact), 848, [0, 16])

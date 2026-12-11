@@ -1,9 +1,35 @@
 use iced::{
     Color, Element, Fill, Point, Rectangle, Renderer, Size, Theme, mouse,
-    widget::{canvas, stack},
+    widget::{Row, canvas, stack},
 };
 
-use super::UiColor;
+use super::{HOSTS_PANEL, UiColor};
+
+pub(crate) const PAGE_INSET: u32 = 10;
+pub(crate) const PAGE_TOP_INSET: u32 = 4;
+pub(crate) const PAGE_GAP: u32 = 8;
+const PANEL_RADIUS: f32 = 12.0;
+
+pub(crate) fn page_padding() -> iced::Padding {
+    iced::padding::all(PAGE_INSET)
+        .vertical(PAGE_TOP_INSET)
+        .left(2)
+}
+
+pub(crate) fn workspace<'a, Message: 'a>(panes: Row<'a, Message>) -> Element<'a, Message> {
+    panes
+        .spacing(PAGE_GAP)
+        .padding(page_padding())
+        .width(Fill)
+        .height(Fill)
+        .into()
+}
+
+pub(crate) fn pane<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    card(content, HOSTS_PANEL, PANEL_RADIUS)
+}
 
 pub(crate) fn continuous<'a, Message: 'a>(
     content: Element<'a, Message>,
@@ -106,7 +132,10 @@ impl<Message> canvas::Program<Message> for PanelPaint {
         _: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        frame.fill(&panel_path(bounds.size(), 12.0), self.0.resolve(theme));
+        frame.fill(
+            &panel_path(bounds.size(), PANEL_RADIUS),
+            self.0.resolve(theme),
+        );
         vec![frame.into_geometry()]
     }
 }

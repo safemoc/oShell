@@ -1,7 +1,7 @@
 use crate::style::control::button;
 use iced::{
     Center, Element, Fill, color,
-    widget::{Space, column, container, row, rule, scrollable, sensor, text::Wrapping, tooltip},
+    widget::{Space, column, container, row, scrollable, sensor, text::Wrapping, tooltip},
 };
 
 use super::{CATEGORIES, Commands, Filter, Menu, Message, QUERY_ID, Snippet, variable_names};
@@ -10,33 +10,18 @@ use crate::style::{
     selected, surface, ui_input, ui_text,
 };
 
-const BACK: UiColor = style::LARGE_PANEL;
-const LINE: UiColor = UiColor::new(color!(0x28292c), color!(0xe4e6ea));
 const PREVIEW: UiColor = UiColor::new(color!(0x1e1e21), color!(0xf2f4f8));
 const BLUE_BAR: UiColor = UiColor::new(color!(0x17263b), color!(0xe9f1ff));
 const ACTIVE: UiColor = style::ACCENT_SURFACE;
 
 pub(super) fn render(state: &Commands) -> Element<'_, Message> {
     let narrow = state.width < 870.0;
-    let divider = || {
-        rule::vertical(1).style(|theme| rule::Style {
-            color: LINE.resolve(theme),
-            ..rule::default(theme)
-        })
-    };
-    let page = container(
-        row![
-            sidebar(state, narrow),
-            divider(),
-            listing(state, narrow),
-            divider(),
-            detail(state, narrow),
-        ]
-        .height(Fill),
-    )
-    .width(Fill)
-    .height(Fill);
-    sensor(style::panel::continuous(page.into(), BACK))
+    let page = style::panel::workspace(row![
+        style::panel::pane(sidebar(state, narrow)),
+        style::panel::pane(listing(state, narrow)),
+        style::panel::pane(detail(state, narrow)),
+    ]);
+    sensor(page)
         .key("command-library")
         .anticipate(2)
         .on_show(|size| Message::Resize(size.width))

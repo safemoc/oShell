@@ -7,7 +7,7 @@ use server::{Job, Operation, Permission, Permissions, Policy, Service, Snapshot}
 
 use iced::{
     Center, Element, Fill,
-    widget::{Space, checkbox, column, container, row, scrollable},
+    widget::{checkbox, column, container, row, scrollable},
 };
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -284,29 +284,25 @@ impl Hub {
     }
 
     pub(crate) fn badge(&self, opened: bool) -> Element<'static, Message> {
-        row![
-            Space::new().width(Fill),
-            button(
-                row![
-                    icon(Icon::Shield, ACCENT, 14),
-                    ui_text(if self.running() {
-                        "本地 MCP · 已开启"
-                    } else {
-                        "本地 MCP"
-                    }),
-                ]
-                .spacing(5)
-                .align_y(Center)
-            )
-            .padding([5, 8])
-            .style(secondary)
-            .on_press(if opened {
-                Message::Close
-            } else {
-                Message::Open
-            })
-        ]
-        .padding([4, 14])
+        button(
+            row![
+                icon(Icon::Shield, ACCENT, 14),
+                ui_text(if self.running() {
+                    "本地 MCP · 已开启"
+                } else {
+                    "本地 MCP"
+                }),
+            ]
+            .spacing(5)
+            .align_y(Center),
+        )
+        .padding([5, 8])
+        .style(secondary)
+        .on_press(if opened {
+            Message::Close
+        } else {
+            Message::Open
+        })
         .into()
     }
 }

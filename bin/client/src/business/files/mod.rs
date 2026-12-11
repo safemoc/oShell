@@ -271,27 +271,12 @@ impl Files {
         let middle = container(transfer)
             .center_y(Fill)
             .width(if narrow { 12 } else { 22 });
-        let content = container(
-            column![
-                column![
-                    heading("文件管理").size(style::type_size(style::Type::Title)),
-                    caption("在同一工作区浏览本机与远程文件")
-                ]
-                .spacing(3),
-                row![
-                    self.local_pane(wide, narrow),
-                    middle,
-                    self.remote_pane(hosts, wide, narrow)
-                ]
-                .height(Fill),
-            ]
-            .spacing(12),
-        )
-        .padding(if narrow {
-            style::SPACE_SM
-        } else {
-            style::SPACE_LG
-        })
+        let content = row![
+            self.local_pane(wide, narrow),
+            middle,
+            self.remote_pane(hosts, wide, narrow)
+        ]
+        .padding(style::panel::page_padding())
         .width(Fill)
         .height(Fill);
         sensor(content)

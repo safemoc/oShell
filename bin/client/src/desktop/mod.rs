@@ -6,7 +6,7 @@ use iced::{
     animation::Animation,
     keyboard,
     time::{Duration, Instant},
-    widget::{column, row, rule, sensor, stack},
+    widget::{column, row, sensor, stack},
     window,
 };
 
@@ -466,26 +466,23 @@ impl Desktop {
 
     fn ai_workspace(&self) -> Element<'_, Message> {
         let compact = self.ai_work_area < 950.0;
-        let chat = self
-            .assistant
-            .view(!self.mcp_panel || !compact)
-            .map(Message::Assistant);
-        let mut content = row![chat].width(Fill).height(Fill);
+        let chat = self.assistant.view(
+            !self.mcp_panel || !compact,
+            Message::Assistant,
+            self.mcp.badge(self.mcp_panel).map(Message::Mcp),
+        );
+        let mut content = row![chat];
         if self.mcp_panel {
-            content = content.push(rule::vertical(1)).push(
+            content = content.push(style::panel::pane(
                 self.mcp
                     .view(self.hosts.mcp_hosts(), if compact { 240 } else { 334 })
                     .map(Message::Mcp),
-            );
+            ));
         }
-        sensor(
-            column![self.mcp.badge(self.mcp_panel).map(Message::Mcp), content]
-                .width(Fill)
-                .height(Fill),
-        )
-        .key("ai-with-mcp")
-        .on_resize(|size| Message::ResizeAi(size.width))
-        .into()
+        sensor(style::panel::workspace(content))
+            .key("ai-with-mcp")
+            .on_resize(|size| Message::ResizeAi(size.width))
+            .into()
     }
 
     fn view(&self) -> Element<'_, Message> {
