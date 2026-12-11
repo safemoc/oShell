@@ -13,5 +13,14 @@ fn main() -> iced::Result {
             Err(_) => std::process::exit(1),
         };
     }
-    desktop::run()
+    use system::logging::{self, Event};
+    let _logs = logging::start();
+    logging::record(Event::Started);
+    let result = desktop::run();
+    logging::record(if result.is_ok() {
+        Event::Shutdown
+    } else {
+        Event::DesktopFailed
+    });
+    result
 }

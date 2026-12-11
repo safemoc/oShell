@@ -375,7 +375,14 @@ impl Terminals {
     }
 
     fn open_local(&mut self, light: bool) -> Navigation {
-        match open_local(self.next_id) {
+        use crate::system::logging::{self, Event};
+        let result = open_local(self.next_id);
+        logging::record(if result.is_ok() {
+            Event::LocalTerminalOpened
+        } else {
+            Event::LocalTerminalFailed
+        });
+        match result {
             Ok((terminal, hook)) => {
                 let title = format!("本地 {}", self.next_id);
                 let id = self.add_terminal(terminal, title, None, light);

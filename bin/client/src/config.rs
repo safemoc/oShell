@@ -173,11 +173,9 @@ fn load() -> Config {
     let Some(path) = config_path() else {
         return Config::default();
     };
-    read_or_create(&path).unwrap_or_else(|error| {
-        eprintln!(
-            "无法使用配置文件 {}，已使用默认设置。{error}",
-            path.display()
-        );
+    read_or_create(&path).unwrap_or_else(|_| {
+        use crate::system::logging::{self, Event};
+        logging::record(Event::ConfigDefaults);
         Config::default()
     })
 }

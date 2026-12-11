@@ -98,6 +98,12 @@ impl Settings {
             }
             Message::Verified(result) => {
                 self.busy = false;
+                use crate::system::logging::{self, Event};
+                logging::record(if result.is_ok() {
+                    Event::SyncVerified
+                } else {
+                    Event::SyncFailed
+                });
                 self.info = Some(match result {
                     Ok(()) => (true, "验证通过。没有拉取、覆盖或上传数据。".into()),
                     Err(reason) => (false, reason),

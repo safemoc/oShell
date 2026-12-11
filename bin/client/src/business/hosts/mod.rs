@@ -377,7 +377,11 @@ impl Library {
                 library.store = Some(store);
                 library.reload();
             }
-            Err(error) => library.error = Some(format!("无法打开主机库。{error}")),
+            Err(error) => {
+                use crate::system::logging::{self, Event};
+                logging::record(Event::HostStoreFailed);
+                library.error = Some(format!("无法打开主机库。{error}"));
+            }
         }
         library
     }
@@ -846,6 +850,12 @@ impl Library {
     }
 
     pub(crate) fn record(&mut self, request: &Request, result: ConnectionResult) {
+        use crate::system::logging::{self, Event};
+        match &result {
+            ConnectionResult::Connected => logging::record(Event::SshConnected),
+            ConnectionResult::Failed(_) => logging::record(Event::SshFailed),
+            ConnectionResult::Cancelled => {}
+        }
         let (status, detail) = match result {
             ConnectionResult::Connected => (Some(Status::Online), "SSH 连接成功。".to_owned()),
             ConnectionResult::Failed(error) => (Some(Status::Offline), error),

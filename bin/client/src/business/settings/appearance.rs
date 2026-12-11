@@ -162,8 +162,9 @@ impl Preferences {
                 self.palette = palette;
                 ("已保存，即时生效。".into(), false)
             }
-            Err(error) => {
-                eprintln!("无法保存外观设置：{error}");
+            Err(_) => {
+                use crate::system::logging::{self, Event};
+                logging::record(Event::AppearanceWriteFailed);
                 ("未保存。请检查配置文件和目录是否可写。".into(), true)
             }
         });
@@ -175,8 +176,9 @@ impl Preferences {
                 self.font = FontForm::from(&font);
                 ("已保存。重启 oShell 后生效。".into(), false)
             }
-            Err(error) => {
-                eprintln!("无法保存字体设置：{error}");
+            Err(_) => {
+                use crate::system::logging::{self, Event};
+                logging::record(Event::FontWriteFailed);
                 ("未保存。请检查配置文件和目录是否可写。".into(), true)
             }
         });

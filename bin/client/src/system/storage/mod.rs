@@ -5,7 +5,7 @@ use rusqlite::Connection;
 pub(crate) mod hosts;
 pub(crate) mod sql_workspace;
 
-fn open(filename: &str) -> Result<Connection, Box<dyn std::error::Error>> {
+pub(super) fn data_dir() -> io::Result<PathBuf> {
     let base = if cfg!(windows) {
         env::var_os("LOCALAPPDATA").map(PathBuf::from)
     } else if cfg!(target_os = "macos") {
@@ -16,9 +16,13 @@ fn open(filename: &str) -> Result<Connection, Box<dyn std::error::Error>> {
             .filter(|path| path.is_absolute())
             .or_else(|| env::home_dir().map(|home| home.join(".local/share")))
     };
-    let directory = base
-        .ok_or_else(|| io::Error::other("找不到应用数据目录"))?
-        .join("oShell");
+    base.filter(|base| base.is_absolute())
+        .map(|base| base.join("oShell"))
+        .ok_or_else(|| io::Error::other("找不到应用数据目录"))
+}
+
+fn open(filename: &str) -> Result<Connection, Box<dyn std::error::Error>> {
+    let directory = data_dir()?;
     fs::create_dir_all(&directory)?;
     let connection = Connection::open(directory.join(filename))?;
     connection.busy_timeout(Duration::from_millis(250))?;

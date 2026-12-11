@@ -340,6 +340,12 @@ impl Workspace {
                 }
             }
             Message::Connected(id, result) if self.selected.as_ref() == Some(&id) => {
+                use crate::system::logging::{self, Event};
+                logging::record(if result.is_ok() {
+                    Event::DbConnected
+                } else {
+                    Event::DbConnectFailed
+                });
                 self.busy = None;
                 match result {
                     Ok(session) => {
@@ -384,6 +390,12 @@ impl Workspace {
                 }
             }
             Message::Executed(id, result, history) if self.selected.as_ref() == Some(&id) => {
+                use crate::system::logging::{self, Event};
+                logging::record(if result.is_ok() {
+                    Event::DbQuerySucceeded
+                } else {
+                    Event::DbQueryFailed
+                });
                 self.busy = None;
                 match result {
                     Ok(result) => {

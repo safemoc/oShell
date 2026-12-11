@@ -194,6 +194,12 @@ impl Files {
             }
             Message::Download => return self.sftp.download(self.path.clone()),
             Message::TransferDone(id, direction, result) => {
+                use crate::system::logging::{self, Event};
+                logging::record(if result.is_ok() {
+                    Event::TransferSucceeded
+                } else {
+                    Event::TransferFailed
+                });
                 if self.sftp.finished(id, direction, result) {
                     return match direction {
                         remote::Direction::Upload => self.sftp.load(self.sftp.current()),
