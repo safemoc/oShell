@@ -18,6 +18,9 @@ use tokio::sync::Mutex;
 #[derive(Debug, Clone)]
 pub enum Event {
     BackendCall(u64, backend::Command),
+    Complete(u64),
+    NavigateCompletion(u64, i8),
+    DismissCompletion(u64),
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +62,28 @@ impl Terminal {
             )?,
             backend_event_rx: Arc::new(Mutex::new(backend_event_rx)),
         })
+    }
+
+    /// Cursor anchor only when the visible text really ends in the expected prefix.
+    pub fn completion_anchor(&self, prefix: &str) -> Option<(iced::Point, iced::Size, f32)> {
+        let content = self.backend.renderable_content();
+        let mode = content.terminal_mode;
+        if content.grid.display_offset() != 0
+            || mode.contains(crate::TermMode::ALT_SCREEN)
+            || !mode.contains(crate::TermMode::BRACKETED_PASTE)
+        {
+            return None;
+        }
+        let point = content.grid.cursor.point;
+        let start = point.column.0.checked_sub(prefix.len())?;
+        if !prefix.bytes().enumerate().all(|(i, byte)| {
+            let mut cell = point;
+            cell.column.0 = start + i;
+            content.grid[cell].c == char::from(byte)
+        }) {
+            return None;
+        }
+        Some(content.terminal_size.anchor(point))
     }
 
     pub fn widget_id(&self) -> &iced::widget::Id {

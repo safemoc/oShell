@@ -206,6 +206,7 @@ impl Desktop {
                     self.page.terminal(),
                     style::is_light(&self.theme),
                     &mut self.hosts,
+                    &self.commands,
                 );
                 return Task::batch([
                     task.map(Message::Terminal),
@@ -503,7 +504,7 @@ impl Desktop {
         let page = match self.page {
             Page::Hosts => self.hosts.view().map(Message::Hosts),
             Page::Settings => self.settings.view().map(Message::Settings),
-            Page::Terminal(id) => self.terminals.view(id).map_or_else(
+            Page::Terminal(id) => self.terminals.view(id, &self.commands).map_or_else(
                 || self.hosts.view().map(Message::Hosts),
                 |terminal| terminal.map(Message::Terminal),
             ),

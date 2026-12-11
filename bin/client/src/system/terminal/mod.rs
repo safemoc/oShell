@@ -1,6 +1,11 @@
 pub(crate) mod metrics;
 
-use std::{collections::HashMap, env, io};
+use std::{
+    collections::HashMap,
+    env,
+    io::{self, Write},
+    path::Path,
+};
 
 use iced_term::{
     ColorPalette, Terminal,
@@ -9,7 +14,35 @@ use iced_term::{
 
 use crate::config;
 
-pub(crate) fn open_local(id: u64) -> io::Result<Terminal> {
+pub(crate) struct BashPrompt {
+    _startup: tempfile::NamedTempFile,
+    pub(crate) marker: String,
+}
+
+fn bash_prompt() -> io::Result<BashPrompt> {
+    let mut startup = tempfile::NamedTempFile::new()?;
+    let marker = format!("oshell-prompt-{}", uuid::Uuid::new_v4());
+    writeln!(startup, "[[ ! -r ~/.bashrc ]] || source ~/.bashrc")?;
+    writeln!(startup, "if (( BASH_VERSINFO[0] >= 5 )); then")?;
+    writeln!(
+        startup,
+        r"  __oshell_prompt_suffix='\[\e]2;{marker}:ready\a\]'"
+    )?;
+    writeln!(
+        startup,
+        "  __oshell_prompt() {{ [[ $PS1 == *\"$__oshell_prompt_suffix\" ]] || PS1+=\"$__oshell_prompt_suffix\"; }}"
+    )?;
+    writeln!(startup, "  PROMPT_COMMAND+=(__oshell_prompt)")?;
+    writeln!(startup, r#"  PS0=$'\e]2;{marker}:busy\a'"${{PS0-}}""#)?;
+    writeln!(startup, "fi")?;
+    startup.flush()?;
+    Ok(BashPrompt {
+        _startup: startup,
+        marker,
+    })
+}
+
+pub(crate) fn open_local(id: u64) -> io::Result<(Terminal, Option<BashPrompt>)> {
     let (shell_variable, fallback_shell) = if cfg!(windows) {
         ("ComSpec", "cmd.exe")
     } else {
@@ -24,7 +57,19 @@ pub(crate) fn open_local(id: u64) -> io::Result<Terminal> {
     if env::var_os("CLICOLOR").is_none() && env::var_os("NO_COLOR").is_none() {
         environment.insert("CLICOLOR".into(), "1".into());
     }
-    open(id, program, Vec::new(), environment)
+    let hook = (!cfg!(windows)
+        && Path::new(&program)
+            .file_name()
+            .is_some_and(|name| name == "bash"))
+    .then(|| bash_prompt().ok())
+    .flatten();
+    let args = hook.as_ref().map_or_else(Vec::new, |hook| {
+        vec![
+            "--rcfile".into(),
+            hook._startup.path().to_string_lossy().into_owned(),
+        ]
+    });
+    open(id, program, args, environment).map(|terminal| (terminal, hook))
 }
 
 pub(super) fn open(

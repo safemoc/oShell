@@ -148,6 +148,24 @@ impl Commands {
             .collect()
     }
 
+    pub(crate) fn completions<'a>(&'a self, prefix: &str) -> Vec<(&'a str, &'a str)> {
+        let mut seen = std::collections::HashSet::new();
+        self.snippets
+            .iter()
+            .filter(|s| !s.builtin || s.favorite)
+            .chain(self.snippets.iter().filter(|s| s.builtin && !s.favorite))
+            .filter(|s| s.command.starts_with(prefix) && s.command.len() > prefix.len())
+            .filter(|s| {
+                s.command.len() <= 256
+                    && s.command.bytes().all(|b| (b' '..=b'~').contains(&b))
+                    && !s.command.contains("{{")
+            })
+            .filter(|s| seen.insert(s.command.as_str()))
+            .take(4)
+            .map(|s| (s.name.as_str(), s.command.as_str()))
+            .collect()
+    }
+
     fn visible(&self) -> Vec<&Snippet> {
         let query = self.query.trim().to_lowercase();
         let mut list: Vec<_> = self

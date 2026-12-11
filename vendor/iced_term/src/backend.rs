@@ -85,6 +85,17 @@ pub struct TerminalSize {
     layout_height: f32,
 }
 
+impl TerminalSize {
+    pub(crate) fn anchor(&self, point: Point) -> (iced::Point, Size, f32) {
+        (
+            iced::Point::new(point.column.0 as f32 * f32::from(self.cell_width),
+                point.line.0 as f32 * f32::from(self.cell_height)),
+            Size::new(self.layout_width, self.layout_height),
+            f32::from(self.cell_height),
+        )
+    }
+}
+
 impl Default for TerminalSize {
     fn default() -> Self {
         Self {

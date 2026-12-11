@@ -25,11 +25,16 @@ use iced_graphics::geometry::Stroke;
 
 pub struct TerminalView<'a> {
     term: &'a Terminal,
+    completion: bool,
 }
 
 impl<'a> TerminalView<'a> {
     pub fn show(term: &'a Terminal) -> Element<'a, Event> {
-        container(Self { term })
+        Self::show_with_completion(term, false)
+    }
+
+    pub fn show_with_completion(term: &'a Terminal, completion: bool) -> Element<'a, Event> {
+        container(Self { term, completion })
             .width(Length::Fill)
             .height(Length::Fill)
             .style(|_| term.theme.container_style())
@@ -657,6 +662,30 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
             iced::Event::Keyboard(keyboard_event) => {
                 if !state.is_focused() {
                     return;
+                }
+
+                if self.completion {
+                    use iced_core::keyboard::key::Named;
+                    if let iced::keyboard::Event::KeyPressed {
+                        key: Key::Named(key), modifiers, ..
+                    } = keyboard_event
+                    {
+                        let id = self.term.id;
+                        let completion_event = if modifiers.is_empty() {
+                            match key {
+                                Named::Tab => Some(Event::Complete(id)),
+                                Named::ArrowUp => Some(Event::NavigateCompletion(id, -1)),
+                                Named::ArrowDown => Some(Event::NavigateCompletion(id, 1)),
+                                Named::Escape => Some(Event::DismissCompletion(id)),
+                                _ => None,
+                            }
+                        } else { None };
+                        if let Some(event) = completion_event {
+                            shell.capture_event();
+                            shell.publish(event);
+                            return;
+                        }
+                    }
                 }
 
                 self.handle_keyboard_event(state, clipboard, keyboard_event)

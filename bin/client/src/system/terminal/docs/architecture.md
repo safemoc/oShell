@@ -6,3 +6,5 @@
 
 `metrics.rs` 管理监控样本和后台命令生命周期；`metric_commands.rs` 根据目标系统执行独立只读命令并在 Rust 里解析输出。Linux
 使用 `cat`、`df`、`getconf`；macOS 使用 `top`、`vm_stat`、`sysctl`、`df`、`netstat`；Windows 使用 PowerShell 单项查询。项目不再携带内嵌监控脚本。
+
+本地 Bash 启动时可读取应用专用临时启动文件。文件先加载用户已有 .bashrc，再增加带会话令牌的提示符开始／忙标记；应用退出或终端关闭时自动释放临时文件。

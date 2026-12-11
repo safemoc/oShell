@@ -1,3 +1,5 @@
+mod completion;
+mod completion_catalog;
 mod monitor;
 mod ssh_prompt;
 
@@ -5,18 +7,25 @@ use std::time::Duration;
 
 use iced::{
     Element, Fill, Size, Subscription, Task,
-    widget::{Space, button, column, container, row, scrollable, sensor},
+    widget::{
+        Space, button, column, container, pin, row, scrollable, sensor, stack, text::Wrapping,
+    },
 };
-use iced_term::{BackendCommand, Command, Event, Terminal, TerminalView, actions::Action};
+use iced_term::{
+    AlacrittyEvent, BackendCommand, Command, Event, Terminal, TerminalView, actions::Action,
+};
 
-use super::hosts::{Library, Request};
+use super::{
+    command_templates::Commands,
+    hosts::{Library, Request},
+};
 use crate::{
     style::{self, Icon, MUTED, RED, SIDEBAR, TEXT, icon, quiet, selected, ui_text},
     system::{
         credentials::Secret,
         ssh::{ConnectionResult, PromptKind, SshSession},
         terminal::{
-            color_palette,
+            BashPrompt, color_palette,
             metrics::{Sample, Target},
             open_local,
         },
@@ -28,6 +37,8 @@ pub(crate) struct Terminals {
     next_id: u64,
     last_selected: Option<u64>,
     monitor_visible: bool,
+    catalog: completion_catalog::Catalog,
+    path_scan_started: bool,
     monitor: monitor::Monitor,
     terminal_error: Option<String>,
     ssh_prompt: Option<ssh_prompt::Pending>,
@@ -37,6 +48,9 @@ struct Session {
     terminal: Terminal,
     title: String,
     surface_seen: bool,
+    prompt_hook: Option<BashPrompt>,
+    line: completion::Line,
+    completion_refresh_queued: bool,
     ssh: Option<(Box<Request>, SshSession)>,
 }
 
@@ -47,6 +61,9 @@ pub(crate) enum Message {
     Select(u64),
     Close(u64),
     TerminalEvent(Event),
+    InsertCompletion(u64, Option<String>),
+    LoadedExecutables(std::collections::BTreeSet<String>),
+    SyncCompletion(u64),
     SurfaceReady(u64, Size),
     Latest(u64),
     CheckConnections,
@@ -78,6 +95,8 @@ impl Terminals {
             next_id: 1,
             last_selected: None,
             monitor_visible: false,
+            catalog: completion_catalog::Catalog::default(),
+            path_scan_started: false,
             monitor: monitor::Monitor::default(),
             terminal_error: None,
             ssh_prompt: None,
@@ -98,8 +117,63 @@ impl Terminals {
         active: Option<u64>,
         light: bool,
         hosts: &mut Library,
+        commands: &Commands,
     ) -> (Navigation, Task<Message>) {
+        let path_scan = if matches!(message, Message::Open | Message::OpenWorkspace)
+            && !std::mem::replace(&mut self.path_scan_started, true)
+        {
+            Task::perform(
+                async {
+                    tokio::task::spawn_blocking(completion_catalog::executables)
+                        .await
+                        .unwrap_or_default()
+                },
+                Message::LoadedExecutables,
+            )
+        } else {
+            Task::none()
+        };
+
+        let mut completion_refresh = Task::none();
         let navigation = match message {
+            Message::SyncCompletion(id) => {
+                if let Some(session) = self.sessions.iter_mut().find(|s| s.terminal.id == id) {
+                    session.completion_refresh_queued = false;
+                    if active == Some(id) && session.line.query().is_some() {
+                        session.terminal.handle(Command::ProxyToBackend(
+                            BackendCommand::ProcessAlacrittyEvent(AlacrittyEvent::Wakeup),
+                        ));
+                    }
+                }
+                Navigation::Stay
+            }
+            Message::LoadedExecutables(names) => {
+                self.catalog.executables = names;
+                Navigation::Stay
+            }
+            Message::TerminalEvent(Event::NavigateCompletion(id, delta)) => {
+                if let Some(session) = self
+                    .sessions
+                    .iter_mut()
+                    .find(|s| Some(id) == active && s.terminal.id == id)
+                    && let Some(input) = session.line.query()
+                    && session.terminal.completion_anchor(input).is_some()
+                {
+                    let count = self.catalog.list(input, commands).len();
+                    session.line.move_choice(delta, count);
+                }
+                Navigation::Stay
+            }
+            Message::TerminalEvent(Event::DismissCompletion(id)) => {
+                if let Some(session) = self
+                    .sessions
+                    .iter_mut()
+                    .find(|s| Some(id) == active && s.terminal.id == id)
+                {
+                    session.line.hide();
+                }
+                Navigation::Stay
+            }
             Message::OpenWorkspace | Message::Open => {
                 if matches!(message, Message::OpenWorkspace)
                     && let Some(id) = active
@@ -147,12 +221,105 @@ impl Terminals {
                 }
                 Navigation::Stay
             }
+            Message::TerminalEvent(Event::Complete(id)) => {
+                return self.update(
+                    Message::InsertCompletion(id, None),
+                    active,
+                    light,
+                    hosts,
+                    commands,
+                );
+            }
+            Message::InsertCompletion(id, requested) => {
+                if active == Some(id)
+                    && self.ssh_prompt.is_none()
+                    && let Some(session) = self.sessions.iter_mut().find(|s| s.terminal.id == id)
+                    && let Some(query) = session.line.query()
+                    && session.terminal.completion_anchor(query).is_some()
+                    && let Some(suggestion) = {
+                        let list = self.catalog.list(query, commands);
+                        let index = session.line.choice.min(list.len().saturating_sub(1));
+                        list.into_iter()
+                            .enumerate()
+                            .find(|(i, item)| {
+                                requested
+                                    .as_deref()
+                                    .map_or(*i == index, |expected| expected == item.command)
+                            })
+                            .map(|(_, item)| item)
+                    }
+                    && let Some(suffix) = session.line.suffix(&suggestion.command)
+                {
+                    session.line.wrote(&suffix);
+                    let mut paste = b"\x1b[200~".to_vec();
+                    paste.extend(suffix);
+                    paste.extend_from_slice(b"\x1b[201~");
+                    session
+                        .terminal
+                        .handle(Command::ProxyToBackend(BackendCommand::Write(paste)));
+                    return (
+                        Navigation::Stay,
+                        TerminalView::focus(session.terminal.widget_id().clone()),
+                    );
+                }
+                Navigation::Stay
+            }
             Message::TerminalEvent(Event::BackendCall(id, command)) => {
                 let ended = self
                     .sessions
                     .iter_mut()
                     .find(|session| session.terminal.id == id)
                     .is_some_and(|session| {
+                        if let Some(hook) = &session.prompt_hook {
+                            match &command {
+                                BackendCommand::ProcessAlacrittyEvent(AlacrittyEvent::Title(
+                                    title,
+                                )) => {
+                                    match title.strip_prefix(&hook.marker) {
+                                        Some(":ready") => {
+                                            session.line.prompt();
+                                            // Sync the cursor without changing the user's shell title.
+                                            session.terminal.handle(Command::ProxyToBackend(
+                                                BackendCommand::ProcessAlacrittyEvent(
+                                                    AlacrittyEvent::Wakeup,
+                                                ),
+                                            ));
+                                            return false;
+                                        }
+                                        Some(":busy") => {
+                                            session.line.reset();
+                                            return false;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                BackendCommand::Write(bytes) if active == Some(id) => {
+                                    if matches!(bytes.as_slice(), [b'\r' | b'\n'])
+                                        && let Some(line) = session.line.entered()
+                                    {
+                                        self.catalog.record(line);
+                                    }
+                                    session.line.wrote(bytes);
+                                    if !bytes.is_empty()
+                                        && session.line.query().is_some()
+                                        && !std::mem::replace(
+                                            &mut session.completion_refresh_queued,
+                                            true,
+                                        )
+                                    {
+                                        // Refresh once after the shell has had time to echo the suffix.
+                                        completion_refresh = Task::perform(
+                                            async move {
+                                                tokio::time::sleep(Duration::from_millis(40)).await;
+                                                id
+                                            },
+                                            Message::SyncCompletion,
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         session.terminal.handle(Command::ProxyToBackend(command))
                             == Action::Shutdown
                     });
@@ -204,14 +371,18 @@ impl Terminals {
                 Navigation::Stay
             }
         };
-        (navigation, Task::none())
+        (navigation, Task::batch([path_scan, completion_refresh]))
     }
 
     fn open_local(&mut self, light: bool) -> Navigation {
         match open_local(self.next_id) {
-            Ok(terminal) => {
+            Ok((terminal, hook)) => {
                 let title = format!("本地 {}", self.next_id);
-                Navigation::Select(self.add_terminal(terminal, title, None, light))
+                let id = self.add_terminal(terminal, title, None, light);
+                if let Some(session) = self.sessions.last_mut() {
+                    session.prompt_hook = hook;
+                }
+                Navigation::Select(id)
             }
             Err(error) => {
                 self.terminal_error = Some(format!("无法打开本地终端。{error}"));
@@ -328,6 +499,9 @@ impl Terminals {
             terminal,
             title,
             surface_seen: false,
+            prompt_hook: None,
+            line: completion::Line::default(),
+            completion_refresh_queued: false,
             ssh,
         });
         id
@@ -486,7 +660,7 @@ impl Terminals {
         self.ssh_prompt.as_ref().map(ssh_prompt::Pending::view)
     }
 
-    pub(crate) fn view(&self, id: u64) -> Option<Element<'_, Message>> {
+    pub(crate) fn view(&self, id: u64, commands: &Commands) -> Option<Element<'_, Message>> {
         let session = self
             .sessions
             .iter()
@@ -494,7 +668,7 @@ impl Terminals {
         let terminal = if self.ssh_prompt.is_some() {
             Space::new().width(Fill).height(Fill).into()
         } else {
-            self.terminal_view(&session.terminal)
+            self.terminal_with_completion(session, commands)
         };
         // The inset keeps the terminal's rectangular background inside the curved panel.
         let terminal = style::panel::continuous(
@@ -588,10 +762,80 @@ impl Terminals {
             .into()
     }
 
-    fn terminal_view<'a>(&self, terminal: &'a Terminal) -> Element<'a, Message> {
+    fn terminal_with_completion<'a>(
+        &self,
+        session: &'a Session,
+        commands: &Commands,
+    ) -> Element<'a, Message> {
+        let id = session.terminal.id;
+        let items = session
+            .line
+            .query()
+            .map(|query| self.catalog.list(query, commands))
+            .unwrap_or_default();
+        let anchor = session
+            .line
+            .query()
+            .and_then(|query| session.terminal.completion_anchor(query));
+        let terminal =
+            stack![self.terminal_view(&session.terminal, !items.is_empty() && anchor.is_some())];
+        let Some((point, viewport, cell)) = anchor else {
+            return terminal.into();
+        };
+        if items.is_empty() {
+            return terminal.into();
+        }
+
+        let width = viewport.width.min(335.0);
+        let height = 30.0 + 26.0 * items.len() as f32;
+        let highlight = session.line.choice.min(items.len().saturating_sub(1));
+        let x = point.x.min((viewport.width - width).max(0.0));
+        let y = if point.y + cell + height <= viewport.height {
+            point.y + cell
+        } else {
+            (point.y - height).max(0.0)
+        };
+        let mut options = column![
+            container(row![
+                style::caption("命令建议"),
+                Space::new().width(Fill),
+                style::caption("↑↓ 选择 · Tab 填入"),
+            ])
+            .padding([4, 7])
+        ];
+        for (index, item) in items.into_iter().enumerate() {
+            let content = row![
+                style::heading(item.command.trim_end().to_owned())
+                    .size(11)
+                    .width(140)
+                    .wrapping(Wrapping::None),
+                style::caption(item.hint)
+                    .size(11)
+                    .width(Fill)
+                    .wrapping(Wrapping::None),
+            ]
+            .spacing(6)
+            .align_y(iced::Center);
+            options = options.push(
+                button(container(content).clip(true))
+                    .height(25)
+                    .width(Fill)
+                    .padding([4, 7])
+                    .style(if index == highlight { selected } else { quiet })
+                    .on_press(Message::InsertCompletion(id, Some(item.command))),
+            );
+        }
+        let bubble = container(options)
+            .width(width)
+            .padding(4)
+            .style(|t| style::card(t, style::PANEL, 8));
+        terminal.push(pin(bubble).x(x).y(y)).into()
+    }
+
+    fn terminal_view<'a>(&self, terminal: &'a Terminal, completion: bool) -> Element<'a, Message> {
         let id = terminal.id;
         // The widget can retain its last layout size across a tab switch.
-        sensor(TerminalView::show(terminal).map(Message::TerminalEvent))
+        sensor(TerminalView::show_with_completion(terminal, completion).map(Message::TerminalEvent))
             .key(id)
             .on_show(move |size| Message::SurfaceReady(id, size))
             .on_resize(move |size| {
