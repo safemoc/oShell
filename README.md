@@ -26,6 +26,7 @@ bin/
         sync/              # 自建云同步地址与验证入口
       system/
         storage/           # 应用数据目录、SQLite 和主机库持久化
+        logging/           # 本地系统诊断日志
         credentials/       # 系统凭据库
         ssh/               # OpenSSH 和 askpass
         terminal/          # 本地 Shell 与 SSH 共用的 PTY
@@ -57,6 +58,10 @@ cargo run --locked
 主机、分组、标签和上次连接结果保存在本地 `hosts.sqlite3`。使用 SSH 连接时，系统需要提供 `ssh` 命令。选择密码认证时，可以在新增或编辑主机的表单填写密码。密码写入系统凭据库，SQLite 只记录引用。未填写时，在连接弹窗中输入。首次连接未知主机时，核对弹窗中的 SHA256 指纹并选择信任。私钥文件方式保存本地路径。
 
 在仓库根目录可运行 `cargo build --locked -p oshell-server` 构建服务端。首次启动前用 `oshell-server provision` 在可信终端生成 ENV 验证材料。详细配置见[服务端同步文档](bin/server/src/sync/docs/architecture.md)。运行 `cargo test --locked --workspace` 检查工作区。
+
+## 桌面诊断日志
+
+日志位于应用数据目录的 `oShell/logs/oshell.log`：Linux 使用 `$XDG_DATA_HOME`（默认 `~/.local/share`），macOS 使用 `~/Library/Application Support`，Windows 使用 `%LOCALAPPDATA%`。每个文件达到 5 MiB 后轮转，保留最近 3 个历史文件。用 `OSHELL_LOG_LEVEL` 设置 `debug`、`info`（默认）、`warn`、`error` 或 `off`，重启后生效。只记录固定的诊断事件，不包含主机地址、SQL、终端内容、对话或凭据。详见[系统日志文档](bin/client/src/system/logging/docs/architecture.md)。
 
 ## AI 对话与本地 MCP
 
