@@ -395,13 +395,11 @@ impl Library {
         } else {
             format!("{} 台主机", scoped.len())
         };
-        let mut add_host = row![icon(Icon::Plus, ON_PRIMARY, 15)]
-            .height(ACTION_HEIGHT)
-            .align_y(iced::Center)
-            .spacing(7);
-        if !compact {
-            add_host = add_host.push(ui_text("新建主机").color(ON_PRIMARY));
-        }
+        let add_host = if compact {
+            icon(Icon::Plus, ON_PRIMARY, 18)
+        } else {
+            labeled(Icon::Plus, "新建主机", ON_PRIMARY.into())
+        };
         let header = row![
             column![workspace_heading(self.collection.title()), caption(summary)]
                 .spacing(5)
@@ -423,14 +421,18 @@ impl Library {
                             .style(|theme| card(theme, SIDEBAR, 5)),
                         tooltip::Position::Top,
                     ),
-                    button(add_host)
-                        .padding([0, if compact { 10 } else { 14 }])
-                        .style(primary)
-                        .on_press(Message(if self.store.is_some() {
-                            Event::OpenHost(None)
-                        } else {
-                            Event::Noop
-                        })),
+                    button(
+                        container(add_host)
+                            .height(ACTION_HEIGHT)
+                            .center_y(ACTION_HEIGHT),
+                    )
+                    .padding([0, if compact { 10 } else { 14 }])
+                    .style(primary)
+                    .on_press(Message(if self.store.is_some() {
+                        Event::OpenHost(None)
+                    } else {
+                        Event::Noop
+                    })),
                 ]
                 .spacing(6)
                 .align_y(iced::Center)

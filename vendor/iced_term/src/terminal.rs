@@ -21,6 +21,8 @@ pub enum Event {
     Complete(u64),
     NavigateCompletion(u64, i8),
     DismissCompletion(u64),
+    OpenContextMenu(u64, iced::Point, iced::Size),
+    CloseContextMenu(u64),
 }
 
 #[derive(Debug, Clone)]
@@ -65,7 +67,10 @@ impl Terminal {
     }
 
     /// Cursor anchor only when the visible text really ends in the expected prefix.
-    pub fn completion_anchor(&self, prefix: &str) -> Option<(iced::Point, iced::Size, f32)> {
+    pub fn completion_anchor(
+        &self,
+        prefix: &str,
+    ) -> Option<(iced::Point, iced::Size, f32)> {
         let content = self.backend.renderable_content();
         let mode = content.terminal_mode;
         if content.grid.display_offset() != 0
@@ -84,6 +89,26 @@ impl Terminal {
             return None;
         }
         Some(content.terminal_size.anchor(point))
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.backend.renderable_content().selectable_range.is_some()
+    }
+
+    pub fn selected_text(&self) -> String {
+        self.backend.selectable_content()
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.backend.clear_selection();
+        self.redraw();
+    }
+
+    pub fn clipboard_input(&self, text: &str) -> Vec<u8> {
+        crate::view::clipboard_paste(
+            text,
+            self.backend.renderable_content().terminal_mode,
+        )
     }
 
     pub fn widget_id(&self) -> &iced::widget::Id {
@@ -113,7 +138,17 @@ impl Terminal {
                 self.bindings.add_bindings(bindings);
             },
             Command::ProxyToBackend(cmd) => {
+                let selection_only = matches!(
+                    cmd,
+                    backend::Command::SelectStart(..)
+                        | backend::Command::SelectUpdate(..)
+                        | backend::Command::SelectDrag(..)
+                );
                 action = self.backend.handle(cmd);
+                if selection_only {
+                    self.redraw();
+                    return action;
+                }
             },
         };
 

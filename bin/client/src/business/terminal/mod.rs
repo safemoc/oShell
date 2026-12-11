@@ -9,6 +9,7 @@ use iced::{
     Element, Fill, Size, Subscription, Task,
     widget::{
         Space, button, column, container, pin, row, scrollable, sensor, stack, text::Wrapping,
+        tooltip,
     },
 };
 use iced_term::{
@@ -42,6 +43,7 @@ pub(crate) struct Terminals {
     monitor: monitor::Monitor,
     terminal_error: Option<String>,
     ssh_prompt: Option<ssh_prompt::Pending>,
+    context_menu: Option<(u64, iced::Point, Size)>,
 }
 
 struct Session {
@@ -80,6 +82,10 @@ pub(crate) enum Message {
         result: Result<Sample, String>,
     },
     DismissTerminalError,
+    ContextCopy(u64),
+    ContextPaste(u64),
+    ContextPasteRead(u64, Option<String>),
+    ContextClear(u64),
 }
 
 pub(crate) enum Navigation {
@@ -100,6 +106,7 @@ impl Terminals {
             monitor: monitor::Monitor::default(),
             terminal_error: None,
             ssh_prompt: None,
+            context_menu: None,
         }
     }
 
@@ -134,8 +141,78 @@ impl Terminals {
             Task::none()
         };
 
+        if self
+            .context_menu
+            .is_some_and(|(id, _, _)| Some(id) != active)
+            || matches!(
+                &message,
+                Message::Select(_) | Message::Open | Message::OpenWorkspace | Message::Close(_)
+            )
+        {
+            self.context_menu = None;
+        }
         let mut completion_refresh = Task::none();
         let navigation = match message {
+            Message::TerminalEvent(Event::OpenContextMenu(id, point, size)) => {
+                if active == Some(id) && self.ssh_prompt.is_none() {
+                    self.context_menu = Some((id, point, size));
+                }
+                Navigation::Stay
+            }
+            Message::TerminalEvent(Event::CloseContextMenu(id)) => {
+                if self.context_menu.is_some_and(|(open, _, _)| open == id) {
+                    self.context_menu = None;
+                }
+                Navigation::Stay
+            }
+            Message::ContextCopy(id) | Message::ContextClear(id) | Message::ContextPaste(id) => {
+                self.context_menu = None;
+                if active == Some(id)
+                    && self.ssh_prompt.is_none()
+                    && let Some(session) = self.sessions.iter_mut().find(|s| s.terminal.id == id)
+                {
+                    let task = match message {
+                        Message::ContextCopy(_) => {
+                            let text = session.terminal.selected_text();
+                            if text.is_empty() {
+                                Task::none()
+                            } else {
+                                iced::clipboard::write(text)
+                            }
+                        }
+                        Message::ContextClear(_) => {
+                            session.terminal.clear_selection();
+                            Task::none()
+                        }
+                        _ => iced::clipboard::read()
+                            .map(move |text| Message::ContextPasteRead(id, text)),
+                    };
+                    return (
+                        Navigation::Stay,
+                        Task::batch([
+                            task,
+                            TerminalView::focus(session.terminal.widget_id().clone()),
+                        ]),
+                    );
+                }
+                Navigation::Stay
+            }
+            Message::ContextPasteRead(id, text) => {
+                if active == Some(id)
+                    && self.ssh_prompt.is_none()
+                    && let Some(session) = self.sessions.iter_mut().find(|s| s.terminal.id == id)
+                    && let Some(text) = text
+                {
+                    let input = session.terminal.clipboard_input(&text);
+                    if !input.is_empty() {
+                        session.line.wrote(&input);
+                        session
+                            .terminal
+                            .handle(Command::ProxyToBackend(BackendCommand::Write(input)));
+                    }
+                }
+                Navigation::Stay
+            }
             Message::SyncCompletion(id) => {
                 if let Some(session) = self.sessions.iter_mut().find(|s| s.terminal.id == id) {
                     session.completion_refresh_queued = false;
@@ -705,31 +782,22 @@ impl Terminals {
                     container(
                         row![
                             self.tabs(id),
-                            button(ui_text("+"))
-                                .style(button::text)
-                                .on_press(Message::Open),
-                            button(ui_text("回到底部"))
-                                .style(quiet)
-                                .on_press(Message::Latest(id)),
-                            button(
-                                row![
-                                    icon(
-                                        Icon::Activity,
-                                        if self.monitor_visible { TEXT } else { MUTED },
-                                        15
-                                    ),
-                                    ui_text("监控"),
-                                ]
-                                .align_y(iced::Center)
-                                .spacing(5),
-                            )
-                            .style(if self.monitor_visible {
-                                selected
-                            } else {
-                                quiet
-                            })
-                            .padding([5, 7])
-                            .on_press(Message::ToggleMonitor),
+                            terminal_icon_button(
+                                Icon::ArrowDownToLine,
+                                "回到底部",
+                                Message::Latest(id),
+                                false,
+                            ),
+                            terminal_icon_button(
+                                Icon::Activity,
+                                if self.monitor_visible {
+                                    "隐藏监控"
+                                } else {
+                                    "显示监控"
+                                },
+                                Message::ToggleMonitor,
+                                self.monitor_visible,
+                            ),
                         ]
                         .align_y(iced::Center)
                         .spacing(8),
@@ -765,12 +833,19 @@ impl Terminals {
                     .align_y(iced::Center),
                 )
             });
-        scrollable(items)
-            .direction(scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::new().width(3).scroller_width(3),
-            ))
-            .width(Fill)
-            .into()
+        // Keep the add button in the tab strip, so it remains after the last
+        // tab even when the strip is wider than its viewport.
+        scrollable(items.push(terminal_icon_button(
+            Icon::Plus,
+            "新建终端",
+            Message::Open,
+            false,
+        )))
+        .direction(scrollable::Direction::Horizontal(
+            scrollable::Scrollbar::new().width(3).scroller_width(3),
+        ))
+        .width(Fill)
+        .into()
     }
 
     fn terminal_with_completion<'a>(
@@ -779,6 +854,41 @@ impl Terminals {
         commands: &Commands,
     ) -> Element<'a, Message> {
         let id = session.terminal.id;
+        if let Some((_, point, bounds)) = self
+            .context_menu
+            .filter(|(id, _, _)| *id == session.terminal.id)
+        {
+            let id = session.terminal.id;
+            let can_copy = session.terminal.has_selection();
+            let width = bounds.width.min(130.0);
+            let menu = container(
+                column![
+                    button(ui_text("复制"))
+                        .width(Fill)
+                        .style(quiet)
+                        .on_press_maybe(can_copy.then_some(Message::ContextCopy(id))),
+                    button(ui_text("粘贴"))
+                        .width(Fill)
+                        .style(quiet)
+                        .on_press(Message::ContextPaste(id)),
+                    button(ui_text("清除选区"))
+                        .width(Fill)
+                        .style(quiet)
+                        .on_press_maybe(can_copy.then_some(Message::ContextClear(id))),
+                ]
+                .spacing(2),
+            )
+            .width(width)
+            .padding(4)
+            .style(|t| style::card(t, style::PANEL, 8));
+            return stack![
+                self.terminal_view(&session.terminal, false, false, true),
+                pin(menu)
+                    .x(point.x.min((bounds.width - width).max(0.0)))
+                    .y(point.y.min((bounds.height - 110.0).max(0.0))),
+            ]
+            .into();
+        }
         let items = session
             .line
             .query()
@@ -791,7 +901,8 @@ impl Terminals {
         let terminal = stack![self.terminal_view(
             &session.terminal,
             !items.is_empty() && anchor.is_some(),
-            session.line.choice.is_some()
+            session.line.choice.is_some(),
+            false,
         )];
         let Some((point, viewport, cell)) = anchor else {
             return terminal.into();
@@ -858,11 +969,12 @@ impl Terminals {
         terminal: &'a Terminal,
         completion: bool,
         selected: bool,
+        menu_open: bool,
     ) -> Element<'a, Message> {
         let id = terminal.id;
         // The widget can retain its last layout size across a tab switch.
         sensor(
-            TerminalView::show_with_completion_selection(terminal, completion, selected)
+            TerminalView::show_with_context_menu(terminal, completion, selected, Some(menu_open))
                 .map(Message::TerminalEvent),
         )
         .key(id)
@@ -875,6 +987,25 @@ impl Terminals {
         })
         .into()
     }
+}
+
+fn terminal_icon_button(
+    symbol: Icon,
+    label: &'static str,
+    message: Message,
+    active: bool,
+) -> Element<'static, Message> {
+    tooltip(
+        button(icon(symbol, if active { TEXT } else { MUTED }, 15))
+            .style(if active { selected } else { quiet })
+            .padding(6)
+            .on_press(message),
+        container(style::caption(label))
+            .padding(5)
+            .style(|theme| style::surface(theme, style::FIELD, 5)),
+        tooltip::Position::Bottom,
+    )
+    .into()
 }
 
 // iced_term scrolls its viewport to Bottom for Write; Alacritty ignores a zero-length

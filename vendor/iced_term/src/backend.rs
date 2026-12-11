@@ -31,6 +31,7 @@ pub enum Command {
     Resize(Option<Size<f32>>, Option<Size<f32>>),
     SelectStart(SelectionType, (f32, f32)),
     SelectUpdate((f32, f32)),
+    SelectDrag(i32, (f32, f32)),
     ProcessLink(LinkAction, Point),
     MouseReport(MouseButton, Modifiers, Point, bool),
     ProcessAlacrittyEvent(Event),
@@ -88,8 +89,10 @@ pub struct TerminalSize {
 impl TerminalSize {
     pub(crate) fn anchor(&self, point: Point) -> (iced::Point, Size, f32) {
         (
-            iced::Point::new(point.column.0 as f32 * f32::from(self.cell_width),
-                point.line.0 as f32 * f32::from(self.cell_height)),
+            iced::Point::new(
+                point.column.0 as f32 * f32::from(self.cell_width),
+                point.line.0 as f32 * f32::from(self.cell_height),
+            ),
             Size::new(self.layout_width, self.layout_height),
             f32::from(self.cell_height),
         )
@@ -231,9 +234,29 @@ impl Backend {
             },
             Command::SelectStart(selection_type, (x, y)) => {
                 self.start_selection(&mut term, selection_type, x, y);
+                self.sync_selection(&term);
             },
             Command::SelectUpdate((x, y)) => {
                 self.update_selection(&mut term, x, y);
+                self.sync_selection(&term);
+            },
+            Command::SelectDrag(delta, (x, y)) => {
+                if term.mode().intersects(TermMode::MOUSE_MODE) {
+                    return action;
+                }
+                if delta != 0 {
+                    // Dragging is scrollback only; never use alternate-scroll
+                    // wheel behavior which sends arrow keys to the program.
+                    term.grid_mut().scroll_display(Scroll::Delta(delta));
+                    let desired = term.grid().display_offset() as i32;
+                    let displayed =
+                        self.last_content.grid.display_offset() as i32;
+                    self.last_content
+                        .grid
+                        .scroll_display(Scroll::Delta(desired - displayed));
+                }
+                self.update_selection(&mut term, x, y);
+                self.sync_selection(&term);
             },
             Command::ProcessLink(link_action, point) => {
                 self.process_link_action(&term, link_action, point);
@@ -488,23 +511,28 @@ impl Backend {
         }
     }
 
+    pub(crate) fn clear_selection(&mut self) {
+        let term = self.term.clone();
+        let mut term = term.lock();
+        term.selection = None;
+        self.sync_selection(&term);
+    }
+
     pub fn selectable_content(&self) -> String {
-        let content = self.renderable_content();
-        let mut result = String::new();
-        if let Some(range) = content.selectable_range {
-            for indexed in content.grid.display_iter() {
-                if range.contains(indexed.point) {
-                    result.push(indexed.c);
-                }
-            }
-        }
-        result
+        self.term.lock().selection_to_string().unwrap_or_default()
     }
 
     pub fn sync(&mut self) {
         let term = self.term.clone();
         let mut term = term.lock();
         self.internal_sync(&mut term);
+    }
+
+    fn sync_selection(&mut self, terminal: &Term<EventProxy>) {
+        self.last_content.selectable_range = terminal
+            .selection
+            .as_ref()
+            .and_then(|selection| selection.to_range(terminal));
     }
 
     fn internal_sync(&mut self, terminal: &mut Term<EventProxy>) {

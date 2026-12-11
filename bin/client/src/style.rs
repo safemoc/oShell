@@ -390,6 +390,7 @@ pub(crate) enum Icon {
     More,
     Trash,
     Download,
+    ArrowDownToLine,
     Key,
     Refresh,
     Sort,
@@ -443,6 +444,7 @@ pub(crate) fn icon<'a, M: 'a>(kind: Icon, color: impl Into<UiColor>, size: u32) 
         Icon::More => "M5 12h.1M12 12h.1M19 12h.1",
         Icon::Trash => "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7",
         Icon::Download => "M12 3v12m-4-4 4 4 4-4M4 15v5h16v-5",
+        Icon::ArrowDownToLine => "M12 3v12m-4-4 4 4 4-4M5 20h14",
         Icon::Key => "M13 8a5 5 0 1 1-10 0 5 5 0 0 1 10 0zm-1 4 8 8m-2-2 3-3m-5 1 2-2",
         Icon::Refresh => "M20 4v5h-5M4 20v-5h5M20 9a8 8 0 0 0-14-3m-2 9a8 8 0 0 0 14 3",
         Icon::Sort => "M8 20V4m-4 4 4-4 4 4m4-4v16m-4-4 4 4 4-4",
@@ -500,9 +502,14 @@ pub(crate) fn icon<'a, M: 'a>(kind: Icon, color: impl Into<UiColor>, size: u32) 
     } else {
         ""
     };
-    let markup = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{path}{rays}" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
-    );
+    let markup = if matches!(kind, Icon::Plus) {
+        // A filled cross avoids subpixel loss of one arm at small icon sizes.
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="white" d="M10.5 4h3v6.5H20v3h-6.5V20h-3v-6.5H4v-3h6.5z"/></svg>"#.to_owned()
+    } else {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{path}{rays}" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
+        )
+    };
     svg(svg::Handle::from_memory(markup.into_bytes()))
         .width(size)
         .height(size)

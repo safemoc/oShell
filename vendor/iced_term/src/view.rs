@@ -18,6 +18,7 @@ use iced_core::clipboard::Kind as ClipboardKind;
 use iced_core::keyboard::{Key, Modifiers};
 use iced_core::mouse::{self, Click};
 use iced_core::text::{Alignment, LineHeight, Shaping};
+use iced_core::time::{Duration, Instant};
 use iced_core::widget::operation::{self, Focusable};
 use iced_graphics::core::widget::{tree, Tree};
 use iced_graphics::core::Widget;
@@ -54,7 +55,7 @@ fn clipboard_shortcut(
     }
 }
 
-fn clipboard_paste(data: &str, mode: TermMode) -> Vec<u8> {
+pub(crate) fn clipboard_paste(data: &str, mode: TermMode) -> Vec<u8> {
     let normalized = data.replace("\r\n", "\n").replace('\r', "\n");
     let cleaned: String = normalized
         .chars()
@@ -70,10 +71,95 @@ fn clipboard_paste(data: &str, mode: TermMode) -> Vec<u8> {
     }
 }
 
+const DRAG_FRAME: Duration = Duration::from_millis(16);
+const EDGE_TICK: Duration = Duration::from_millis(90);
+const EDGE_ZONE: f32 = 8.0;
+
+fn drag_edge(y: f32, visible: Rectangle) -> i32 {
+    let band = EDGE_ZONE.min(visible.height / 3.0);
+    if y <= visible.y + band {
+        1
+    } else if y >= visible.y + visible.height - band {
+        -1
+    } else {
+        0
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct SelectionDrag {
+    owner: Option<u64>,
+    position: Option<Point>,
+    last_drawn: Option<Point>,
+    edge: i32,
+    edge_started: Option<Instant>,
+    next_scroll: Option<Instant>,
+}
+
+impl SelectionDrag {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn update_edge(&mut self, edge: i32, now: Instant) {
+        if edge != self.edge {
+            self.edge = edge;
+            self.edge_started = (edge != 0).then_some(now);
+            self.next_scroll = (edge != 0).then_some(now + EDGE_TICK);
+        }
+    }
+
+    fn scroll_due(&mut self, now: Instant) -> i32 {
+        let Some(start) = self.edge_started else {
+            return 0;
+        };
+        if self.next_scroll.is_none_or(|deadline| deadline > now) {
+            return 0;
+        }
+        // Use time near or outside the edge, not raw pointer distance; delayed
+        // frames do not accumulate an overdue scroll jump.
+        let elapsed = now.saturating_duration_since(start).as_millis();
+        let lines = if elapsed < 450 {
+            1
+        } else if elapsed < 950 {
+            2
+        } else {
+            3
+        };
+        self.next_scroll = Some(now + EDGE_TICK);
+        self.edge * lines
+    }
+
+    fn command(
+        &mut self,
+        bounds: Rectangle,
+        now: Instant,
+        allow_scroll: bool,
+    ) -> Option<Command> {
+        let position = self.position?;
+        let endpoint = Point::new(
+            (position.x - bounds.x).clamp(0.0, (bounds.width - 0.01).max(0.0)),
+            (position.y - bounds.y).clamp(0.0, (bounds.height - 0.01).max(0.0)),
+        );
+        let delta = if allow_scroll {
+            self.scroll_due(now)
+        } else {
+            0
+        };
+        if delta != 0 || self.last_drawn != Some(endpoint) {
+            self.last_drawn = Some(endpoint);
+            Some(Command::SelectDrag(delta, (endpoint.x, endpoint.y)))
+        } else {
+            None
+        }
+    }
+}
+
 pub struct TerminalView<'a> {
     term: &'a Terminal,
     completion: bool,
     completion_selected: bool,
+    context_menu: Option<bool>,
 }
 
 impl<'a> TerminalView<'a> {
@@ -93,10 +179,25 @@ impl<'a> TerminalView<'a> {
         completion: bool,
         completion_selected: bool,
     ) -> Element<'a, Event> {
+        Self::show_with_context_menu(
+            term,
+            completion,
+            completion_selected,
+            None,
+        )
+    }
+
+    pub fn show_with_context_menu(
+        term: &'a Terminal,
+        completion: bool,
+        completion_selected: bool,
+        context_menu: Option<bool>,
+    ) -> Element<'a, Event> {
         container(Self {
             term,
             completion,
             completion_selected,
+            context_menu,
         })
         .width(Length::Fill)
         .height(Length::Fill)
@@ -706,13 +807,164 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
         _renderer: &iced::Renderer,
         clipboard: &mut dyn iced_graphics::core::Clipboard,
         shell: &mut iced_graphics::core::Shell<'_, Event>,
-        _viewport: &Rectangle,
+        viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_mut::<TerminalViewState>();
         self.handle_resize(state, layout, shell);
 
         let is_cursor_in_layout = self.is_cursor_in_layout(cursor, layout);
         self.handle_focus(event, state, is_cursor_in_layout);
+
+        use iced::{window::Event as WindowEvent, Event as UiEvent};
+        use iced_core::mouse::{Button as MouseKey, Event as MouseEvent};
+        let bounds = layout.bounds();
+        let visible = bounds.intersection(viewport);
+        let terminal_mode =
+            self.term.backend.renderable_content().terminal_mode;
+        let selecting = state.selection_drag.owner == Some(self.term.id);
+        if (state.selection_drag.owner.is_some() && !selecting)
+            || !state.is_focused()
+            || visible.is_none()
+            || matches!(
+                event,
+                UiEvent::Window(WindowEvent::Unfocused | WindowEvent::Closed)
+            )
+            || terminal_mode.intersects(TermMode::MOUSE_MODE)
+        {
+            if state.selection_drag.owner.is_some() {
+                state.selection_drag.clear();
+                state.is_dragged = false;
+            }
+        }
+        if state.selection_drag.owner == Some(self.term.id) {
+            let visible =
+                visible.expect("selection only active in a visible viewport");
+            let mut drag_command = None;
+            let mut handled = true;
+            match event {
+                UiEvent::Mouse(MouseEvent::CursorMoved { position }) => {
+                    let now = Instant::now();
+                    let edge = drag_edge(position.y, visible);
+                    let y = match edge {
+                        1 => visible.y,
+                        -1 => visible.y + visible.height,
+                        _ => position.y,
+                    };
+                    state.selection_drag.position =
+                        Some(Point::new(position.x, y));
+                    state.selection_drag.update_edge(edge, now);
+                    shell.request_redraw_at(now + DRAG_FRAME);
+                },
+                UiEvent::Mouse(MouseEvent::CursorLeft) => {
+                    let now = Instant::now();
+                    if let Some(p) = state.selection_drag.position {
+                        let edge = if p.y < visible.y + 12.0 {
+                            1
+                        } else if p.y >= visible.y + visible.height - 12.0 {
+                            -1
+                        } else {
+                            0
+                        };
+                        if edge != 0 {
+                            let y = if edge > 0 {
+                                visible.y - 1.0
+                            } else {
+                                visible.y + visible.height
+                            };
+                            state.selection_drag.position =
+                                Some(Point::new(p.x, y));
+                            state.selection_drag.update_edge(edge, now);
+                            shell.request_redraw_at(now + DRAG_FRAME);
+                        }
+                    }
+                },
+                UiEvent::Window(WindowEvent::RedrawRequested(now)) => {
+                    drag_command =
+                        state.selection_drag.command(bounds, *now, true);
+                    if let Some(deadline) = state.selection_drag.next_scroll {
+                        shell.request_redraw_at(deadline);
+                    }
+                },
+                UiEvent::Mouse(MouseEvent::ButtonReleased(MouseKey::Left)) => {
+                    drag_command = state.selection_drag.command(
+                        bounds,
+                        Instant::now(),
+                        false,
+                    );
+                    state.selection_drag.clear();
+                    state.is_dragged = false;
+                },
+                UiEvent::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key: Key::Named(iced_core::keyboard::key::Named::Escape),
+                    ..
+                }) => {
+                    state.selection_drag.clear();
+                    state.is_dragged = false;
+                    handled = false;
+                },
+                _ => handled = false,
+            }
+            if let Some(command) = drag_command {
+                shell.publish(Event::BackendCall(self.term.id, command));
+            }
+            if handled {
+                if matches!(event, UiEvent::Mouse(_)) {
+                    shell.capture_event();
+                }
+                return;
+            }
+        }
+        if is_cursor_in_layout
+            && !terminal_mode.intersects(TermMode::MOUSE_MODE)
+            && matches!(
+                event,
+                UiEvent::Mouse(MouseEvent::ButtonPressed(MouseKey::Left))
+            )
+            && state.keyboard_modifiers != Modifiers::COMMAND
+        {
+            state.selection_drag.owner = Some(self.term.id);
+        }
+
+        if let Some(menu_open) = self.context_menu {
+            use iced_core::{keyboard::key::Named, mouse::Button};
+            match event {
+                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+                    Button::Right,
+                )) if is_cursor_in_layout => {
+                    let mode =
+                        self.term.backend.renderable_content().terminal_mode;
+                    if !mode
+                        .intersects(TermMode::MOUSE_MODE | TermMode::ALT_SCREEN)
+                    {
+                        let bounds = layout.bounds();
+                        let point =
+                            cursor.position().expect("cursor inside terminal");
+                        shell.capture_event();
+                        shell.publish(Event::OpenContextMenu(
+                            self.term.id,
+                            Point::new(point.x - bounds.x, point.y - bounds.y),
+                            iced::Size::new(bounds.width, bounds.height),
+                        ));
+                        return;
+                    }
+                },
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key: Key::Named(Named::Escape),
+                    ..
+                }) if menu_open => {
+                    shell.capture_event();
+                    shell.publish(Event::CloseContextMenu(self.term.id));
+                    return;
+                },
+                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(_))
+                | iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    ..
+                }) if menu_open => {
+                    shell.publish(Event::CloseContextMenu(self.term.id));
+                },
+                _ => {},
+            }
+        }
 
         let commands = match event {
             iced::Event::Mouse(mouse_event) if is_cursor_in_layout => self
@@ -860,6 +1112,7 @@ impl<'a> From<TerminalView<'a>> for Element<'a, Event, Theme, iced::Renderer> {
 struct TerminalViewState {
     focus: bool,
     is_dragged: bool,
+    selection_drag: SelectionDrag,
     last_click: Option<mouse::Click>,
     scroll_pixels: f32,
     keyboard_modifiers: Modifiers,
@@ -872,6 +1125,7 @@ impl TerminalViewState {
         Self {
             focus: false,
             is_dragged: false,
+            selection_drag: SelectionDrag::default(),
             last_click: None,
             scroll_pixels: 0.0,
             keyboard_modifiers: Modifiers::empty(),
@@ -898,6 +1152,8 @@ impl operation::Focusable for TerminalViewState {
 
     fn unfocus(&mut self) {
         self.focus = false;
+        self.selection_drag.clear();
+        self.is_dragged = false;
     }
 }
 
@@ -968,6 +1224,57 @@ impl BackgroundRect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drag_edges_accelerate_without_catching_up_and_cancel_cleanly() {
+        let start = Instant::now();
+        for edge in [1, -1] {
+            let mut drag = SelectionDrag::default();
+            drag.update_edge(edge, start);
+            assert_eq!(drag.scroll_due(start), 0);
+            assert_eq!(drag.scroll_due(start + EDGE_TICK), edge);
+            assert_eq!(
+                drag.scroll_due(start + Duration::from_millis(600)),
+                edge * 2
+            );
+            let late = start + Duration::from_secs(10);
+            assert_eq!(drag.scroll_due(late), edge * 3);
+            assert_eq!(drag.scroll_due(late), 0);
+            drag.clear();
+            assert_eq!(drag.scroll_due(late + EDGE_TICK), 0);
+            assert!(drag.next_scroll.is_none());
+        }
+    }
+
+    #[test]
+    fn drag_clamps_both_edges_and_release_never_scrolls() {
+        let bounds = Rectangle {
+            x: 10.0,
+            y: 20.0,
+            width: 100.0,
+            height: 200.0,
+        };
+        let now = Instant::now();
+        let mut drag = SelectionDrag::default();
+        drag.position = Some(Point::new(15.0, -100.0));
+        drag.update_edge(1, now);
+        let late = now + Duration::from_secs(3);
+        assert!(matches!(
+            drag.command(bounds, late, false),
+            Some(Command::SelectDrag(0, (5.0, 0.0)))
+        ));
+        assert!(matches!(
+            drag.command(bounds, late, true),
+            Some(Command::SelectDrag(3, (5.0, 0.0)))
+        ));
+        drag.position = Some(Point::new(15.0, 500.0));
+        drag.update_edge(-1, late);
+        assert!(
+            matches!(drag.command(bounds, late + EDGE_TICK, true), Some(Command::SelectDrag(-1, (5.0, y))) if y > 199.0 && y < 200.0)
+        );
+        drag.clear();
+        assert!(drag.command(bounds, late, true).is_none());
+    }
 
     #[test]
     fn clipboard_shortcuts_match_platform_without_stealing_macos_control() {
