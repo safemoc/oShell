@@ -23,12 +23,12 @@ Windows · macOS · Debian / Ubuntu
 | 把工作和个人服务器分开，快速找到常连的机器 | **主机库**：用分组、标签、收藏和最近使用来整理 SSH 连接。目标机器不能直连时，可以指定一台或多台跳板机。 |
 | 一边看日志，一边处理另一台机器 | **终端**：在同一个窗口开多个本地和 SSH 标签页。需要排查卡顿时，展开右侧监控，查看 CPU、内存、磁盘、进程和网卡流量。 |
 | 上传配置文件，或把远端日志拉回电脑 | **文件管理**：左边浏览本机，右边连接远程主机，通过 SFTP 上传和下载单个文件。遇到同名文件不会直接覆盖。 |
-| 写命令时少查一次用法 | **命令库**：搜索 Docker、APT 等常用模板，填好参数再复制。用本地 Bash 5+ 时，试着输入 `docker image `（末尾留一个空格）；出现建议后用 ↑ / ↓ 选择，Tab 只补全，不执行。 |
+| 写命令时少查一次用法 | **命令库**：搜索 Docker、APT 等常用模板，填好参数再复制。用本地 Bash 5+ 时，试着输入 `docker image `（末尾留一个空格）；出现建议后按 ↓ 开始选择，再用 ↑ / ↓ 移动；Tab 只补全，不执行。 |
 | 临时查个表，不想另外打开数据库客户端 | **SQL 管理**：支持 PostgreSQL、MySQL 和 SQLite，默认用只读连接，执行记录留在本机。 |
 
 ## 下载与安装
 
-到 [GitHub Releases](https://github.com/safemoc/oShell/releases) 查看是否有适合你系统的桌面安装包。**如果没有看到对应的安装包，说明该平台暂时没有可从这里下载的版本。** 不需要下载页面自动附带的源码压缩包。
+到 [GitHub Releases](https://github.com/safemoc/oShell/releases) 查看是否有适合你系统的桌面安装包。**如果没有看到对应的安装包，说明该平台暂时没有可从这里下载的版本。** 想自行构建，可以按文末的[源码打包步骤](#从源码打包)操作；源码压缩包不是安装包。
 
 | 系统 | 安装包格式 |
 | --- | --- |
@@ -64,3 +64,80 @@ Windows · macOS · Debian / Ubuntu
 ## 反馈问题
 
 遇到问题，可以到 [GitHub Issues](https://github.com/safemoc/oShell/issues) 说明你的系统、oShell 版本、操作步骤和看到的提示。截图或日志发出前，记得遮掉主机地址和凭据。
+
+## 从源码打包
+
+在目标系统上安装 Rust（含 Cargo）和系统的 C/C++ 构建工具，然后在仓库页面选择 **Code → Download ZIP**，解压后在项目根目录打开终端。也可以用 Git 克隆整个仓库。
+
+```sh
+cargo build --release --locked -p oShell
+```
+
+编译完成后可直接运行 `target/release/oShell`，Windows 上是 `target/release/oShell.exe`。如果只在自己电脑上用，不需要再制作安装包。如果想生成安装包，先安装打包工具：
+
+```sh
+cargo install cargo-packager --locked
+```
+
+在同一目录执行对应的命令（分别在各自的系统上打包）：
+
+| 系统 | 打包命令 |
+| --- | --- |
+| Debian / Ubuntu | `cargo packager --release --packages oShell --formats deb` |
+| macOS | `cargo packager --release --packages oShell --formats dmg` |
+| Windows | `cargo packager --release --packages oShell --formats nsis` |
+
+生成的安装包在 `dist/`。源码构建不会自动发布到 GitHub Releases。
+
+## 在自己的服务器部署同步服务
+
+> **当前能力：** 服务端支持保存和读取加密快照；桌面端的「设置 → 云同步」目前只提供连接和口令短语验证，不会上传或恢复你的主机库、配置或凭据。验证成功不等于数据已经同步。
+
+下面以启用了 systemd 的 Linux 服务器为例。将源码下载到服务器，在项目根目录构建，然后用运行服务的普通账号初始化：
+
+```sh
+cargo build --release --locked -p oshell-server
+srv="$HOME/.local/share/oShell-server"
+install -d -m 700 "$srv"
+install -m 755 target/release/oshell-server "$srv/oshell-server"
+"$srv/oshell-server" provision "$srv/sync.env" &&
+  printf '\nOSHELL_SYNC_TRUST_PROXY=127.0.0.1\n' >> "$srv/sync.env"
+```
+
+`provision` 会请你输入两次自己选择的口令短语；至少 6 个字符，建议用更长的口令短语。它生成用于验证的配置，不写入口令原文，也不会覆盖已有文件。请私下保管配置和口令，别把 `sync.env` 提交到 Git。
+
+将下列内容保存为 `~/.config/systemd/user/oshell-sync.service`（没有该目录可先创建）：
+
+```ini
+[Unit]
+Description=oShell Sync
+
+[Service]
+WorkingDirectory=%h/.local/share/oShell-server
+EnvironmentFile=%h/.local/share/oShell-server/sync.env
+ExecStart=%h/.local/share/oShell-server/oshell-server
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now oshell-sync
+systemctl --user status oshell-sync
+```
+
+如果希望退出登录后仍继续运行，可请服务器管理员为运行账号启用 linger（`loginctl enable-linger 用户名`）。
+
+服务器默认只在本机监听 `127.0.0.1:8787`，SQLite 快照文件放在上述工作目录。要让其他电脑连接，请在同一台服务器用 Nginx 或同等工具配置带可信证书的 HTTPS 反向代理，**不要把 8787 直接暴露出去**。例如在专用域名的 Nginx HTTPS 配置中加入：
+
+```nginx
+location / {
+    client_max_body_size 6m;
+    proxy_pass http://127.0.0.1:8787;
+    proxy_set_header X-OShell-Client-IP $remote_addr;
+}
+```
+
+代理应覆盖这个客户端 IP 请求头，而不是沿用访客传来的值。服务端没有管理页面。配置好 HTTPS 后，在桌面端打开 **设置 → 云同步**，填入例如 `https://sync.example.com`，输入刚才设的短语，点**验证连接**。客户端不会保存短语，也不会因验证而覆盖本地数据。
