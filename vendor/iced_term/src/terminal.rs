@@ -23,6 +23,7 @@ pub enum Event {
     DismissCompletion(u64),
     OpenContextMenu(u64, iced::Point, iced::Size),
     CloseContextMenu(u64),
+    RequestClipboardPaste(u64),
 }
 
 #[derive(Debug, Clone)]

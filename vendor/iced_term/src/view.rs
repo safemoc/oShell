@@ -475,6 +475,7 @@ impl<'a> TerminalView<'a> {
         state: &mut TerminalViewState,
         clipboard: &mut dyn iced_graphics::core::Clipboard,
         event: &iced::keyboard::Event,
+        shell: &mut iced_graphics::core::Shell<'_, Event>,
     ) -> Option<Command> {
         let mut binding_action = BindingAction::Ignore;
         let last_content = self.term.backend.renderable_content();
@@ -535,9 +536,17 @@ impl<'a> TerminalView<'a> {
                 return Some(Command::Write(seq.as_bytes().to_vec()));
             },
             BindingAction::Paste => {
-                if let Some(data) = clipboard.read(ClipboardKind::Standard) {
-                    let input: Vec<u8> = data.bytes().collect();
-                    return Some(Command::Write(input));
+                if self.context_menu.is_some() {
+                    shell.capture_event();
+                    shell.publish(Event::RequestClipboardPaste(self.term.id));
+                } else if let Some(data) =
+                    clipboard.read(ClipboardKind::Standard)
+                {
+                    let input =
+                        clipboard_paste(&data, last_content.terminal_mode);
+                    if !input.is_empty() {
+                        return Some(Command::Write(input));
+                    }
                 }
             },
             BindingAction::Copy => {
@@ -1005,6 +1014,14 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
                                 None
                             }
                         },
+                        ClipboardShortcut::Paste
+                            if self.context_menu.is_some() =>
+                        {
+                            shell.publish(Event::RequestClipboardPaste(
+                                self.term.id,
+                            ));
+                            None
+                        },
                         ClipboardShortcut::Paste => clipboard
                             .read(ClipboardKind::Standard)
                             .map(|text| {
@@ -1060,9 +1077,14 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
                     }
                 }
 
-                self.handle_keyboard_event(state, clipboard, keyboard_event)
-                    .into_iter()
-                    .collect()
+                self.handle_keyboard_event(
+                    state,
+                    clipboard,
+                    keyboard_event,
+                    shell,
+                )
+                .into_iter()
+                .collect()
             },
             _ => Vec::new(),
         };

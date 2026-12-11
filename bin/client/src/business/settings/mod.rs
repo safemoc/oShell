@@ -1,3 +1,4 @@
+use crate::config::MultilinePaste;
 use crate::style::{self as style, control::button};
 mod appearance;
 
@@ -11,7 +12,7 @@ use iced::{
 
 use super::sync;
 use crate::style::{
-    ACCENT, ACCENT_SURFACE, BORDER, FIELD, Icon, MUTED, PANEL, SIDEBAR, TEXT, caption, card,
+    ACCENT, ACCENT_SURFACE, BORDER, FIELD, HOSTS_PANEL, Icon, MUTED, PANEL, TEXT, caption, card,
     heading, icon, input, quiet, secondary, selected, surface, ui_input, ui_text,
 };
 
@@ -109,6 +110,7 @@ pub(crate) enum Message {
     Back,
     Appearance(AppearanceEdit),
     Sync(sync::Message),
+    MultilinePaste(MultilinePaste),
 }
 
 #[derive(Default)]
@@ -152,7 +154,7 @@ impl Settings {
                 self.sync.discard_input();
             }
             Message::Appearance(edit) => self.appearance.edit(edit),
-            Message::Sync(_) => {}
+            Message::Sync(_) | Message::MultilinePaste(_) => {}
         }
     }
 
@@ -168,8 +170,8 @@ impl Settings {
         operation::focus(iced::widget::Id::new(SEARCH_ID))
     }
 
-    pub(crate) fn view(&self) -> Element<'_, Message> {
-        row![self.sidebar(), self.workspace()]
+    pub(crate) fn view(&self, paste: MultilinePaste) -> Element<'_, Message> {
+        row![self.sidebar(), self.workspace(paste)]
             .height(Fill)
             .width(Fill)
             .into()
@@ -193,26 +195,31 @@ impl Settings {
             .into()
         }))
         .spacing(2);
-        container(
-            column![
-                container(heading("设置")).padding([0, 7]),
-                ui_input("搜索设置", &self.search)
-                    .id(SEARCH_ID)
-                    .on_input(Message::Search)
-                    .padding([8, 10])
-                    .style(input),
-                scrollable(navigation).height(Fill),
-            ]
-            .spacing(14),
-        )
-        .padding([19, 12])
+        container(style::panel::continuous(
+            container(
+                column![
+                    container(heading("设置")).padding([0, 7]),
+                    ui_input("搜索设置", &self.search)
+                        .id(SEARCH_ID)
+                        .on_input(Message::Search)
+                        .padding([8, 10])
+                        .style(input),
+                    scrollable(navigation).height(Fill),
+                ]
+                .spacing(14),
+            )
+            .padding([19, 12])
+            .width(Fill)
+            .height(Fill)
+            .into(),
+            HOSTS_PANEL,
+        ))
         .width(204)
         .height(Fill)
-        .style(|theme| card(theme, SIDEBAR, 0))
         .into()
     }
 
-    fn workspace(&self) -> Element<'_, Message> {
+    fn workspace(&self, paste: MultilinePaste) -> Element<'_, Message> {
         let query = self.search.trim().to_lowercase();
         let title = if !query.is_empty() {
             "搜索设置".to_owned()
@@ -277,6 +284,29 @@ impl Settings {
             ));
         } else if self.section == Section::Sync {
             content = content.push(self.sync.view().map(Message::Sync));
+        } else if self.section == Section::Terminal {
+            let choices = row(MultilinePaste::ALL.map(|choice| {
+                button(ui_text(choice.title()))
+                    .style(if choice == paste { selected } else { secondary })
+                    .padding([7, 10])
+                    .on_press(Message::MultilinePaste(choice))
+                    .into()
+            }))
+            .spacing(8);
+            content = content.push(style::panel::card(
+                container(
+                    column![
+                        heading("多行粘贴"),
+                        caption("含换行的内容可能立即执行命令。选「每次确认」可清除记住的选择。"),
+                        choices,
+                    ]
+                    .spacing(12),
+                )
+                .padding(style::SPACE_LG)
+                .width(Fill),
+                PANEL,
+                12.0,
+            ));
         } else if self.section == Section::Basic {
             for &(group, entries) in BASIC_GROUPS {
                 content = content.push(option_group(group, entries));

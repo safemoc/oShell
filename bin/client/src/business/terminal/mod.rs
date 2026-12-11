@@ -1,6 +1,7 @@
 mod completion;
 mod completion_catalog;
 mod monitor;
+mod paste_prompt;
 mod ssh_prompt;
 
 use std::time::Duration;
@@ -21,6 +22,7 @@ use super::{
     hosts::{Library, Request},
 };
 use crate::{
+    config::{self, MultilinePaste},
     style::{self, Icon, MUTED, RED, SIDEBAR, TEXT, icon, quiet, selected, ui_text},
     system::{
         credentials::Secret,
@@ -44,6 +46,9 @@ pub(crate) struct Terminals {
     terminal_error: Option<String>,
     ssh_prompt: Option<ssh_prompt::Pending>,
     context_menu: Option<(u64, iced::Point, Size)>,
+    paste_policy: MultilinePaste,
+    paste_generation: u64,
+    pending_paste: Option<paste_prompt::Pending>,
 }
 
 struct Session {
@@ -84,7 +89,9 @@ pub(crate) enum Message {
     DismissTerminalError,
     ContextCopy(u64),
     ContextPaste(u64),
-    ContextPasteRead(u64, Option<String>),
+    ContextPasteRead(u64, u64, Option<Secret>),
+    RememberPaste(bool),
+    ResolvePaste(bool),
     ContextClear(u64),
 }
 
@@ -107,11 +114,50 @@ impl Terminals {
             terminal_error: None,
             ssh_prompt: None,
             context_menu: None,
+            paste_policy: config::multiline_paste(),
+            paste_generation: 0,
+            pending_paste: None,
         }
     }
 
     pub(crate) fn count(&self) -> usize {
         self.sessions.len()
+    }
+
+    pub(crate) fn has_paste_prompt(&self) -> bool {
+        self.pending_paste.is_some()
+    }
+
+    pub(crate) fn discard_paste(&mut self) {
+        self.pending_paste = None;
+        self.paste_generation = self.paste_generation.wrapping_add(1);
+    }
+
+    pub(crate) fn paste_policy(&self) -> MultilinePaste {
+        self.paste_policy
+    }
+
+    pub(crate) fn set_paste_policy(&mut self, policy: MultilinePaste) {
+        match config::save_multiline_paste(policy) {
+            Ok(()) => self.paste_policy = policy,
+            Err(_) => self.terminal_error = Some("无法保存粘贴设置，本次选择不会被记住。".into()),
+        }
+    }
+
+    pub(crate) fn paste_prompt_view(&self) -> Option<Element<'_, Message>> {
+        self.pending_paste.as_ref().map(paste_prompt::Pending::view)
+    }
+
+    fn paste_text(&mut self, id: u64, text: Secret) {
+        if let Some(session) = self.sessions.iter_mut().find(|s| s.terminal.id == id) {
+            let input = session.terminal.clipboard_input(text.expose());
+            if !input.is_empty() {
+                session.line.wrote(&input);
+                session
+                    .terminal
+                    .handle(Command::ProxyToBackend(BackendCommand::Write(input)));
+            }
+        }
     }
 
     pub(crate) fn has_prompt(&self) -> bool {
@@ -151,6 +197,25 @@ impl Terminals {
         {
             self.context_menu = None;
         }
+        if self
+            .pending_paste
+            .as_ref()
+            .is_some_and(|p| active != Some(p.id))
+            || matches!(
+                &message,
+                Message::Select(_) | Message::Open | Message::OpenWorkspace | Message::Close(_)
+            )
+        {
+            self.discard_paste();
+        }
+        if self.pending_paste.is_some()
+            && matches!(
+                &message,
+                Message::TerminalEvent(Event::Complete(_)) | Message::InsertCompletion(..)
+            )
+        {
+            return (Navigation::Stay, Task::none());
+        }
         let mut completion_refresh = Task::none();
         let navigation = match message {
             Message::TerminalEvent(Event::OpenContextMenu(id, point, size)) => {
@@ -165,27 +230,23 @@ impl Terminals {
                 }
                 Navigation::Stay
             }
-            Message::ContextCopy(id) | Message::ContextClear(id) | Message::ContextPaste(id) => {
+            Message::ContextCopy(id) | Message::ContextClear(id) => {
                 self.context_menu = None;
                 if active == Some(id)
                     && self.ssh_prompt.is_none()
+                    && self.pending_paste.is_none()
                     && let Some(session) = self.sessions.iter_mut().find(|s| s.terminal.id == id)
                 {
-                    let task = match message {
-                        Message::ContextCopy(_) => {
-                            let text = session.terminal.selected_text();
-                            if text.is_empty() {
-                                Task::none()
-                            } else {
-                                iced::clipboard::write(text)
-                            }
-                        }
-                        Message::ContextClear(_) => {
-                            session.terminal.clear_selection();
+                    let task = if matches!(message, Message::ContextCopy(_)) {
+                        let text = session.terminal.selected_text();
+                        if text.is_empty() {
                             Task::none()
+                        } else {
+                            iced::clipboard::write(text)
                         }
-                        _ => iced::clipboard::read()
-                            .map(move |text| Message::ContextPasteRead(id, text)),
+                    } else {
+                        session.terminal.clear_selection();
+                        Task::none()
                     };
                     return (
                         Navigation::Stay,
@@ -197,19 +258,68 @@ impl Terminals {
                 }
                 Navigation::Stay
             }
-            Message::ContextPasteRead(id, text) => {
+            Message::ContextPaste(id)
+            | Message::TerminalEvent(Event::RequestClipboardPaste(id)) => {
+                self.context_menu = None;
+                if active == Some(id) && self.ssh_prompt.is_none() && self.pending_paste.is_none() {
+                    self.paste_generation = self.paste_generation.wrapping_add(1);
+                    let generation = self.paste_generation;
+                    let read = iced::clipboard::read().map(move |text| {
+                        Message::ContextPasteRead(id, generation, text.map(Secret::new))
+                    });
+                    return (Navigation::Stay, read);
+                }
+                Navigation::Stay
+            }
+            Message::ContextPasteRead(id, generation, text) => {
                 if active == Some(id)
+                    && generation == self.paste_generation
                     && self.ssh_prompt.is_none()
-                    && let Some(session) = self.sessions.iter_mut().find(|s| s.terminal.id == id)
+                    && self.pending_paste.is_none()
                     && let Some(text) = text
                 {
-                    let input = session.terminal.clipboard_input(&text);
-                    if !input.is_empty() {
-                        session.line.wrote(&input);
-                        session
-                            .terminal
-                            .handle(Command::ProxyToBackend(BackendCommand::Write(input)));
+                    match paste_prompt::decision(text.expose(), self.paste_policy) {
+                        MultilinePaste::Allow => self.paste_text(id, text),
+                        MultilinePaste::Ask => {
+                            self.pending_paste = Some(paste_prompt::Pending {
+                                id,
+                                text,
+                                remember: false,
+                            });
+                        }
+                        MultilinePaste::Deny => {}
                     }
+                    if self.pending_paste.is_none() {
+                        return (Navigation::Stay, self.focus(id).unwrap_or_else(Task::none));
+                    }
+                }
+                Navigation::Stay
+            }
+            Message::RememberPaste(remember) => {
+                if let Some(pending) = &mut self.pending_paste {
+                    pending.remember = remember;
+                }
+                Navigation::Stay
+            }
+            Message::ResolvePaste(allow) => {
+                if let Some(pending) = self.pending_paste.take()
+                    && active == Some(pending.id)
+                    && self.ssh_prompt.is_none()
+                {
+                    if pending.remember {
+                        self.set_paste_policy(if allow {
+                            MultilinePaste::Allow
+                        } else {
+                            MultilinePaste::Deny
+                        });
+                    }
+                    if allow {
+                        self.paste_text(pending.id, pending.text);
+                    }
+                    return (
+                        Navigation::Stay,
+                        self.focus(pending.id).unwrap_or_else(Task::none),
+                    );
                 }
                 Navigation::Stay
             }
@@ -346,6 +456,9 @@ impl Terminals {
                 Navigation::Stay
             }
             Message::TerminalEvent(Event::BackendCall(id, command)) => {
+                if self.pending_paste.is_some() && matches!(&command, BackendCommand::Write(_)) {
+                    return (Navigation::Stay, Task::none());
+                }
                 let ended = self
                     .sessions
                     .iter_mut()
@@ -554,6 +667,8 @@ impl Terminals {
                     && let Some(prompt) = ssh.next_prompt()
                 {
                     focus = matches!(prompt.kind, PromptKind::Input(_));
+                    self.pending_paste = None;
+                    self.paste_generation = self.paste_generation.wrapping_add(1);
                     self.ssh_prompt = Some(ssh_prompt::Pending {
                         session: session.terminal.id,
                         host: request.endpoint.address.clone(),

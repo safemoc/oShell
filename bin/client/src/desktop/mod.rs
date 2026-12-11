@@ -155,6 +155,7 @@ impl Desktop {
                     hosts::Effect::OpenSyncSettings => {
                         self.settings
                             .update(settings::Message::Section(settings::Section::Sync));
+                        self.terminals.discard_paste();
                         self.page = Page::Settings;
                         Task::none()
                     }
@@ -163,6 +164,9 @@ impl Desktop {
             Message::ShowPage(page) => {
                 if self.page == Page::Settings && page != Page::Settings {
                     self.settings.leave();
+                }
+                if self.page != page {
+                    self.terminals.discard_paste();
                 }
                 self.page = page;
                 self.mcp_panel = false;
@@ -206,6 +210,9 @@ impl Desktop {
             Message::Settings(settings::Message::Sync(message)) => {
                 return self.settings.update_sync(message).map(Message::Settings);
             }
+            Message::Settings(settings::Message::MultilinePaste(policy)) => {
+                self.terminals.set_paste_policy(policy)
+            }
             Message::Settings(message) => self.update_settings(message),
             Message::Window(action) => return action.run(),
             #[cfg(any(windows, target_os = "macos"))]
@@ -228,7 +235,8 @@ impl Desktop {
                     self.refresh_file_connection(),
                 ]);
             }
-            Message::FocusSearch if self.terminals.has_prompt() => {}
+            Message::FocusSearch
+                if self.terminals.has_prompt() || self.terminals.has_paste_prompt() => {}
             Message::FocusSearch => {
                 if self.page == Page::CommandTemplates {
                     return self.commands.focus_search().map(Message::Commands);
@@ -245,11 +253,13 @@ impl Desktop {
                 if self.page == Page::Settings {
                     return self.settings.focus_search().map(Message::Settings);
                 }
+                self.terminals.discard_paste();
                 self.page = Page::Hosts;
                 if !self.hosts.dialog_open() {
                     return self.hosts.focus_search().map(Message::Hosts);
                 }
             }
+            Message::Escape if self.terminals.has_paste_prompt() => self.terminals.discard_paste(),
             Message::Escape if self.terminals.has_prompt() => {
                 return self.update(Message::Terminal(terminal::Message::CancelSshPrompt));
             }
@@ -415,6 +425,9 @@ impl Desktop {
         if self.page == Page::Settings && !matches!(navigation, Navigation::Stay) {
             self.settings.leave();
         }
+        if !matches!(navigation, Navigation::Stay) {
+            self.terminals.discard_paste();
+        }
         match navigation {
             Navigation::Select(id) => {
                 if let Some(focus) = self.terminals.focus(id) {
@@ -466,7 +479,10 @@ impl Desktop {
             subscriptions
                 .push(iced::time::every(Duration::from_millis(16)).map(Message::AnimationFrame));
         }
-        if !matches!(self.page, Page::Terminal(_)) || self.terminals.has_prompt() {
+        if !matches!(self.page, Page::Terminal(_))
+            || self.terminals.has_prompt()
+            || self.terminals.has_paste_prompt()
+        {
             subscriptions.push(iced::event::listen_with(|event, _, _| match event {
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Named(keyboard::key::Named::Escape),
@@ -521,7 +537,10 @@ impl Desktop {
         }
         let page = match self.page {
             Page::Hosts => self.hosts.view().map(Message::Hosts),
-            Page::Settings => self.settings.view().map(Message::Settings),
+            Page::Settings => self
+                .settings
+                .view(self.terminals.paste_policy())
+                .map(Message::Settings),
             Page::Terminal(id) => self.terminals.view(id, &self.commands).map_or_else(
                 || self.hosts.view().map(Message::Hosts),
                 |terminal| terminal.map(Message::Terminal),
@@ -565,6 +584,8 @@ impl Desktop {
             light,
         );
         let shell = if let Some(prompt) = self.terminals.prompt_view() {
+            stack![shell, prompt.map(Message::Terminal)].into()
+        } else if let Some(prompt) = self.terminals.paste_prompt_view() {
             stack![shell, prompt.map(Message::Terminal)].into()
         } else {
             shell

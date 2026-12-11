@@ -18,6 +18,7 @@ pub(crate) const DEFAULT_CJK_FAMILY: &str = "Noto Sans CJK SC";
 struct Config {
     font: Typography,
     appearance: Appearance,
+    terminal: TerminalPreferences,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -26,6 +27,50 @@ pub(crate) struct Appearance {
     pub(crate) light: bool,
     // None keeps the original oShell palette.
     pub(crate) accent: Option<Accent>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+struct TerminalPreferences {
+    multiline_paste: MultilinePaste,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MultilinePaste {
+    #[default]
+    Ask,
+    Allow,
+    Deny,
+}
+
+impl MultilinePaste {
+    pub(crate) const ALL: [Self; 3] = [Self::Ask, Self::Allow, Self::Deny];
+
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Ask => "每次确认",
+            Self::Allow => "始终允许",
+            Self::Deny => "始终取消",
+        }
+    }
+}
+
+pub(crate) fn multiline_paste() -> MultilinePaste {
+    startup().terminal.multiline_paste
+}
+
+pub(crate) fn save_multiline_paste(policy: MultilinePaste) -> Result<(), Box<dyn Error>> {
+    save("terminal", |values| write_multiline_paste(values, policy))
+}
+
+fn write_multiline_paste(values: &mut toml::Table, policy: MultilinePaste) {
+    let value = match policy {
+        MultilinePaste::Ask => "ask",
+        MultilinePaste::Allow => "allow",
+        MultilinePaste::Deny => "deny",
+    };
+    values.insert("multiline_paste".into(), value.into());
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -294,5 +339,32 @@ mod tests {
 
         assert_eq!(config.font.cjk_family(), DEFAULT_CJK_FAMILY);
         assert_eq!(config.font.size, 15.0);
+    }
+}
+
+#[cfg(test)]
+mod multiline_paste_tests {
+    use super::*;
+
+    #[test]
+    fn remembers_both_decisions_and_resets_in_existing_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        fs::write(&path, "[appearance]\nlight = true\n").unwrap();
+        for policy in [
+            MultilinePaste::Allow,
+            MultilinePaste::Deny,
+            MultilinePaste::Ask,
+        ] {
+            save_at(&path, "terminal", |table| {
+                write_multiline_paste(table, policy)
+            })
+            .unwrap();
+            let config: Config = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(config.terminal.multiline_paste, policy);
+            assert!(config.appearance.light);
+        }
+        let prior: Config = toml::from_str("[appearance]\nlight = true\n").unwrap();
+        assert_eq!(prior.terminal.multiline_paste, MultilinePaste::Ask);
     }
 }
