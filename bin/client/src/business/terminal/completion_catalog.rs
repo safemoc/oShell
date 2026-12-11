@@ -112,6 +112,23 @@ impl Catalog {
         let Some(first) = words.next().filter(|name| valid_name(name)) else {
             return;
         };
+        if !matches!(
+            first,
+            "docker"
+                | "apt"
+                | "apt-cache"
+                | "sudo"
+                | "cd"
+                | "pwd"
+                | "echo"
+                | "printf"
+                | "history"
+                | "export"
+                | "source"
+        ) && !self.executables.contains(first)
+        {
+            return;
+        }
         let mut key = first.to_owned();
         if first == "docker" {
             if let Some(second) = words
@@ -158,6 +175,23 @@ impl Catalog {
                 result.push(Suggestion { command, hint });
             }
         };
+        // Reserve up to three leading slots for matching recent commands, without skipping
+        // levels in the Docker/APT command tree. Only the sanitized in-memory paths are used.
+        for entry in self
+            .recent
+            .iter()
+            .filter(|entry| {
+                entry.strip_prefix(input).is_some_and(|suffix| {
+                    if suffix.is_empty() {
+                        return !entry.contains(' ');
+                    }
+                    !suffix.trim_start_matches(' ').contains(' ')
+                })
+            })
+            .take(3)
+        {
+            push(format!("{entry} "), "最近使用".into());
+        }
         if input.len() < "docker".len() && "docker".starts_with(input) {
             push("docker ".into(), "Docker · 管理容器和镜像".into());
         }
@@ -201,14 +235,6 @@ impl Catalog {
                     push(format!("{path} "), hint);
                 }
                 break;
-            }
-        }
-        for entry in &self.recent {
-            // Keep hierarchy suggestions one token at a time.
-            if !entry.starts_with("docker ") || !input.starts_with("docker") {
-                push(format!("{entry} "), "最近使用".into());
-            } else if input.matches(' ').count() + 1 >= entry.matches(' ').count() {
-                push(format!("{entry} "), "最近使用".into());
             }
         }
         for (name, command) in library.completions(input) {
@@ -340,8 +366,20 @@ mod tests {
     fn recent_keeps_paths_not_arguments() {
         let mut c = Catalog::default();
         c.record("docker image pull private.example/team/internal");
+        c.executables.insert("curl".into());
         c.record("curl --header Authorization:private http://example.test");
         c.record("SECRET=hidden");
+        c.record("private-token");
         assert_eq!(c.recent, ["curl", "docker image pull"]);
+        let library = Commands::default();
+        let results = c.list("docker image ", &library);
+        assert_eq!(results[0].command, "docker image pull ");
+        assert_eq!(results[0].hint, "最近使用");
+        assert_eq!(c.list("cu", &library)[0].hint, "最近使用");
+        assert!(
+            !c.list("docker ", &library)
+                .iter()
+                .any(|item| item.command == "docker image pull ")
+        );
     }
 }

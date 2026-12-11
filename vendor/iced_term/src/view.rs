@@ -23,9 +23,57 @@ use iced_graphics::core::widget::{tree, Tree};
 use iced_graphics::core::Widget;
 use iced_graphics::geometry::Stroke;
 
+#[derive(Debug, PartialEq, Eq)]
+enum ClipboardShortcut {
+    Copy,
+    CopyOrInterrupt,
+    Paste,
+}
+
+fn clipboard_shortcut(
+    key: &str,
+    modifiers: Modifiers,
+    macos: bool,
+) -> Option<ClipboardShortcut> {
+    let primary = if macos {
+        Modifiers::LOGO
+    } else {
+        Modifiers::CTRL
+    };
+    let shifted = primary | Modifiers::SHIFT;
+    if modifiers != primary && modifiers != shifted {
+        return None;
+    }
+    match key.to_ascii_lowercase().as_str() {
+        "c" if !macos && modifiers == primary => {
+            Some(ClipboardShortcut::CopyOrInterrupt)
+        },
+        "c" => Some(ClipboardShortcut::Copy),
+        "v" => Some(ClipboardShortcut::Paste),
+        _ => None,
+    }
+}
+
+fn clipboard_paste(data: &str, mode: TermMode) -> Vec<u8> {
+    let normalized = data.replace("\r\n", "\n").replace('\r', "\n");
+    let cleaned: String = normalized
+        .chars()
+        .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
+        .collect();
+    if cleaned.is_empty() {
+        return Vec::new();
+    }
+    if mode.contains(TermMode::BRACKETED_PASTE) {
+        format!("\x1b[200~{cleaned}\x1b[201~").into_bytes()
+    } else {
+        cleaned.replace('\n', "\r").into_bytes()
+    }
+}
+
 pub struct TerminalView<'a> {
     term: &'a Terminal,
     completion: bool,
+    completion_selected: bool,
 }
 
 impl<'a> TerminalView<'a> {
@@ -33,12 +81,27 @@ impl<'a> TerminalView<'a> {
         Self::show_with_completion(term, false)
     }
 
-    pub fn show_with_completion(term: &'a Terminal, completion: bool) -> Element<'a, Event> {
-        container(Self { term, completion })
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(|_| term.theme.container_style())
-            .into()
+    pub fn show_with_completion(
+        term: &'a Terminal,
+        completion: bool,
+    ) -> Element<'a, Event> {
+        Self::show_with_completion_selection(term, completion, false)
+    }
+
+    pub fn show_with_completion_selection(
+        term: &'a Terminal,
+        completion: bool,
+        completion_selected: bool,
+    ) -> Element<'a, Event> {
+        container(Self {
+            term,
+            completion,
+            completion_selected,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|_| term.theme.container_style())
+        .into()
     }
 
     pub fn focus<Message: 'static>(
@@ -664,22 +727,79 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
                     return;
                 }
 
+                let clipboard_action = match keyboard_event {
+                    iced::keyboard::Event::KeyPressed {
+                        key: Key::Character(key),
+                        modifiers,
+                        ..
+                    } => clipboard_shortcut(
+                        key,
+                        *modifiers,
+                        cfg!(target_os = "macos"),
+                    ),
+                    _ => None,
+                };
+                if let Some(shortcut) = clipboard_action {
+                    shell.capture_event();
+                    let command = match shortcut {
+                        ClipboardShortcut::Copy
+                        | ClipboardShortcut::CopyOrInterrupt => {
+                            let text = self.term.backend.selectable_content();
+                            if text.is_empty() {
+                                (shortcut == ClipboardShortcut::CopyOrInterrupt)
+                                    .then(|| Command::Write(vec![0x03]))
+                            } else {
+                                clipboard.write(ClipboardKind::Standard, text);
+                                None
+                            }
+                        },
+                        ClipboardShortcut::Paste => clipboard
+                            .read(ClipboardKind::Standard)
+                            .map(|text| {
+                                clipboard_paste(
+                                    &text,
+                                    self.term
+                                        .backend
+                                        .renderable_content()
+                                        .terminal_mode,
+                                )
+                            })
+                            .filter(|input| !input.is_empty())
+                            .map(Command::Write),
+                    };
+                    if let Some(command) = command {
+                        shell
+                            .publish(Event::BackendCall(self.term.id, command));
+                    }
+                    return;
+                }
+
                 if self.completion {
                     use iced_core::keyboard::key::Named;
                     if let iced::keyboard::Event::KeyPressed {
-                        key: Key::Named(key), modifiers, ..
+                        key: Key::Named(key),
+                        modifiers,
+                        ..
                     } = keyboard_event
                     {
                         let id = self.term.id;
                         let completion_event = if modifiers.is_empty() {
                             match key {
                                 Named::Tab => Some(Event::Complete(id)),
-                                Named::ArrowUp => Some(Event::NavigateCompletion(id, -1)),
-                                Named::ArrowDown => Some(Event::NavigateCompletion(id, 1)),
-                                Named::Escape => Some(Event::DismissCompletion(id)),
+                                Named::ArrowUp if self.completion_selected => {
+                                    Some(Event::NavigateCompletion(id, -1))
+                                },
+                                Named::ArrowDown => {
+                                    Some(Event::NavigateCompletion(id, 1))
+                                },
+                                Named::Escape => {
+                                    Some(Event::DismissCompletion(id))
+                                },
                                 _ => None,
                             }
-                        } else { None };
+                        } else {
+                            None
+                        };
                         if let Some(event) = completion_event {
                             shell.capture_event();
                             shell.publish(event);
@@ -848,6 +968,41 @@ impl BackgroundRect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_shortcuts_match_platform_without_stealing_macos_control() {
+        use ClipboardShortcut::*;
+        assert_eq!(
+            clipboard_shortcut("C", Modifiers::CTRL, false),
+            Some(CopyOrInterrupt)
+        );
+        assert_eq!(
+            clipboard_shortcut("v", Modifiers::CTRL, false),
+            Some(Paste)
+        );
+        assert_eq!(
+            clipboard_shortcut("c", Modifiers::CTRL | Modifiers::SHIFT, false),
+            Some(Copy)
+        );
+        assert_eq!(clipboard_shortcut("c", Modifiers::LOGO, true), Some(Copy));
+        assert_eq!(clipboard_shortcut("v", Modifiers::LOGO, true), Some(Paste));
+        assert_eq!(clipboard_shortcut("c", Modifiers::CTRL, true), None);
+        assert_eq!(clipboard_shortcut("v", Modifiers::CTRL, true), None);
+        assert_eq!(
+            clipboard_shortcut("v", Modifiers::CTRL | Modifiers::ALT, false),
+            None
+        );
+    }
+
+    #[test]
+    fn clipboard_paste_uses_bracketed_mode_and_removes_control_codes() {
+        assert_eq!(clipboard_paste("a\r\nb\x03", TermMode::empty()), b"a\rb");
+        assert_eq!(
+            clipboard_paste("a\x1b[201~\nb", TermMode::BRACKETED_PASTE),
+            b"\x1b[200~a[201~\nb\x1b[201~"
+        );
+        assert!(clipboard_paste("\x1b", TermMode::BRACKETED_PASTE).is_empty());
+    }
 
     mod handle_left_button_pressed_tests {
         use super::*;

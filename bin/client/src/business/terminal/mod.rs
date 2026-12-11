@@ -238,7 +238,11 @@ impl Terminals {
                     && session.terminal.completion_anchor(query).is_some()
                     && let Some(suggestion) = {
                         let list = self.catalog.list(query, commands);
-                        let index = session.line.choice.min(list.len().saturating_sub(1));
+                        let index = session
+                            .line
+                            .choice
+                            .unwrap_or(0)
+                            .min(list.len().saturating_sub(1));
                         list.into_iter()
                             .enumerate()
                             .find(|(i, item)| {
@@ -784,8 +788,11 @@ impl Terminals {
             .line
             .query()
             .and_then(|query| session.terminal.completion_anchor(query));
-        let terminal =
-            stack![self.terminal_view(&session.terminal, !items.is_empty() && anchor.is_some())];
+        let terminal = stack![self.terminal_view(
+            &session.terminal,
+            !items.is_empty() && anchor.is_some(),
+            session.line.choice.is_some()
+        )];
         let Some((point, viewport, cell)) = anchor else {
             return terminal.into();
         };
@@ -795,7 +802,10 @@ impl Terminals {
 
         let width = viewport.width.min(335.0);
         let height = 30.0 + 26.0 * items.len() as f32;
-        let highlight = session.line.choice.min(items.len().saturating_sub(1));
+        let highlight = session
+            .line
+            .choice
+            .map(|index| index.min(items.len().saturating_sub(1)));
         let x = point.x.min((viewport.width - width).max(0.0));
         let y = if point.y + cell + height <= viewport.height {
             point.y + cell
@@ -806,7 +816,7 @@ impl Terminals {
             container(row![
                 style::caption("命令建议"),
                 Space::new().width(Fill),
-                style::caption("↑↓ 选择 · Tab 填入"),
+                style::caption("↓ 选建议 · ↑ 查历史 · Tab 填入"),
             ])
             .padding([4, 7])
         ];
@@ -828,7 +838,11 @@ impl Terminals {
                     .height(25)
                     .width(Fill)
                     .padding([4, 7])
-                    .style(if index == highlight { selected } else { quiet })
+                    .style(if Some(index) == highlight {
+                        selected
+                    } else {
+                        quiet
+                    })
                     .on_press(Message::InsertCompletion(id, Some(item.command))),
             );
         }
@@ -839,19 +853,27 @@ impl Terminals {
         terminal.push(pin(bubble).x(x).y(y)).into()
     }
 
-    fn terminal_view<'a>(&self, terminal: &'a Terminal, completion: bool) -> Element<'a, Message> {
+    fn terminal_view<'a>(
+        &self,
+        terminal: &'a Terminal,
+        completion: bool,
+        selected: bool,
+    ) -> Element<'a, Message> {
         let id = terminal.id;
         // The widget can retain its last layout size across a tab switch.
-        sensor(TerminalView::show_with_completion(terminal, completion).map(Message::TerminalEvent))
-            .key(id)
-            .on_show(move |size| Message::SurfaceReady(id, size))
-            .on_resize(move |size| {
-                Message::TerminalEvent(Event::BackendCall(
-                    id,
-                    BackendCommand::Resize(Some(size), None),
-                ))
-            })
-            .into()
+        sensor(
+            TerminalView::show_with_completion_selection(terminal, completion, selected)
+                .map(Message::TerminalEvent),
+        )
+        .key(id)
+        .on_show(move |size| Message::SurfaceReady(id, size))
+        .on_resize(move |size| {
+            Message::TerminalEvent(Event::BackendCall(
+                id,
+                BackendCommand::Resize(Some(size), None),
+            ))
+        })
+        .into()
     }
 }
 

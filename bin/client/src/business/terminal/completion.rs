@@ -5,20 +5,20 @@ const MAX_PREFIX: usize = 256;
 pub(super) struct Line {
     // None means we cannot verify the editable input line.
     prefix: Option<String>,
-    pub(super) choice: usize,
+    pub(super) choice: Option<usize>,
     hidden: bool,
 }
 
 impl Line {
     pub(super) fn prompt(&mut self) {
         self.prefix = Some(String::new());
-        self.choice = 0;
+        self.choice = None;
         self.hidden = false;
     }
 
     pub(super) fn reset(&mut self) {
         self.prefix = None;
-        self.choice = 0;
+        self.choice = None;
     }
 
     pub(super) fn wrote(&mut self, bytes: &[u8]) {
@@ -26,7 +26,7 @@ impl Line {
             return;
         };
         if !bytes.is_empty() {
-            self.choice = 0;
+            self.choice = None;
             self.hidden = false;
         }
         match bytes {
@@ -50,16 +50,15 @@ impl Line {
 
     pub(super) fn hide(&mut self) {
         self.hidden = true;
-        self.choice = 0;
+        self.choice = None;
     }
     pub(super) fn move_choice(&mut self, delta: i8, count: usize) {
         if count > 0 {
-            let current = self.choice.min(count - 1);
-            self.choice = if delta < 0 {
-                (current + count - 1) % count
-            } else {
-                (current + 1) % count
-            };
+            self.choice = Some(match self.choice {
+                None => 0,
+                Some(current) if delta < 0 => (current.min(count - 1) + count - 1) % count,
+                Some(current) => (current.min(count - 1) + 1) % count,
+            });
         }
     }
 
@@ -109,10 +108,13 @@ mod tests {
         let mut line = Line::default();
         line.prompt();
         line.wrote(b"docker image ");
-        line.move_choice(-1, 4);
-        assert_eq!(line.choice, 3);
+        assert_eq!(line.choice, None);
         line.move_choice(1, 4);
-        assert_eq!(line.choice, 0);
+        assert_eq!(line.choice, Some(0));
+        line.move_choice(-1, 4);
+        assert_eq!(line.choice, Some(3));
+        line.move_choice(1, 4);
+        assert_eq!(line.choice, Some(0));
         line.hide();
         assert!(line.query().is_none());
         line.wrote(b"l");
