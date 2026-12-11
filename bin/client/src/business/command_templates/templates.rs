@@ -1,4 +1,4 @@
-use super::Snippet;
+use super::{APT_CATEGORY, Snippet};
 
 pub(super) fn seed() -> Vec<Snippet> {
     [
@@ -120,6 +120,120 @@ pub(super) fn seed() -> Vec<Snippet> {
             "容器磁盘用量",
             "docker system df",
             "查看 Docker 磁盘用量。",
+        ),
+        (
+            APT_CATEGORY,
+            "搜索软件包",
+            "apt search -- {{pattern}}",
+            "按包名及描述搜索；只读。",
+        ),
+        (
+            APT_CATEGORY,
+            "查看软件包详情",
+            "apt show -- {{package}}",
+            "查看版本、依赖和描述；只读。",
+        ),
+        (
+            APT_CATEGORY,
+            "列出已安装软件包",
+            "apt list --installed",
+            "列出当前已安装的软件包；只读。",
+        ),
+        (
+            APT_CATEGORY,
+            "查看可升级软件包",
+            "apt list --upgradable",
+            "按本地软件源索引列出可升级的软件包；只读。",
+        ),
+        (
+            APT_CATEGORY,
+            "查询版本与来源",
+            "apt-cache policy -- {{package}}",
+            "查看已安装及候选版本、来源和优先级；只读。",
+        ),
+        (
+            APT_CATEGORY,
+            "查看软件包依赖",
+            "apt-cache depends -- {{package}}",
+            "查看指定软件包的依赖；只读。",
+        ),
+        (
+            APT_CATEGORY,
+            "刷新软件包索引",
+            "sudo apt update",
+            "刷新软件源索引，不升级软件包。",
+        ),
+        (
+            APT_CATEGORY,
+            "安装软件包",
+            "sudo apt install -- {{package}}",
+            "从软件源安装一个包；支持 package=version。确认后才写入系统。",
+        ),
+        (
+            APT_CATEGORY,
+            "安装本地 DEB 文件",
+            "sudo apt install -- {{deb_path}}",
+            "填写以 ./ 开头或绝对的 .deb 路径。仅安装你信任的文件；缺失依赖可能从软件源下载。",
+        ),
+        (
+            APT_CATEGORY,
+            "重新安装软件包",
+            "sudo apt reinstall -- {{package}}",
+            "重新安装指定软件包；执行前确认目标。",
+        ),
+        (
+            APT_CATEGORY,
+            "升级软件包",
+            "sudo apt upgrade",
+            "安装可用更新；可能新增依赖，但不会移除已安装的软件包。",
+        ),
+        (
+            APT_CATEGORY,
+            "预览完整升级",
+            "apt -s full-upgrade",
+            "模拟完整升级，查看将安装、升级或移除的包，不写入系统。",
+        ),
+        (
+            APT_CATEGORY,
+            "完整升级",
+            "sudo apt full-upgrade",
+            "可能移除已安装的软件包；建议先模拟。",
+        ),
+        (
+            APT_CATEGORY,
+            "修复依赖问题",
+            "sudo apt --fix-broken install",
+            "尝试修复未满足的依赖，可能安装或移除包；先核对计划。",
+        ),
+        (
+            APT_CATEGORY,
+            "卸载软件包",
+            "sudo apt remove -- {{package}}",
+            "卸载指定包，保留 APT 管理的配置文件。",
+        ),
+        (
+            APT_CATEGORY,
+            "卸载并清除配置",
+            "sudo apt purge -- {{package}}",
+            "卸载并清除 APT 管理的配置文件；执行前按需备份。",
+        ),
+        (
+            APT_CATEGORY,
+            "预览自动清理依赖",
+            "apt -s autoremove",
+            "只模拟移除不再需要的自动安装依赖，不删除软件包。",
+        ),
+        (
+            APT_CATEGORY,
+            "自动移除无用依赖",
+            "sudo apt autoremove",
+            "移除不再需要的自动安装依赖；建议先查看模拟结果。",
+        ),
+        (
+            APT_CATEGORY,
+            "清理下载缓存",
+            "sudo apt clean",
+            "删除本地已下载的软件包归档；不卸载软件包。",
         ),
     ]
     .into_iter()

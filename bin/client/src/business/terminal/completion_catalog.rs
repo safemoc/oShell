@@ -66,6 +66,34 @@ const VOLUME: &[(&str, &str)] = &[
     ("rm", "删除卷"),
 ];
 
+// Debian apt(8); descriptions indicate when an operation changes the system.
+const APT: &[(&str, &str)] = &[
+    ("search", "搜索软件包"),
+    ("show", "查看软件包详情"),
+    ("list", "列出软件包"),
+    ("update", "刷新软件包索引，不升级"),
+    ("install", "安装软件包或本地 .deb"),
+    ("upgrade", "升级，不移除已安装的软件包"),
+    ("remove", "卸载软件包，保留配置文件"),
+    ("autoremove", "移除无用依赖，建议先模拟"),
+    ("reinstall", "重新安装指定包"),
+    ("full-upgrade", "完整升级，可能移除已安装的软件包"),
+    ("purge", "卸载并清除配置"),
+    ("clean", "清理下载缓存，不卸载软件包"),
+];
+const APT_LIST: &[(&str, &str)] = &[
+    ("--installed", "仅列出已安装的软件包"),
+    ("--upgradable", "仅列出可升级的软件包"),
+    ("--all-versions", "列出软件包的所有可用版本"),
+];
+const APT_CACHE: &[(&str, &str)] = &[
+    ("policy", "查看候选版本和来源"),
+    ("depends", "查看软件包依赖"),
+    ("rdepends", "查看反向依赖"),
+    ("search", "在本机软件包缓存中搜索"),
+    ("show", "查看软件包详情"),
+];
+
 pub(super) struct Suggestion {
     pub(super) command: String,
     pub(super) hint: String,
@@ -79,7 +107,7 @@ pub(super) struct Catalog {
 
 impl Catalog {
     pub(super) fn record(&mut self, line: &str) {
-        // Retain a command name (or a recognized Docker command path), never arguments.
+        // Retain only recognized command names/subcommands, never arguments.
         let mut words = line.split_ascii_whitespace();
         let Some(first) = words.next().filter(|name| valid_name(name)) else {
             return;
@@ -99,6 +127,18 @@ impl Catalog {
                     key.push(' ');
                     key.push_str(third);
                 }
+            }
+        } else if matches!(first, "apt" | "apt-cache" | "sudo") {
+            let mut subcommand = words.next();
+            if first == "sudo" && subcommand == Some("apt") {
+                key.push_str(" apt");
+                subcommand = words.next();
+            }
+            if let Some(name) =
+                subcommand.filter(|word| children(&key).iter().any(|(name, _)| name == word))
+            {
+                key.push(' ');
+                key.push_str(name);
             }
         }
         self.recent.retain(|item| item != &key);
@@ -121,7 +161,24 @@ impl Catalog {
         if input.len() < "docker".len() && "docker".starts_with(input) {
             push("docker ".into(), "Docker · 管理容器和镜像".into());
         }
+        for (root, hint) in [
+            ("apt", "APT · 管理 Debian / Ubuntu 软件包"),
+            ("apt-cache", "APT · 查询软件包缓存"),
+            ("sudo apt", "APT · 以管理员身份管理软件包"),
+        ] {
+            if (root != "sudo apt" || input.starts_with("sudo a"))
+                && input.len() < root.len()
+                && root.starts_with(input)
+            {
+                push(format!("{root} "), hint.into());
+            }
+        }
         for parent in [
+            "sudo apt list",
+            "apt list",
+            "sudo apt",
+            "apt-cache",
+            "apt",
             "docker image",
             "docker container",
             "docker compose",
@@ -179,6 +236,9 @@ fn children(parent: &str) -> &'static [(&'static str, &'static str)] {
         "docker compose" => COMPOSE,
         "docker network" => NETWORK,
         "docker volume" => VOLUME,
+        "apt" | "sudo apt" => APT,
+        "apt list" | "sudo apt list" => APT_LIST,
+        "apt-cache" => APT_CACHE,
         _ => &[],
     }
 }
@@ -249,6 +309,33 @@ mod tests {
         assert_eq!(list[2].command, "docker image pull ");
         assert!(!list.iter().any(|s| s.command == "docker images "));
     }
+    #[test]
+    fn suggests_apt_subcommands_and_list_options() {
+        let mut catalog = Catalog::default();
+        let library = Commands::default();
+        catalog.record("sudo apt install /home/private/secret.deb");
+        catalog.record("apt search internal-package");
+        assert_eq!(catalog.recent, ["apt search", "sudo apt install"]);
+        for (input, expected) in [
+            ("ap", "apt "),
+            ("apt in", "apt install "),
+            ("sudo a", "sudo apt "),
+            ("sudo apt i", "sudo apt install "),
+            ("apt list --up", "apt list --upgradable "),
+            ("apt-cache p", "apt-cache policy "),
+            ("sudo apt pu", "sudo apt purge "),
+        ] {
+            let results = catalog.list(input, &library);
+            assert_eq!(results[0].command, expected, "{input}");
+            assert!(
+                results
+                    .iter()
+                    .all(|item| !item.command.contains("{{") && !item.command.contains(" -y"))
+            );
+        }
+        assert!(catalog.list("apt install pr", &library).is_empty());
+    }
+
     #[test]
     fn recent_keeps_paths_not_arguments() {
         let mut c = Catalog::default();

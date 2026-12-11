@@ -8,7 +8,15 @@ use iced::{
 };
 
 const QUERY_ID: &str = "commands.query";
-const CATEGORIES: [&str; 5] = ["系统查询", "服务管理", "日志排查", "网络查询", "容器运维"];
+const APT_CATEGORY: usize = 5;
+const CATEGORIES: [&str; 6] = [
+    "系统查询",
+    "服务管理",
+    "日志排查",
+    "网络查询",
+    "容器运维",
+    "APT 软件包",
+];
 
 struct Snippet {
     id: usize,
@@ -242,7 +250,14 @@ impl Commands {
                 .iter()
                 .find(|(key, val)| key == name && !val.trim().is_empty())
             {
-                result.push_str(value);
+                if self
+                    .current()
+                    .is_some_and(|s| s.builtin && s.category == APT_CATEGORY)
+                {
+                    result.push_str(&shell_words::quote(value.trim()));
+                } else {
+                    result.push_str(value);
+                }
             } else {
                 result.push_str("{{");
                 result.push_str(name);
@@ -454,13 +469,49 @@ fn variable_names(command: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apt_category_supports_single_argument_preview_and_safe_defaults() {
+        let mut state = Commands::default();
+        let _ = state.update(Message::Filter(Filter::Category(APT_CATEGORY)));
+        let snippets = state.visible();
+        assert_eq!(snippets.len(), 19);
+        assert!(
+            snippets
+                .iter()
+                .all(|snippet| !snippet.command.contains(" -y"))
+        );
+        assert!(
+            snippets
+                .iter()
+                .any(|snippet| snippet.command == "apt -s autoremove")
+        );
+        let local_deb = snippets
+            .iter()
+            .find(|snippet| snippet.command.contains("{{deb_path}}"))
+            .unwrap()
+            .id;
+        let _ = state.update(Message::Select(local_deb));
+        assert!(!state.ready());
+        let value = "./a package's file.deb";
+        let _ = state.update(Message::Variable(0, value.into()));
+        assert!(state.ready());
+        let preview = state.preview(&state.current().unwrap().command);
+        assert_eq!(
+            shell_words::split(&preview).unwrap(),
+            ["sudo", "apt", "install", "--", value]
+        );
+        let _ = state.update(Message::Search("purge".into()));
+        assert_eq!(state.visible().len(), 1);
+    }
+
     fn apply(state: &mut Commands, msg: Message) {
         drop(state.update(msg));
     }
     #[test]
     fn category_search_and_empty_selection() {
         let mut state = Commands::default();
-        assert_eq!(state.visible().len(), 24);
+        assert_eq!(state.visible().len(), 43);
         apply(&mut state, Message::Filter(Filter::Category(0)));
         assert_eq!(state.visible().len(), 5);
         apply(&mut state, Message::Search("free".into()));
