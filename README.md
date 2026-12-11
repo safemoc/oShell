@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="./bin/client/assets/icons/128.png" width="96" height="96" alt="oShell 图标">
+
 # oShell
 
 **一处管理 SSH 主机、终端和远程文件。**
