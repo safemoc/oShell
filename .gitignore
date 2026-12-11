@@ -5,3 +5,7 @@
 .aws
 .codex
 .qoder
+
+# Local AI instructions and module documentation
+/Agent.md
+docs/
