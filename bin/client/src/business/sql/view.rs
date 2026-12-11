@@ -1,16 +1,13 @@
 use super::{Edit, Field, Kind, Message, Profile, QueryResult, Workspace, age};
-use crate::{
-    config,
-    style::{
-        self, ACCENT, FIELD, Icon, MUTED, PANEL, RED, SUCCESS, caption, heading, icon, primary,
-        quiet, secondary, selected, surface, ui_input, ui_text,
-    },
+use crate::style::control::button;
+use crate::style::{
+    self, ACCENT, FIELD, Icon, MUTED, PANEL, RED, SUCCESS, caption, heading, icon, primary, quiet,
+    secondary, selected, surface, ui_input, ui_text,
 };
 use iced::{
     Center, Element, Fill, Length,
     widget::{
-        Space, button, checkbox, column, container, pick_list, row, rule, scrollable,
-        text::Wrapping, text_editor,
+        Space, checkbox, column, container, pick_list, row, rule, scrollable, text::Wrapping,
     },
 };
 
@@ -19,8 +16,11 @@ type View<'a> = Element<'a, Message>;
 pub(super) fn render(ws: &Workspace) -> View<'_> {
     let mut hosts = column![
         row![
-            heading("连接").size(15).width(Fill),
+            heading("连接")
+                .size(style::type_size(style::Type::Section))
+                .width(Fill),
             button(icon(Icon::Plus, ACCENT, 15))
+                .compact()
                 .padding(5)
                 .style(quiet)
                 .on_press_maybe(ws.busy.is_none().then_some(Message::New)),
@@ -29,7 +29,7 @@ pub(super) fn render(ws: &Workspace) -> View<'_> {
     ]
     .spacing(6);
     if ws.profiles.is_empty() {
-        hosts = hosts.push(caption("还没有数据库连接").size(12));
+        hosts = hosts.push(caption("还没有数据库连接").size(style::type_size(style::Type::Body)));
     }
     for profile in &ws.profiles {
         let chosen = ws.selected.as_deref() == Some(&profile.id);
@@ -41,15 +41,16 @@ pub(super) fn render(ws: &Workspace) -> View<'_> {
         hosts = hosts.push(
             button(
                 row![
-                    icon(Icon::Database, state, 15),
+                    style::leading_icon(Icon::Database, state),
                     column![
-                        heading(short(&profile.name, 15)).size(13),
-                        caption(profile.kind.to_string()).size(11),
+                        heading(short(&profile.name, 15)).size(style::type_size(style::Type::Body)),
+                        caption(profile.kind.to_string())
+                            .size(style::type_size(style::Type::Small)),
                     ]
                     .spacing(3),
                 ]
-                .spacing(8)
-                .align_y(Center),
+                .spacing(u32::from(style::SPACE_SM))
+                .align_y(iced::Top),
             )
             .width(Fill)
             .padding([7, 8])
@@ -57,17 +58,20 @@ pub(super) fn render(ws: &Workspace) -> View<'_> {
             .on_press_maybe(ws.busy.is_none().then(|| Message::Pick(profile.id.clone()))),
         );
     }
-    let connections = container(scrollable(hosts).height(Fill))
-        .width(192)
-        .padding(12)
-        .height(Fill)
-        .style(|theme| surface(theme, PANEL, 7));
+    let connections = style::panel::card(
+        container(scrollable(hosts).height(Fill))
+            .width(192)
+            .padding(style::SPACE_MD)
+            .height(Fill),
+        PANEL,
+        12.0,
+    );
     let mut main = column![].spacing(9).width(Fill).height(Fill);
     if let Some(edit) = &ws.edit {
         if let Some(status) = &ws.status {
             main = main.push(
                 ui_text(status)
-                    .size(12)
+                    .size(style::type_size(style::Type::Body))
                     .style(if ws.warning { RED } else { MUTED }.text_style()),
             );
         }
@@ -77,7 +81,7 @@ pub(super) fn render(ws: &Workspace) -> View<'_> {
         if let Some(status) = &ws.status {
             main = main.push(
                 ui_text(status)
-                    .size(12)
+                    .size(style::type_size(style::Type::Body))
                     .style(if ws.warning { RED } else { MUTED }.text_style()),
             );
         }
@@ -87,7 +91,7 @@ pub(super) fn render(ws: &Workspace) -> View<'_> {
             container(
                 column![
                     icon(Icon::Database, MUTED, 37),
-                    heading("还没有数据库连接").size(18),
+                    heading("还没有数据库连接").size(style::type_size(style::Type::Section)),
                     caption("新增一个 PostgreSQL、MySQL 或 SQLite 连接开始使用。"),
                     action("新建连接", Message::New, ws.busy.is_none(), true),
                 ]
@@ -105,7 +109,9 @@ pub(super) fn render(ws: &Workspace) -> View<'_> {
     container(
         column![
             row![
-                heading("SQL 管理").size(20).width(Fill),
+                heading("SQL 管理")
+                    .size(style::type_size(style::Type::Title))
+                    .width(Fill),
                 action("新建连接", Message::New, ws.busy.is_none(), true)
             ]
             .align_y(Center),
@@ -122,9 +128,9 @@ pub(super) fn render(ws: &Workspace) -> View<'_> {
 fn profile_form(edit: &Edit, enabled: bool) -> View<'_> {
     let p = &edit.profile;
     let mut form = column![
-        heading("数据库连接").size(18),
+        heading("数据库连接").size(style::type_size(style::Type::Section)),
         field("名称", &p.name, Field::Name),
-        caption("数据库类型").size(12),
+        caption("数据库类型").size(style::type_size(style::Type::Body)),
         pick_list(
             [Kind::Pg, Kind::MySql, Kind::Sqlite],
             Some(p.kind),
@@ -138,7 +144,10 @@ fn profile_form(edit: &Edit, enabled: bool) -> View<'_> {
     if p.kind == Kind::Sqlite {
         form = form
             .push(field("本地 SQLite 文件路径", &p.file, Field::File))
-            .push(caption("填写已有文件的绝对路径。不会自动创建空数据库。").size(11));
+            .push(
+                caption("填写已有文件的绝对路径。不会自动创建空数据库。")
+                    .size(style::type_size(style::Type::Small)),
+            );
     } else {
         form = form
             .push(
@@ -162,7 +171,10 @@ fn profile_form(edit: &Edit, enabled: bool) -> View<'_> {
                 .label("只读连接（默认）")
                 .on_toggle(Message::ReadOnly),
         )
-        .push(caption("保存配置不会自动连接。数据库密码只在连接时输入，不写入配置。").size(11))
+        .push(
+            caption("保存配置不会自动连接。数据库密码只在连接时输入，不写入配置。")
+                .size(style::type_size(style::Type::Small)),
+        )
         .push(
             row![
                 action("保存连接", Message::Save, enabled, true),
@@ -198,15 +210,18 @@ fn connection_bar<'a>(ws: &'a Workspace, p: &'a Profile) -> View<'a> {
     ]
     .spacing(6);
     if p.read_only {
-        actions = actions.push(caption("只读").size(11));
+        actions = actions.push(caption("只读").size(style::type_size(style::Type::Small)));
     }
     let mut area = column![
         row![
-            column![heading(&p.name).size(17), caption(label).size(11)]
-                .width(Fill)
-                .spacing(3),
+            column![
+                heading(&p.name).size(style::type_size(style::Type::Section)),
+                caption(label).size(style::type_size(style::Type::Small))
+            ]
+            .width(Fill)
+            .spacing(3),
             heading(status)
-                .size(12)
+                .size(style::type_size(style::Type::Body))
                 .style(if connected { SUCCESS } else { MUTED }.text_style()),
         ]
         .align_y(Center)
@@ -238,14 +253,12 @@ fn editor(ws: &Workspace) -> View<'_> {
     let can_execute = ws.session.is_some() && ws.busy.is_none();
     let top = row![
         heading("SQL 编辑器").width(Fill),
-        caption("每次运行一条 SQL").size(11),
+        caption("每次运行一条 SQL").size(style::type_size(style::Type::Small)),
         action("执行 SQL", Message::Execute, can_execute, true),
     ]
     .spacing(8)
     .align_y(Center);
-    let input = text_editor(&ws.editor)
-        .font(config::typography().font())
-        .line_height(style::line_height())
+    let input = style::ui_editor(&ws.editor)
         .placeholder("SELECT …")
         .height(Length::Fill)
         .on_action(Message::Sql);
@@ -257,12 +270,14 @@ fn editor(ws: &Workspace) -> View<'_> {
 
 fn output(ws: &Workspace) -> View<'_> {
     let switch = row![
-        button(heading("结果").size(12))
+        button(heading("结果").size(style::type_size(style::Type::Body)))
             .style(if ws.show_history { quiet } else { selected })
             .on_press(Message::ShowHistory(false)),
-        button(heading(format!("历史 · {}", ws.log.len())).size(12))
-            .style(if ws.show_history { selected } else { quiet })
-            .on_press(Message::ShowHistory(true)),
+        button(
+            heading(format!("历史 · {}", ws.log.len())).size(style::type_size(style::Type::Body))
+        )
+        .style(if ws.show_history { selected } else { quiet })
+        .on_press(Message::ShowHistory(true)),
         Space::new().width(Fill),
     ]
     .spacing(6)
@@ -282,9 +297,11 @@ fn output(ws: &Workspace) -> View<'_> {
 }
 
 fn history(ws: &Workspace) -> View<'_> {
-    let mut history =
-        column![caption("历史保存在本机，每个连接最多 100 条。点击只载入编辑器。").size(11)]
-            .spacing(5);
+    let mut history = column![
+        caption("历史保存在本机，每个连接最多 100 条。点击只载入编辑器。")
+            .size(style::type_size(style::Type::Small))
+    ]
+    .spacing(5);
     if ws.confirm_clear {
         history = history.push(
             row![
@@ -318,7 +335,7 @@ fn history(ws: &Workspace) -> View<'_> {
                     ui_text(short(item.sql.lines().next().unwrap_or(""), 70))
                         .width(Fill)
                         .wrapping(Wrapping::None),
-                    caption(info).size(11),
+                    caption(info).size(style::type_size(style::Type::Small)),
                 ]
                 .spacing(6)
                 .align_y(Center),
@@ -351,7 +368,8 @@ fn result(output: Option<&QueryResult>) -> View<'_> {
             }
         )
     };
-    let mut area = column![caption(caption_text).size(11)].spacing(5);
+    let mut area =
+        column![caption(caption_text).size(style::type_size(style::Type::Small))].spacing(5);
     if columns > 0 {
         let header = output
             .columns
@@ -359,11 +377,15 @@ fn result(output: Option<&QueryResult>) -> View<'_> {
             .take(columns)
             .fold(row![].spacing(1), |row, name| {
                 row.push(
-                    container(heading(short(name, 26)).size(11).wrapping(Wrapping::None))
-                        .width(136)
-                        .padding([5, 7])
-                        .clip(true)
-                        .style(|t| surface(t, FIELD, 2)),
+                    container(
+                        heading(short(name, 26))
+                            .size(style::type_size(style::Type::Small))
+                            .wrapping(Wrapping::None),
+                    )
+                    .width(136)
+                    .padding([5, 7])
+                    .clip(true)
+                    .style(|t| surface(t, FIELD, 2)),
                 )
             });
         let mut body = column![header].spacing(1);
@@ -373,11 +395,15 @@ fn result(output: Option<&QueryResult>) -> View<'_> {
                 .take(columns)
                 .fold(row![].spacing(1), |line, value| {
                     line.push(
-                        container(ui_text(short(value, 120)).size(11).wrapping(Wrapping::None))
-                            .width(136)
-                            .padding([4, 7])
-                            .clip(true)
-                            .style(move |t| surface(t, if i % 2 == 0 { PANEL } else { FIELD }, 2)),
+                        container(
+                            ui_text(short(value, 120))
+                                .size(style::type_size(style::Type::Small))
+                                .wrapping(Wrapping::None),
+                        )
+                        .width(136)
+                        .padding([4, 7])
+                        .clip(true)
+                        .style(move |t| surface(t, if i % 2 == 0 { PANEL } else { FIELD }, 2)),
                     )
                 });
             body = body.push(line);
@@ -398,7 +424,7 @@ fn result(output: Option<&QueryResult>) -> View<'_> {
 
 fn field<'a>(label: &'static str, value: &str, kind: Field) -> View<'a> {
     column![
-        caption(label).size(11),
+        caption(label).size(style::type_size(style::Type::Small)),
         ui_input(label, value)
             .padding([6, 8])
             .style(style::input)
@@ -410,7 +436,7 @@ fn field<'a>(label: &'static str, value: &str, kind: Field) -> View<'a> {
 }
 
 fn action(label: &str, msg: Message, enabled: bool, blue: bool) -> View<'_> {
-    button(ui_text(label).size(12))
+    button(ui_text(label).size(style::type_size(style::Type::Body)))
         .padding([5, 8])
         .style(if blue { primary } else { secondary })
         .on_press_maybe(enabled.then_some(msg))

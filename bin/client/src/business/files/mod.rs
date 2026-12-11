@@ -1,4 +1,5 @@
 //! 文件管理：左侧本机目录与右侧远程工作区。
+use crate::style::control::button;
 mod remote;
 use crate::{
     style::{
@@ -11,8 +12,8 @@ use iced::{
     Border, Color, Element, Fill, Length, Shadow, Task, Theme, Vector,
     overlay::menu,
     widget::{
-        Space, button, column, container, mouse_area, pick_list, row, rule, scrollable, sensor,
-        text::Wrapping,
+        Space, button as native_button, column, container, mouse_area, pick_list, row, rule,
+        scrollable, sensor, text::Wrapping,
     },
 };
 use std::{
@@ -273,7 +274,7 @@ impl Files {
         let content = container(
             column![
                 column![
-                    heading("文件管理").size(20),
+                    heading("文件管理").size(style::type_size(style::Type::Title)),
                     caption("在同一工作区浏览本机与远程文件")
                 ]
                 .spacing(3),
@@ -286,7 +287,11 @@ impl Files {
             ]
             .spacing(12),
         )
-        .padding(if narrow { 8 } else { 14 })
+        .padding(if narrow {
+            style::SPACE_SM
+        } else {
+            style::SPACE_LG
+        })
         .width(Fill)
         .height(Fill);
         sensor(content)
@@ -470,7 +475,7 @@ fn host_picker(hosts: Vec<HostChoice>, selected: Option<i64>) -> Element<'static
         return container(
             row![
                 icon(Icon::Server, MUTED, 14),
-                caption("主机库暂无主机").size(12),
+                caption("主机库暂无主机").size(style::type_size(style::Type::Body)),
             ]
             .align_y(iced::Center)
             .spacing(7),
@@ -542,36 +547,47 @@ fn host_menu_style(theme: &Theme) -> menu::Style {
 }
 
 fn pane_card<'a>(pane: iced::widget::Column<'a, Message>, narrow: bool) -> Element<'a, Message> {
-    container(pane)
-        .width(Fill)
-        .height(Fill)
-        .padding(if narrow { 7 } else { 10 })
-        .style(|theme| surface(theme, HOSTS_PANEL, 12))
-        .into()
+    style::panel::continuous(
+        container(pane)
+            .width(Fill)
+            .height(Fill)
+            .padding(if narrow {
+                style::SPACE_SM
+            } else {
+                style::SPACE_MD
+            })
+            .into(),
+        HOSTS_PANEL,
+    )
 }
 
 fn tool(kind: Icon, message: Option<Message>) -> Element<'static, Message> {
     button(icon(kind, MUTED, 13))
+        .compact()
         .padding([5, 4])
         .style(quiet)
         .on_press_maybe(message)
         .into()
 }
 fn action(label: &'static str, message: Option<Message>) -> Element<'static, Message> {
-    button(ui_text(label).wrapping(Wrapping::None).size(11))
-        .padding([4, 6])
-        .style(move |theme, status| {
-            if status == button::Status::Disabled {
-                button::Style {
-                    text_color: MUTED.resolve(theme).scale_alpha(0.6),
-                    ..Default::default()
-                }
-            } else {
-                secondary(theme, status)
+    button(
+        ui_text(label)
+            .wrapping(Wrapping::None)
+            .size(style::type_size(style::Type::Small)),
+    )
+    .padding([4, 6])
+    .style(move |theme, status| {
+        if status == native_button::Status::Disabled {
+            native_button::Style {
+                text_color: MUTED.resolve(theme).scale_alpha(0.6),
+                ..Default::default()
             }
-        })
-        .on_press_maybe(message)
-        .into()
+        } else {
+            secondary(theme, status)
+        }
+    })
+    .on_press_maybe(message)
+    .into()
 }
 fn thin_rule(theme: &iced::Theme) -> rule::Style {
     rule::Style {

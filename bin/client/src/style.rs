@@ -1,3 +1,4 @@
+pub(crate) mod control;
 pub(crate) mod panel;
 
 use iced::{
@@ -6,7 +7,7 @@ use iced::{
     color, font,
     theme::Palette,
     time::Duration,
-    widget::{button, container, svg, text, text_input},
+    widget::{button, container, svg, text, text_editor, text_input},
 };
 
 use crate::config;
@@ -168,19 +169,78 @@ pub(super) fn theme(appearance: config::Appearance) -> Theme {
 pub(crate) fn input(theme: &Theme, status: text_input::Status) -> text_input::Style {
     let mut style = text_input::default(theme, status);
     style.background = FIELD.resolve(theme).into();
-    style.border = Border {
-        color: if matches!(status, text_input::Status::Focused { .. }) {
+    style.border = field_border(theme, matches!(status, text_input::Status::Focused { .. }));
+    style.placeholder = MUTED.resolve(theme);
+    style.value = TEXT.resolve(theme);
+    style.selection = ACCENT_SURFACE.resolve(theme);
+    style
+}
+
+pub(crate) const SPACE_XS: u16 = 4;
+pub(crate) const SPACE_SM: u16 = 8;
+pub(crate) const SPACE_MD: u16 = 12;
+pub(crate) const SPACE_LG: u16 = 16;
+pub(crate) const SPACE_XL: u16 = 24;
+
+pub(crate) fn leading_icon<'a, Message: 'a>(symbol: Icon, tint: UiColor) -> Element<'a, Message> {
+    container(icon(symbol, tint, 16))
+        .center_y((type_size(Type::Body) * config::typography().line_height).max(16.0))
+        .into()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Type {
+    Small,
+    Body,
+    Section,
+    Title,
+}
+pub(crate) fn type_size(role: Type) -> f32 {
+    config::typography().size
+        * match role {
+            Type::Small => 11.0 / 13.0,
+            Type::Body => 1.0,
+            Type::Section => 16.0 / 13.0,
+            Type::Title => 20.0 / 13.0,
+        }
+}
+
+fn field_border(theme: &Theme, focused: bool) -> Border {
+    Border {
+        color: if focused {
             ACCENT.resolve(theme)
         } else {
             BORDER.resolve(theme)
         },
         width: 1.0,
-        radius: 6.0.into(),
-    };
-    style.placeholder = MUTED.resolve(theme);
-    style.value = TEXT.resolve(theme);
-    style.selection = ACCENT_SURFACE.resolve(theme);
-    style
+        radius: 8.0.into(),
+    }
+}
+
+pub(crate) fn ui_editor<'a, Message: Clone + 'a>(
+    content: &'a text_editor::Content,
+) -> text_editor::TextEditor<'a, iced::advanced::text::highlighter::PlainText, Message> {
+    text_editor(content)
+        .font(config::typography().font())
+        .size(type_size(Type::Body))
+        .line_height(line_height())
+        .padding(SPACE_SM)
+        .style(|theme, status| text_editor::Style {
+            background: FIELD.resolve(theme).into(),
+            border: field_border(theme, matches!(status, text_editor::Status::Focused { .. })),
+            value: TEXT.resolve(theme),
+            placeholder: MUTED.resolve(theme),
+            selection: ACCENT_SURFACE.resolve(theme),
+        })
+}
+
+pub(crate) fn inline_input(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let mut look = input(theme, status);
+    look.background = Color::TRANSPARENT.into();
+    if !matches!(status, text_input::Status::Focused { .. }) {
+        look.border.width = 0.0;
+    }
+    look
 }
 
 pub(crate) fn line_height() -> text::LineHeight {
@@ -189,6 +249,7 @@ pub(crate) fn line_height() -> text::LineHeight {
 
 pub(crate) fn ui_text<'a>(value: impl text::IntoFragment<'a>) -> text::Text<'a> {
     text(value)
+        .font(config::typography().font())
         .line_height(line_height())
         .shaping(text::Shaping::Advanced)
 }
@@ -197,7 +258,9 @@ pub(crate) fn ui_input<'a, Message: Clone>(
     placeholder: &str,
     value: &str,
 ) -> text_input::TextInput<'a, Message> {
-    text_input(placeholder, value).line_height(line_height())
+    text_input(placeholder, value)
+        .font(config::typography().font())
+        .line_height(line_height())
 }
 
 pub(crate) fn heading<'a>(value: impl text::IntoFragment<'a>) -> text::Text<'a> {

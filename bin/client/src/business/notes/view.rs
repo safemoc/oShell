@@ -1,13 +1,14 @@
 use super::{Draft, Filter, Message, Note, Notes, SEARCH_ID, TITLE_ID};
+use crate::style::control::button;
 use crate::style::{
-    self, ACCENT, BORDER, FIELD, GOLD, Icon, MUTED, RED, TEXT, caption, heading, icon, primary,
-    quiet, secondary, ui_input, ui_text,
+    self, BORDER, FIELD, GOLD, Icon, MUTED, RED, TEXT, caption, heading, icon, quiet, secondary,
+    ui_input, ui_text,
 };
 use iced::{
-    Border, Color, Element, Fill, Length, Padding, Theme, color,
+    Color, Element, Fill, Length, Padding, Theme, color,
     widget::{
-        Space, button, column, container, row, rule, scrollable, sensor, svg, text::Wrapping,
-        text_editor, text_input, tooltip,
+        Space, button as native_button, column, container, row, rule, scrollable, sensor, svg,
+        text::Wrapping, tooltip,
     },
 };
 
@@ -28,14 +29,12 @@ pub(super) fn render(notes: &Notes) -> Element<'_, Message> {
     .width(Fill)
     .height(Fill);
 
-    sensor(container(body).style(|theme| {
-        container::Style::default().background(tone(theme, color!(0x171719), color!(0xfafafb)))
-    }))
-    .key("notes")
-    .anticipate(2)
-    .on_show(|size| Message::Resize(size.width))
-    .on_resize(|size| Message::Resize(size.width))
-    .into()
+    sensor(style::panel::continuous(body.into(), style::LARGE_PANEL))
+        .key("notes")
+        .anticipate(2)
+        .on_show(|size| Message::Resize(size.width))
+        .on_resize(|size| Message::Resize(size.width))
+        .into()
 }
 
 fn widths(width: f32) -> (f32, f32) {
@@ -64,9 +63,11 @@ fn divider() -> Element<'static, Message> {
 }
 
 fn nav(notes: &Notes) -> Element<'_, Message> {
-    let mut entries = column![container(caption("笔记").size(11)).padding([2, 8])]
-        .spacing(2)
-        .width(Fill);
+    let mut entries = column![
+        container(caption("笔记").size(style::type_size(style::Type::Small))).padding([2, 8])
+    ]
+    .spacing(2)
+    .width(Fill);
     for filter in Filter::ALL {
         let symbol = match filter {
             Filter::All => icon(Icon::Notebook, TEXT, 13),
@@ -77,7 +78,9 @@ fn nav(notes: &Notes) -> Element<'_, Message> {
             button(
                 row![
                     symbol,
-                    heading(filter.label()).size(12).wrapping(Wrapping::None),
+                    heading(filter.label())
+                        .size(style::type_size(style::Type::Body))
+                        .wrapping(Wrapping::None),
                     Space::new().width(Fill),
                     heading(
                         notes
@@ -87,7 +90,7 @@ fn nav(notes: &Notes) -> Element<'_, Message> {
                             .count()
                             .to_string()
                     )
-                    .size(12),
+                    .size(style::type_size(style::Type::Body)),
                 ]
                 .spacing(7)
                 .align_y(iced::Center),
@@ -116,11 +119,16 @@ fn pin_icon<'a>(active: bool, size: u32) -> Element<'a, Message> {
         .into()
 }
 
-fn row_style(theme: &Theme, status: button::Status, active: bool, blue: bool) -> button::Style {
+fn row_style(
+    theme: &Theme,
+    status: native_button::Status,
+    active: bool,
+    blue: bool,
+) -> native_button::Style {
     let mut value = quiet(theme, status);
     if active {
         let fill = if blue {
-            tone(theme, color!(0x142437), color!(0xe0ebfa))
+            style::ACCENT_SURFACE.resolve(theme)
         } else {
             tone(theme, color!(0x333336), color!(0xe7e8ec))
         };
@@ -132,9 +140,13 @@ fn row_style(theme: &Theme, status: button::Status, active: bool, blue: bool) ->
 
 fn list<'a>(notes: &'a Notes, visible: &[&'a Note], width: f32) -> Element<'a, Message> {
     let compact = width < 220.0;
-    let count = caption(format!("{} 篇", visible.len())).size(11);
+    let count = caption(format!("{} 篇", visible.len())).size(style::type_size(style::Type::Small));
     let title = column![
-        heading(notes.filter.label()).size(if compact { 16 } else { 20 }),
+        heading(notes.filter.label()).size(style::type_size(if compact {
+            style::Type::Section
+        } else {
+            style::Type::Title
+        })),
         count
     ]
     .spacing(4)
@@ -146,14 +158,14 @@ fn list<'a>(notes: &'a Notes, visible: &[&'a Note], width: f32) -> Element<'a, M
             button(
                 row![
                     icon(Icon::Plus, style::ON_PRIMARY, 13),
-                    ui_text("新建").size(11)
+                    ui_text("新建").size(style::type_size(style::Type::Small))
                 ]
                 .spacing(3)
                 .align_y(iced::Center)
             )
             .padding([6, if compact { 5 } else { 9 }])
             .on_press(Message::New)
-            .style(blue_button),
+            .style(style::primary),
         ]
         .spacing(3)
         .align_y(iced::Center)
@@ -167,7 +179,7 @@ fn list<'a>(notes: &'a Notes, visible: &[&'a Note], width: f32) -> Element<'a, M
                 } else {
                     "切换为按标题排序"
                 })
-                .size(11),
+                .size(style::type_size(style::Type::Small)),
             )
             .width(Fill)
             .padding([6, 8])
@@ -186,16 +198,9 @@ fn list<'a>(notes: &'a Notes, visible: &[&'a Note], width: f32) -> Element<'a, M
     .id(SEARCH_ID)
     .on_input(Message::Search)
     .padding([5, 3])
-    .size(12)
+    .size(style::type_size(style::Type::Body))
     .width(Fill)
-    .style(|theme, status| {
-        let mut appearance = style::input(theme, status);
-        appearance.background = Color::TRANSPARENT.into();
-        if !matches!(status, text_input::Status::Focused { .. }) {
-            appearance.border.width = 0.0;
-        }
-        appearance
-    });
+    .style(style::inline_input);
     let mut search_row = row![icon(Icon::Search, MUTED, 13), search]
         .spacing(4)
         .align_y(iced::Center);
@@ -225,13 +230,13 @@ fn list<'a>(notes: &'a Notes, visible: &[&'a Note], width: f32) -> Element<'a, M
             } else {
                 "还没有笔记"
             })
-            .size(14),
+            .size(style::type_size(style::Type::Body)),
             caption(if filtering {
                 "试试其他关键词或切换分类。"
             } else {
                 HELP
             })
-            .size(12),
+            .size(style::type_size(style::Type::Body)),
         ]
         .spacing(10);
         if !filtering {
@@ -242,7 +247,7 @@ fn list<'a>(notes: &'a Notes, visible: &[&'a Note], width: f32) -> Element<'a, M
     for note in visible {
         let title = row![
             heading(shorten(&note.title, if compact { 11 } else { 17 }))
-                .size(13)
+                .size(style::type_size(style::Type::Body))
                 .width(Fill),
             if note.pinned {
                 pin_icon(true, 13)
@@ -263,8 +268,10 @@ fn list<'a>(notes: &'a Notes, visible: &[&'a Note], width: f32) -> Element<'a, M
             button(
                 column![
                     title,
-                    caption(shorten(summary, if compact { 11 } else { 17 })).size(11),
-                    caption(shorten(&descriptor, if compact { 11 } else { 17 })).size(10),
+                    caption(shorten(summary, if compact { 11 } else { 17 }))
+                        .size(style::type_size(style::Type::Small)),
+                    caption(shorten(&descriptor, if compact { 11 } else { 17 }))
+                        .size(style::type_size(style::Type::Small)),
                 ]
                 .spacing(2),
             )
@@ -311,14 +318,14 @@ fn detail(notes: &Notes) -> Element<'_, Message> {
             } else {
                 "没有匹配的笔记"
             })
-            .size(14),
+            .size(style::type_size(style::Type::Body)),
             container(
                 caption(if notes.notes.is_empty() {
                     HELP
                 } else {
                     "试试其他关键词或切换分类。"
                 })
-                .size(12)
+                .size(style::type_size(style::Type::Body))
                 .align_x(iced::Center)
             )
             .max_width(555),
@@ -349,15 +356,21 @@ fn detail(notes: &Notes) -> Element<'_, Message> {
     .spacing(2)
     .align_y(iced::Center);
     let mut body = column![
-        row![heading(&note.title).size(20).width(Fill), buttons].spacing(4),
-        caption(metadata(note)).size(12),
+        row![
+            heading(&note.title)
+                .size(style::type_size(style::Type::Title))
+                .width(Fill),
+            buttons
+        ]
+        .spacing(4),
+        caption(metadata(note)).size(style::type_size(style::Type::Body)),
     ]
     .spacing(12);
     if notes.confirm_delete {
         body = body.push(
             container(
                 column![
-                    heading("删除这篇笔记？").size(13),
+                    heading("删除这篇笔记？").size(style::type_size(style::Type::Body)),
                     row![
                         control("取消", Message::Cancel),
                         control("确认删除", Message::ConfirmDelete)
@@ -370,7 +383,7 @@ fn detail(notes: &Notes) -> Element<'_, Message> {
             .style(|theme| style::surface(theme, FIELD, 6)),
         );
     }
-    body = body.push(
+    body = body.push(style::panel::card(
         container(
             ui_text(if note.body.is_empty() {
                 "暂无正文"
@@ -379,13 +392,18 @@ fn detail(notes: &Notes) -> Element<'_, Message> {
             })
             .wrapping(Wrapping::WordOrGlyph),
         )
-        .padding(10)
-        .width(Fill)
-        .style(|theme| style::card(theme, style::LARGE_PANEL, 8)),
-    );
-    scrollable(container(body).padding([14, 20]).width(Fill))
-        .height(Fill)
-        .into()
+        .padding(style::SPACE_MD)
+        .width(Fill),
+        FIELD,
+        12.0,
+    ));
+    scrollable(
+        container(body)
+            .padding([style::SPACE_LG, style::SPACE_XL])
+            .width(Fill),
+    )
+    .height(Fill)
+    .into()
 }
 
 fn editor(draft: &Draft) -> Element<'_, Message> {
@@ -396,12 +414,12 @@ fn editor(draft: &Draft) -> Element<'_, Message> {
             } else {
                 "新建笔记"
             })
-            .size(20)
+            .size(style::type_size(style::Type::Title))
             .width(Fill),
             round_icon(Icon::Close, "取消", Message::Cancel),
         ]
         .align_y(iced::Center),
-        caption("原型中的笔记仅保存在本次应用会话。").size(11),
+        caption("原型中的笔记仅保存在本次应用会话。").size(style::type_size(style::Type::Small)),
         ui_input("标题（必填）", &draft.title)
             .id(TITLE_ID)
             .padding(7)
@@ -415,64 +433,55 @@ fn editor(draft: &Draft) -> Element<'_, Message> {
             .padding(7)
             .on_input(Message::Host)
             .style(style::input),
-        text_editor(&draft.body)
+        style::ui_editor(&draft.body)
             .placeholder("输入笔记正文")
             .on_action(Message::Body)
-            .height(Length::Fixed(154.0))
-            .line_height(style::line_height())
-            .padding(8)
-            .style(|theme, status| {
-                let mut value = text_editor::default(theme, status);
-                value.background = style::LARGE_PANEL.resolve(theme).into();
-                value.border = Border {
-                    color: if matches!(status, text_editor::Status::Focused { .. }) {
-                        ACCENT.resolve(theme)
-                    } else {
-                        BORDER.resolve(theme)
-                    },
-                    width: 1.0,
-                    radius: 7.0.into(),
-                };
-                value.value = TEXT.resolve(theme);
-                value.placeholder = MUTED.resolve(theme);
-                value
-            }),
-        caption("不要填写密码、令牌或密钥。").size(11),
+            .height(Length::Fixed(154.0)),
+        caption("不要填写密码、令牌或密钥。").size(style::type_size(style::Type::Small)),
     ]
     .spacing(9)
     .width(Fill);
     if draft.error {
-        body = body.push(ui_text("请填写笔记标题。").style(RED.text_style()).size(12));
+        body = body.push(
+            ui_text("请填写笔记标题。")
+                .style(RED.text_style())
+                .size(style::type_size(style::Type::Body)),
+        );
     }
     body = body.push(
         row![
             control("取消", Message::Cancel),
-            button(ui_text("保存笔记").size(12))
+            button(ui_text("保存笔记").size(style::type_size(style::Type::Body)))
                 .padding([6, 10])
-                .style(blue_button)
+                .style(style::primary)
                 .on_press(Message::Save),
         ]
         .spacing(7),
     );
-    scrollable(container(body).padding([14, 20]).width(Fill))
-        .height(Fill)
-        .into()
+    scrollable(
+        container(body)
+            .padding([style::SPACE_LG, style::SPACE_XL])
+            .width(Fill),
+    )
+    .height(Fill)
+    .into()
 }
 
 fn round_icon<'a>(symbol: Icon, label: &'static str, message: Message) -> Element<'a, Message> {
     tooltip(
         button(icon(symbol, MUTED, 14))
+            .compact()
             .padding(5)
             .style(quiet)
             .on_press(message),
-        caption(label).size(11),
+        caption(label).size(style::type_size(style::Type::Small)),
         tooltip::Position::Bottom,
     )
     .into()
 }
 
 fn control<'a>(label: &'static str, message: Message) -> Element<'a, Message> {
-    button(heading(label).size(12))
+    button(heading(label).size(style::type_size(style::Type::Body)))
         .padding([6, 10])
         .style(|theme, status| {
             let mut styles = secondary(theme, status);
@@ -482,16 +491,6 @@ fn control<'a>(label: &'static str, message: Message) -> Element<'a, Message> {
         })
         .on_press(message)
         .into()
-}
-
-fn blue_button(theme: &Theme, status: button::Status) -> button::Style {
-    let value = primary(theme, status);
-    let color = if matches!(status, button::Status::Pressed | button::Status::Hovered) {
-        color!(0x0065c8)
-    } else {
-        color!(0x0075de)
-    };
-    value.with_background(color)
 }
 
 #[cfg(test)]

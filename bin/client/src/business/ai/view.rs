@@ -1,25 +1,19 @@
 use super::{Assistant, Message, Mode, PROMPT_ID, Pane, SEARCH_ID};
-use crate::{
-    config,
-    style::{
-        self, ACCENT, BORDER, FIELD, Icon, MUTED, SUCCESS, TEXT, caption, heading, icon, quiet,
-        secondary, surface, ui_input, ui_text,
-    },
+use crate::style::control::button;
+use crate::style::{
+    self, ACCENT, BORDER, FIELD, Icon, MUTED, SUCCESS, TEXT, caption, heading, icon, quiet,
+    secondary, surface, ui_input, ui_text,
 };
 use iced::{
     Border, Center, Color, Element, Fill, Theme, color,
     widget::{
-        Space, button, column, container, row, rule, scrollable, sensor, text::Wrapping,
-        text_editor, text_input, tooltip,
+        Space, button as native_button, column, container, row, rule, scrollable, sensor,
+        text::Wrapping, tooltip,
     },
 };
 
 fn workspace_color(theme: &Theme) -> Color {
-    if style::is_light(theme) {
-        color!(0xffffff)
-    } else {
-        color!(0x171719)
-    }
+    style::LARGE_PANEL.resolve(theme)
 }
 
 fn divider(theme: &Theme) -> rule::Style {
@@ -51,9 +45,8 @@ pub(super) fn render(ai: &Assistant, space_for_history: bool) -> Element<'_, Mes
     }
     let body = container(layout.push(workspace(ai, compact)))
         .width(Fill)
-        .height(Fill)
-        .style(|t| surface(t, workspace_color(t), 0));
-    sensor(body)
+        .height(Fill);
+    sensor(style::panel::continuous(body.into(), style::LARGE_PANEL))
         .key("ai-assistant")
         .anticipate(2)
         .on_show(|s| Message::Resize(s.width))
@@ -64,9 +57,12 @@ pub(super) fn render(ai: &Assistant, space_for_history: bool) -> Element<'_, Mes
 fn sidebar(ai: &Assistant, compact: bool) -> Element<'_, Message> {
     let width = if compact { 212 } else { 280 };
     let heading_row = row![
-        column![heading("AI").size(22), caption("对话工作区").size(11)]
-            .spacing(2)
-            .width(Fill),
+        column![
+            heading("AI").size(style::type_size(style::Type::Title)),
+            caption("对话工作区").size(style::type_size(style::Type::Small))
+        ]
+        .spacing(2)
+        .width(Fill),
         action_icon(
             Icon::Trash,
             "清空对话历史",
@@ -77,9 +73,12 @@ fn sidebar(ai: &Assistant, compact: bool) -> Element<'_, Message> {
     .padding([0, 4]);
     let create = button(
         container(
-            row![icon(Icon::Plus, TEXT, 14), heading("新建对话").size(12)]
-                .align_y(Center)
-                .spacing(6),
+            row![
+                icon(Icon::Plus, TEXT, 14),
+                heading("新建对话").size(style::type_size(style::Type::Body))
+            ]
+            .align_y(Center)
+            .spacing(6),
         )
         .center_x(Fill),
     )
@@ -97,14 +96,10 @@ fn sidebar(ai: &Assistant, compact: bool) -> Element<'_, Message> {
     let field = ui_input("搜索会话", &ai.query)
         .id(SEARCH_ID)
         .width(Fill)
-        .size(12)
+        .size(style::type_size(style::Type::Body))
         .padding([5, 4])
         .on_input(Message::Search)
-        .style(|t, s| text_input::Style {
-            background: FIELD.resolve(t).into(),
-            border: Border::default(),
-            ..style::input(t, s)
-        });
+        .style(style::inline_input);
     let search = container(
         row![icon(Icon::Search, MUTED, 13), field]
             .extend((!ai.query.is_empty()).then(|| {
@@ -128,9 +123,12 @@ fn sidebar(ai: &Assistant, compact: bool) -> Element<'_, Message> {
         let title = shorten(chat.title(), if compact { 14 } else { 19 });
         items = items.push(
             button(
-                row![icon(Icon::Notebook, leading, 14), heading(title).size(12)]
-                    .spacing(7)
-                    .align_y(Center),
+                row![
+                    icon(Icon::Notebook, leading, 14),
+                    heading(title).size(style::type_size(style::Type::Body))
+                ]
+                .spacing(7)
+                .align_y(Center),
             )
             .width(Fill)
             .padding([6, 7])
@@ -143,7 +141,10 @@ fn sidebar(ai: &Assistant, compact: bool) -> Element<'_, Message> {
         );
     }
     if !ai.query.trim().is_empty() && ai.matching_chats().next().is_none() {
-        items = items.push(container(caption("没有匹配的会话").size(11)).padding([6, 5]));
+        items = items.push(
+            container(caption("没有匹配的会话").size(style::type_size(style::Type::Small)))
+                .padding([6, 5]),
+        );
     }
     let content = column![
         heading_row,
@@ -159,7 +160,9 @@ fn sidebar(ai: &Assistant, compact: bool) -> Element<'_, Message> {
     .height(Fill);
     let status = row![
         ui_text("●").size(9).style(SUCCESS.text_style()),
-        caption("会话仅保留至应用退出").size(11).width(Fill),
+        caption("会话仅保留至应用退出")
+            .size(style::type_size(style::Type::Small))
+            .width(Fill),
         action_icon(Icon::Sliders, "AI 选项", Some(Message::Options)),
     ]
     .align_y(Center)
@@ -174,7 +177,7 @@ fn sidebar(ai: &Assistant, compact: bool) -> Element<'_, Message> {
 fn workspace(ai: &Assistant, compact: bool) -> Element<'_, Message> {
     let controls = row![
         icon(Icon::Sparkles, MUTED, 17),
-        heading("AI 助手").size(13),
+        heading("AI 助手").size(style::type_size(style::Type::Body)),
         action_icon(
             Icon::Clock,
             if ai.history {
@@ -239,7 +242,7 @@ fn dialog(ai: &Assistant) -> Element<'_, Message> {
         Pane::Options => options(ai),
         Pane::ConfirmClearHistory => container(
             column![
-                heading("清空本次会话历史？").size(13),
+                heading("清空本次会话历史？").size(style::type_size(style::Type::Body)),
                 row![
                     command_button("取消", Message::Dismiss, true, false),
                     command_button("清空历史", Message::ConfirmClearHistory, true, true)
@@ -267,11 +270,11 @@ fn options(ai: &Assistant) -> Element<'_, Message> {
     };
     let key = ui_input("粘贴 Anthropic API Key", ai.key_draft.expose())
         .secure(true)
-        .size(12)
+        .size(style::type_size(style::Type::Body))
         .padding([5, 8])
         .on_input(|value| Message::EditKey(crate::system::credentials::Secret::new(value)));
     let model = ui_input("Anthropic 模型 ID", &ai.model_draft)
-        .size(12)
+        .size(style::type_size(style::Type::Body))
         .padding([5, 8])
         .on_input(Message::EditModel);
     let keys_available = !ai.key_busy && ai.pending.is_none();
@@ -281,7 +284,7 @@ fn options(ai: &Assistant) -> Element<'_, Message> {
             action_icon(Icon::Close, "关闭", Some(Message::Dismiss)),
         ]
         .align_y(Center),
-        caption(key_state).size(11),
+        caption(key_state).size(style::type_size(style::Type::Small)),
         row![
             key.width(Fill),
             command_button(
@@ -308,7 +311,7 @@ fn options(ai: &Assistant) -> Element<'_, Message> {
     ]
     .spacing(5);
     if let Some(note) = ai.settings_notice {
-        controls = controls.push(caption(note).size(11));
+        controls = controls.push(caption(note).size(style::type_size(style::Type::Small)));
     }
     container(controls)
         .padding([7, 9])
@@ -348,19 +351,22 @@ fn prompts(mode: Mode) -> Element<'static, Message> {
         ),
     };
     let mut content = column![
-        heading(title).size(16),
-        container(caption(explanation).size(12)).padding([6, 0]),
+        heading(title).size(style::type_size(style::Type::Section)),
+        container(caption(explanation).size(style::type_size(style::Type::Body))).padding([6, 0]),
     ]
     .spacing(7)
     .width(Fill);
     for (label, prompt) in samples {
         content = content.push(
-            button(heading(label).size(12))
+            button(heading(label).size(style::type_size(style::Type::Body)))
                 .padding([9, 12])
                 .width(Fill)
                 .on_press(Message::UsePrompt(prompt))
                 .style(|t, s| {
-                    if matches!(s, button::Status::Hovered | button::Status::Pressed) {
+                    if matches!(
+                        s,
+                        native_button::Status::Hovered | native_button::Status::Pressed
+                    ) {
                         secondary(t, s)
                     } else {
                         quiet(t, s).with_background(dim(t))
@@ -375,7 +381,7 @@ fn transcript<'a>(
     chat: &'a super::Chat,
     pending: Option<&'a super::Pending>,
 ) -> Element<'a, Message> {
-    let mut content = column![heading("当前对话").size(15)]
+    let mut content = column![heading("当前对话").size(style::type_size(style::Type::Section))]
         .spacing(10)
         .width(Fill);
     for turn in &chat.turns {
@@ -386,13 +392,16 @@ fn transcript<'a>(
     }
     if let Some(pending) = pending {
         content = content.push(chat_bubble("你", &pending.prompt));
-        content = content.push(caption("Claude 正在回复…").size(11));
+        content =
+            content.push(caption("Claude 正在回复…").size(style::type_size(style::Type::Small)));
     }
     if let Some((prompt, error)) = &chat.failed {
         content = content.push(chat_bubble("你 · 未取得回复", prompt));
         content = content.push(
             row![
-                caption(*error).size(12).width(Fill),
+                caption(*error)
+                    .size(style::type_size(style::Type::Body))
+                    .width(Fill),
                 command_button("填回草稿", Message::Retry, pending.is_none(), false),
             ]
             .spacing(6)
@@ -403,17 +412,21 @@ fn transcript<'a>(
 }
 
 fn chat_bubble<'a>(label: &'static str, value: &'a str) -> Element<'a, Message> {
-    container(
-        column![
-            heading(label).size(11),
-            ui_text(value).size(12).wrapping(Wrapping::WordOrGlyph),
-        ]
-        .spacing(6),
+    style::panel::card(
+        container(
+            column![
+                heading(label).size(style::type_size(style::Type::Small)),
+                ui_text(value)
+                    .size(style::type_size(style::Type::Body))
+                    .wrapping(Wrapping::WordOrGlyph),
+            ]
+            .spacing(6),
+        )
+        .padding([style::SPACE_SM, style::SPACE_MD])
+        .width(Fill),
+        style::PANEL,
+        12.0,
     )
-    .padding([8, 12])
-    .width(Fill)
-    .style(|t| surface(t, dim(t), 8))
-    .into()
 }
 
 fn composer(ai: &Assistant, compact: bool) -> Element<'_, Message> {
@@ -428,48 +441,35 @@ fn composer(ai: &Assistant, compact: bool) -> Element<'_, Message> {
     };
     let state = row![
         ui_text("●").size(9).style(MUTED.text_style()),
-        caption(note).size(11).width(Fill),
-        caption(&ai.model).size(11).wrapping(Wrapping::WordOrGlyph),
+        caption(note)
+            .size(style::type_size(style::Type::Small))
+            .width(Fill),
+        caption(&ai.model)
+            .size(style::type_size(style::Type::Small))
+            .wrapping(Wrapping::WordOrGlyph),
     ]
     .align_y(Center)
     .spacing(5);
-    let editor = text_editor(&ai.draft)
+    let editor = style::ui_editor(&ai.draft)
         .id(PROMPT_ID)
         .placeholder("例如：帮我解释一段终端报错")
         .height(if compact { 64 } else { 84 })
-        .size(12)
-        .padding([8, 10])
-        .font(config::typography().font())
-        .line_height(style::line_height())
-        .on_action(Message::Edit)
-        .style(|t, s| text_editor::Style {
-            background: dim(t).into(),
-            border: Border {
-                color: BORDER.resolve(t).scale_alpha(0.55),
-                width: 1.,
-                radius: 10.0.into(),
-            },
-            value: TEXT.resolve(t),
-            placeholder: MUTED.resolve(t),
-            ..text_editor::default(t, s)
-        });
+        .on_action(Message::Edit);
     column![
         rule::horizontal(1).style(divider),
         caption("点击发送会把输入和当前对话的部分历史发送给 Anthropic。请勿发送密钥或密码。")
-            .size(11),
+            .size(style::type_size(style::Type::Small)),
         state,
         ai.request_notice
-            .map(|note| caption(note).size(11))
+            .map(|note| caption(note).size(style::type_size(style::Type::Small)))
             .map(Element::from)
             .unwrap_or_else(|| Space::new().height(0).into()),
         editor,
         row![
-            command_button(
-                "发送",
-                Message::Submit,
-                ready && !busy && !ai.key_busy,
-                true
-            ),
+            button(ui_text("发送"))
+                .padding([style::SPACE_SM, style::SPACE_MD])
+                .style(style::primary)
+                .on_press_maybe((ready && !busy && !ai.key_busy).then_some(Message::Submit)),
             labeled_icon("新对话", Icon::Plus, Message::New, true),
             labeled_icon("清空", Icon::Trash, Message::Clear, ready),
         ]
@@ -489,7 +489,7 @@ fn mode_button(ai: &Assistant, mode: Mode, label: &'static str) -> Element<'stat
     } else {
         caption(label)
     };
-    button(container(label.size(11)).center_x(Fill))
+    button(container(label.size(style::type_size(style::Type::Small))).center_x(Fill))
         .width(Fill)
         .padding([5, 2])
         .style(if active { secondary } else { quiet })
@@ -497,13 +497,13 @@ fn mode_button(ai: &Assistant, mode: Mode, label: &'static str) -> Element<'stat
         .into()
 }
 
-fn bordered(theme: &Theme, status: button::Status, regular: bool) -> button::Style {
+fn bordered(theme: &Theme, status: native_button::Status, regular: bool) -> native_button::Style {
     let base = if regular {
         secondary(theme, status)
     } else {
         quiet(theme, status)
     };
-    button::Style {
+    native_button::Style {
         border: Border {
             width: 1.,
             color: BORDER.resolve(theme),
@@ -516,10 +516,11 @@ fn bordered(theme: &Theme, status: button::Status, regular: bool) -> button::Sty
 fn action_icon(kind: Icon, label: &'static str, msg: Option<Message>) -> Element<'static, Message> {
     tooltip(
         button(icon(kind, MUTED, 15))
+            .compact()
             .padding(5)
             .style(quiet)
             .on_press_maybe(msg),
-        container(caption(label).size(11))
+        container(caption(label).size(style::type_size(style::Type::Small)))
             .padding(5)
             .style(|t| surface(t, FIELD, 6)),
         tooltip::Position::Bottom,
@@ -534,9 +535,12 @@ fn labeled_icon(
     enabled: bool,
 ) -> Element<'static, Message> {
     button(
-        row![icon(kind, MUTED, 13), caption(label).size(11)]
-            .align_y(Center)
-            .spacing(4),
+        row![
+            icon(kind, MUTED, 13),
+            caption(label).size(style::type_size(style::Type::Small))
+        ]
+        .align_y(Center)
+        .spacing(4),
     )
     .padding([5, 6])
     .style(quiet)
@@ -550,7 +554,7 @@ fn command_button(
     enabled: bool,
     regular: bool,
 ) -> Element<'static, Message> {
-    button(ui_text(label).size(12))
+    button(ui_text(label).size(style::type_size(style::Type::Body)))
         .padding([7, 9])
         .style(move |t, s| bordered(t, s, regular))
         .on_press_maybe(enabled.then_some(msg))

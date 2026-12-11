@@ -145,7 +145,7 @@ impl Files {
                         } else {
                             "下载到左侧目录 · 不覆盖同名文件"
                         })
-                        .size(11),
+                        .size(style::type_size(style::Type::Small)),
                     ]
                     .spacing(5)
                     .align_y(iced::Center),

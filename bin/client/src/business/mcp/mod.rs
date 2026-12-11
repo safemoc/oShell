@@ -1,4 +1,5 @@
 //! Local-only MCP settings, snapshots and human confirmation.
+use crate::style::{self as style, control::button};
 mod server;
 
 pub(crate) use server::{Diagnostic, Host, Template};
@@ -6,7 +7,7 @@ use server::{Job, Operation, Permission, Permissions, Policy, Service, Snapshot}
 
 use iced::{
     Center, Element, Fill,
-    widget::{Space, button, checkbox, column, container, row, scrollable},
+    widget::{Space, checkbox, column, container, row, scrollable},
 };
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -208,7 +209,9 @@ impl Hub {
 
     pub(crate) fn view(&self, hosts: Vec<Host>, width: u32) -> Element<'_, Message> {
         let top = row![
-            heading("本地 MCP 服务").size(17).width(Fill),
+            heading("本地 MCP 服务")
+                .size(style::type_size(style::Type::Section))
+                .width(Fill),
             button(icon(Icon::Close, MUTED, 16))
                 .style(quiet)
                 .on_press(Message::Close),
@@ -219,7 +222,7 @@ impl Hub {
             checkbox(self.running())
                 .label("启用本地 MCP")
                 .on_toggle(Message::Toggle),
-            heading("权限").size(14),
+            heading("权限").size(style::type_size(style::Type::Body)),
             caption("默认关闭。连接和诊断需要选定主机并逐条批准。"),
         ]
         .spacing(9);
@@ -231,7 +234,7 @@ impl Hub {
             );
         }
         options = options
-            .push(heading("可申请操作的主机").size(14))
+            .push(heading("可申请操作的主机").size(style::type_size(style::Type::Body)))
             .push(caption("不共享 SSH 凭证，不接受外部任意命令。"));
         if hosts.is_empty() {
             options = options.push(caption("主机库还没有可授权的机器。"));
@@ -245,7 +248,7 @@ impl Hub {
             );
         }
         options = options
-            .push(heading("连接配置").size(14))
+            .push(heading("连接配置").size(style::type_size(style::Type::Body)))
             .push(caption("独立于聊天。只监听本机，令牌每次启动刷新。"));
         if let Some(service) = &self.service {
             options = options.push(

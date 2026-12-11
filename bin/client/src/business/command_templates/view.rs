@@ -1,25 +1,20 @@
+use crate::style::control::button;
 use iced::{
-    Border, Center, Element, Fill, Theme, color,
-    widget::{
-        Space, button, column, container, row, rule, scrollable, sensor, text::Wrapping,
-        text_editor, text_input, tooltip,
-    },
+    Center, Element, Fill, color,
+    widget::{Space, column, container, row, rule, scrollable, sensor, text::Wrapping, tooltip},
 };
 
 use super::{CATEGORIES, Commands, Filter, Menu, Message, QUERY_ID, Snippet, variable_names};
-use crate::{
-    config,
-    style::{
-        self, ACCENT, FIELD, GOLD, Icon, MUTED, TEXT, UiColor, caption, heading, icon, quiet,
-        secondary, selected, surface, ui_input, ui_text,
-    },
+use crate::style::{
+    self, ACCENT, FIELD, GOLD, Icon, MUTED, UiColor, caption, heading, icon, quiet, secondary,
+    selected, surface, ui_input, ui_text,
 };
 
-const BACK: UiColor = UiColor::new(color!(0x171719), color!(0xffffff));
+const BACK: UiColor = style::LARGE_PANEL;
 const LINE: UiColor = UiColor::new(color!(0x28292c), color!(0xe4e6ea));
 const PREVIEW: UiColor = UiColor::new(color!(0x1e1e21), color!(0xf2f4f8));
 const BLUE_BAR: UiColor = UiColor::new(color!(0x17263b), color!(0xe9f1ff));
-const ACTIVE: UiColor = UiColor::new(color!(0x142437), color!(0xe2efff));
+const ACTIVE: UiColor = style::ACCENT_SURFACE;
 
 pub(super) fn render(state: &Commands) -> Element<'_, Message> {
     let narrow = state.width < 870.0;
@@ -39,10 +34,9 @@ pub(super) fn render(state: &Commands) -> Element<'_, Message> {
         ]
         .height(Fill),
     )
-    .style(|t| surface(t, BACK, 0))
     .width(Fill)
     .height(Fill);
-    sensor(page)
+    sensor(style::panel::continuous(page.into(), BACK))
         .key("command-library")
         .anticipate(2)
         .on_show(|size| Message::Resize(size.width))
@@ -58,10 +52,18 @@ fn sidebar(state: &Commands, narrow: bool) -> Element<'_, Message> {
             .filter(|s| state.scope(s, filter))
             .count();
         let label = truncate(label, if narrow { 5 } else { 14 });
-        let content = row![icon(symbol, MUTED, 14), heading(label).size(12).width(Fill)]
-            .push_optional((count > 0).then(|| heading(count.to_string()).size(12)))
-            .spacing(8)
-            .align_y(Center);
+        let content = row![
+            icon(symbol, MUTED, 14),
+            heading(label)
+                .size(style::type_size(style::Type::Body))
+                .width(Fill)
+        ]
+        .push_optional(
+            (count > 0)
+                .then(|| heading(count.to_string()).size(style::type_size(style::Type::Body))),
+        )
+        .spacing(8)
+        .align_y(Center);
         button(content)
             .width(Fill)
             .padding([6, 9])
@@ -75,7 +77,7 @@ fn sidebar(state: &Commands, narrow: bool) -> Element<'_, Message> {
     };
     let mut groups = column![
         row![
-            caption("分组").size(11),
+            caption("分组").size(style::type_size(style::Type::Small)),
             Space::new().width(Fill),
             icon_button(Icon::Plus, "新建分组", Message::Group, MUTED)
         ]
@@ -87,7 +89,7 @@ fn sidebar(state: &Commands, narrow: bool) -> Element<'_, Message> {
         groups = groups.push(item);
     }
     let mut categories = column![
-        container(caption("内置模板").size(11)).padding([5, 9]),
+        container(caption("内置模板").size(style::type_size(style::Type::Small))).padding([5, 9]),
         nav("全部模板", Icon::Tools, Filter::Templates),
     ];
     for (index, name) in CATEGORIES.iter().enumerate() {
@@ -95,7 +97,7 @@ fn sidebar(state: &Commands, narrow: bool) -> Element<'_, Message> {
         categories = categories.push(item);
     }
     let column = column![
-        container(caption("命令片段").size(11)).padding([3, 9]),
+        container(caption("命令片段").size(style::type_size(style::Type::Small))).padding([3, 9]),
         nav("全部片段", Icon::Code, Filter::All),
         nav("收藏", Icon::Star, Filter::Favorites),
         nav("最近使用", Icon::Clock, Filter::Recent),
@@ -131,13 +133,21 @@ fn listing(state: &Commands, narrow: bool) -> Element<'_, Message> {
         } else {
             ("还没有命令片段", "新建片段，或从内置模板另存。")
         };
-        list = list
-            .push(container(column![heading(name), caption(hint).size(12)].spacing(7)).padding(9));
+        list = list.push(
+            container(
+                column![
+                    heading(name),
+                    caption(hint).size(style::type_size(style::Type::Body))
+                ]
+                .spacing(7),
+            )
+            .padding(9),
+        );
     }
     for s in &items {
         list = list.push(snippet_card(state, s, narrow));
     }
-    let count = caption(format!("{} 个", items.len())).size(12);
+    let count = caption(format!("{} 个", items.len())).size(style::type_size(style::Type::Body));
     let controls = row![
         column![
             heading(truncate(title(state), if narrow { 6 } else { 11 })).size(if narrow {
@@ -154,7 +164,7 @@ fn listing(state: &Commands, narrow: bool) -> Element<'_, Message> {
             row![
                 icon(Icon::Plus, style::ON_PRIMARY, 13),
                 heading("新建")
-                    .size(12)
+                    .size(style::type_size(style::Type::Body))
                     .style(|_| iced::widget::text::Style {
                         color: Some(style::ON_PRIMARY)
                     })
@@ -163,22 +173,18 @@ fn listing(state: &Commands, narrow: bool) -> Element<'_, Message> {
             .align_y(Center)
         )
         .padding([5, 8])
-        .style(blue_button)
+        .style(style::primary)
         .on_press(Message::New),
     ]
     .align_y(Center)
     .spacing(5);
     let search = ui_input("搜索名称、命令、标签或变量", &state.query)
         .id(QUERY_ID)
-        .size(12)
+        .size(style::type_size(style::Type::Body))
         .width(Fill)
         .padding([5, 4])
         .on_input(Message::Search)
-        .style(|t, s| text_input::Style {
-            background: FIELD.resolve(t).into(),
-            border: Border::default(),
-            ..style::input(t, s)
-        });
+        .style(style::inline_input);
     let searchbar = row![icon(Icon::Search, MUTED, 13), search]
         .push_optional((!state.query.is_empty()).then(|| {
             icon_button(
@@ -192,7 +198,7 @@ fn listing(state: &Commands, narrow: bool) -> Element<'_, Message> {
         .align_y(Center);
     let mut content = column![
         controls,
-        container(searchbar).style(|t| surface(t, FIELD, 6))
+        style::panel::card(container(searchbar).width(Fill), FIELD, 8.0)
     ]
     .spacing(8);
     if state.menu == Some(Menu::List) {
@@ -235,11 +241,11 @@ fn snippet_card<'a>(state: &'a Commands, s: &'a Snippet, narrow: bool) -> Elemen
     }
     let label = row![
         heading(truncate(&s.name, if narrow { 10 } else { 15 }))
-            .size(13)
+            .size(style::type_size(style::Type::Body))
             .width(Fill)
     ]
     .push_optional(s.builtin.then(|| {
-        container(caption("模板").size(10))
+        container(caption("模板").size(style::type_size(style::Type::Small)))
             .padding([2, 4])
             .style(|t| surface(t, FIELD, 4))
     }))
@@ -253,8 +259,8 @@ fn snippet_card<'a>(state: &'a Commands, s: &'a Snippet, narrow: bool) -> Elemen
                 s.command.lines().next().unwrap_or_default(),
                 if narrow { 21 } else { 34 }
             ))
-            .size(12),
-            caption(category).size(10),
+            .size(style::type_size(style::Type::Body)),
+            caption(category).size(style::type_size(style::Type::Small)),
         ]
         .width(Fill)
         .spacing(1),
@@ -276,7 +282,7 @@ fn detail(state: &Commands, narrow: bool) -> Element<'_, Message> {
     let mut content = column![].spacing(10).width(Fill);
     if let Some(group) = &state.group_name {
         content = content
-            .push(heading("新建分组").size(20))
+            .push(heading("新建分组").size(style::type_size(style::Type::Title)))
             .push(field("分组名称", group, Message::GroupName).on_submit(Message::Save))
             .push(form_buttons());
     } else if let Some(d) = &state.draft {
@@ -287,9 +293,12 @@ fn detail(state: &Commands, narrow: bool) -> Element<'_, Message> {
                 } else {
                     "新建命令片段"
                 })
-                .size(20),
+                .size(style::type_size(style::Type::Title)),
             )
-            .push(caption(format!("分组：{} · 仅当前会话", state.groups[d.group])).size(12))
+            .push(
+                caption(format!("分组：{} · 仅当前会话", state.groups[d.group]))
+                    .size(style::type_size(style::Type::Body)),
+            )
             .push(field("名称", &d.name, Message::Name))
             .push(field(
                 "用途说明（可选）",
@@ -297,25 +306,19 @@ fn detail(state: &Commands, narrow: bool) -> Element<'_, Message> {
                 Message::Description,
             ))
             .push(
-                text_editor(&d.command)
+                style::ui_editor(&d.command)
                     .height(170)
                     .placeholder("输入命令，变量可写成 {{name}}")
-                    .font(config::typography().font())
-                    .line_height(style::line_height())
-                    .on_action(Message::Command)
-                    .style(|theme, status| text_editor::Style {
-                        background: BACK.resolve(theme).into(),
-                        value: TEXT.resolve(theme),
-                        placeholder: MUTED.resolve(theme),
-                        ..text_editor::default(theme, status)
-                    }),
+                    .on_action(Message::Command),
             )
             .push(form_buttons());
     } else if let Some(s) = state.current() {
         let symbol = if s.favorite { GOLD } else { MUTED };
         content = content.push(
             row![
-                heading(&s.name).size(20).width(Fill),
+                heading(&s.name)
+                    .size(style::type_size(style::Type::Title))
+                    .width(Fill),
                 icon_button(
                     Icon::Star,
                     if s.favorite { "取消收藏" } else { "收藏" },
@@ -338,7 +341,7 @@ fn detail(state: &Commands, narrow: bool) -> Element<'_, Message> {
                     row![
                         icon(Icon::Tools, ACCENT, 15),
                         heading("内置模板只读，适用于 Linux / POSIX Shell；另存后可修改。")
-                            .size(12),
+                            .size(style::type_size(style::Type::Body)),
                     ]
                     .spacing(8)
                     .align_y(Center),
@@ -349,22 +352,34 @@ fn detail(state: &Commands, narrow: bool) -> Element<'_, Message> {
             );
         }
         if !s.description.is_empty() {
-            content = content.push(caption(&s.description).size(12));
+            content =
+                content.push(caption(&s.description).size(style::type_size(style::Type::Body)));
         }
-        content = content.push(caption("命令").size(11)).push(
-            container(ui_text(&s.command).size(12).wrapping(Wrapping::WordOrGlyph))
+        content = content
+            .push(caption("命令").size(style::type_size(style::Type::Small)))
+            .push(style::panel::card(
+                container(
+                    ui_text(&s.command)
+                        .size(style::type_size(style::Type::Body))
+                        .wrapping(Wrapping::WordOrGlyph),
+                )
                 .width(Fill)
                 .height(if narrow { 120 } else { 184 })
-                .padding([9, 12])
-                .style(|t| style::card(t, BACK, 8)),
-        );
+                .padding([style::SPACE_SM, style::SPACE_MD]),
+                style::FIELD,
+                12.0,
+            ));
         if !state.variables.is_empty() {
-            content = content.push(caption("变量 · 填写后可查看完整命令").size(11));
+            content = content.push(
+                caption("变量 · 填写后可查看完整命令").size(style::type_size(style::Type::Small)),
+            );
             for (index, (name, value)) in state.variables.iter().enumerate() {
                 let idx = index;
                 content = content.push(
                     row![
-                        heading(name).size(12).width(72),
+                        heading(name)
+                            .size(style::type_size(style::Type::Body))
+                            .width(72),
                         field(name, value, move |v| Message::Variable(idx, v)),
                     ]
                     .align_y(Center)
@@ -376,8 +391,9 @@ fn detail(state: &Commands, narrow: bool) -> Element<'_, Message> {
             .push(Space::new().height(4))
             .push(
                 row![
-                    heading("完整命令").size(11),
-                    caption("核对命令和目标；原型不会实际发送。").size(11)
+                    heading("完整命令").size(style::type_size(style::Type::Small)),
+                    caption("核对命令和目标；原型不会实际发送。")
+                        .size(style::type_size(style::Type::Small))
                 ]
                 .spacing(10)
                 .align_y(Center),
@@ -385,7 +401,7 @@ fn detail(state: &Commands, narrow: bool) -> Element<'_, Message> {
             .push(
                 container(
                     ui_text(state.preview(&s.command))
-                        .size(12)
+                        .size(style::type_size(style::Type::Body))
                         .wrapping(Wrapping::WordOrGlyph),
                 )
                 .padding([10, 12])
@@ -400,7 +416,7 @@ fn detail(state: &Commands, narrow: bool) -> Element<'_, Message> {
                 } else {
                     "当前终端（演示）"
                 })
-                .size(11),
+                .size(style::type_size(style::Type::Small)),
                 icon(Icon::ChevronDown, MUTED, 12),
             ]
             .spacing(4)
@@ -443,7 +459,8 @@ fn detail(state: &Commands, narrow: bool) -> Element<'_, Message> {
                 column![
                     icon(Icon::Code, MUTED, 28),
                     heading("没有选中的命令"),
-                    caption("选择左边的片段，或新建一条。").size(12),
+                    caption("选择左边的片段，或新建一条。")
+                        .size(style::type_size(style::Type::Body)),
                 ]
                 .align_x(Center)
                 .spacing(9),
@@ -453,10 +470,14 @@ fn detail(state: &Commands, narrow: bool) -> Element<'_, Message> {
         );
     }
     if let Some(notice) = state.notice {
-        content = content.push(caption(notice).size(12));
+        content = content.push(caption(notice).size(style::type_size(style::Type::Body)));
     }
     container(scrollable(content).height(Fill))
-        .padding(if narrow { 10 } else { 24 })
+        .padding(if narrow {
+            style::SPACE_MD
+        } else {
+            style::SPACE_XL
+        })
         .height(Fill)
         .width(Fill)
         .into()
@@ -475,28 +496,13 @@ fn field<'a>(
     label: &str,
     value: &str,
     on_input: impl Fn(String) -> Message + 'a,
-) -> text_input::TextInput<'a, Message> {
+) -> iced::widget::text_input::TextInput<'a, Message> {
     ui_input(label, value)
         .width(Fill)
         .padding([7, 9])
-        .size(12)
+        .size(style::type_size(style::Type::Body))
         .style(style::input)
         .on_input(on_input)
-}
-
-fn blue_button(theme: &Theme, status: button::Status) -> button::Style {
-    let mut style = style::primary(theme, status);
-    if status != button::Status::Disabled {
-        style.background = Some(
-            (if status == button::Status::Active {
-                color!(0x0074dd)
-            } else {
-                color!(0x0067c6)
-            })
-            .into(),
-        );
-    }
-    style
 }
 
 fn icon_button<'a>(
@@ -507,10 +513,11 @@ fn icon_button<'a>(
 ) -> Element<'a, Message> {
     tooltip(
         button(icon(symbol, tone, 15))
+            .compact()
             .padding(4)
             .style(quiet)
             .on_press(msg),
-        container(caption(label).size(11))
+        container(caption(label).size(style::type_size(style::Type::Small)))
             .padding(5)
             .style(|t| surface(t, FIELD, 5)),
         tooltip::Position::Bottom,
@@ -519,9 +526,9 @@ fn icon_button<'a>(
 }
 
 fn action<'a>(label: &'a str, msg: Message, enabled: bool, accent: bool) -> Element<'a, Message> {
-    button(ui_text(label).size(12))
+    button(ui_text(label).size(style::type_size(style::Type::Body)))
         .padding([6, 8])
-        .style(if accent { blue_button } else { secondary })
+        .style(if accent { style::primary } else { secondary })
         .on_press_maybe(enabled.then_some(msg))
         .into()
 }

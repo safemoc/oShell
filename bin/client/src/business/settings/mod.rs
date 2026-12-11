@@ -1,3 +1,4 @@
+use crate::style::{self as style, control::button};
 mod appearance;
 
 pub(crate) use appearance::Edit as AppearanceEdit;
@@ -5,7 +6,7 @@ use appearance::Preferences;
 
 use iced::{
     Element, Fill, Task,
-    widget::{button, column, container, operation, row, rule, scrollable},
+    widget::{column, container, operation, row, rule, scrollable},
 };
 
 use super::sync;
@@ -258,7 +259,7 @@ impl Settings {
                     .spacing(12)
                     .into(),
             };
-            content = content.push(
+            content = content.push(style::panel::card(
                 container(
                     column![
                         details,
@@ -269,10 +270,11 @@ impl Settings {
                     ]
                     .spacing(14),
                 )
-                .padding(17)
-                .width(Fill)
-                .style(|theme| card(theme, PANEL, 9)),
-            );
+                .padding(style::SPACE_LG)
+                .width(Fill),
+                PANEL,
+                12.0,
+            ));
         } else if self.section == Section::Sync {
             content = content.push(self.sync.view().map(Message::Sync));
         } else if self.section == Section::Basic {
@@ -285,7 +287,7 @@ impl Settings {
         container(
             scrollable(
                 container(content)
-                    .padding([23, 26])
+                    .padding(style::SPACE_XL)
                     .max_width(1160)
                     .width(Fill),
             )
@@ -357,11 +359,11 @@ fn option_panel(
             };
             contents.push(item)
         });
-    container(contents)
-        .width(Fill)
-        .padding(1)
-        .style(|theme| card(theme, PANEL, 9))
-        .into()
+    style::panel::card(
+        container(contents).width(Fill).padding(style::SPACE_XS),
+        PANEL,
+        12.0,
+    )
 }
 
 fn option_row(label: &'static str, message: Message) -> Element<'static, Message> {

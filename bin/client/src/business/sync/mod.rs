@@ -1,17 +1,18 @@
 //! Desktop-side setup and verification for the personal sync service.
+use crate::style::control::button;
 mod protocol;
 
 use crate::{
     config,
     style::{
         self, ACCENT, FIELD, Icon, RED, SUCCESS, caption, heading, icon, primary, secondary,
-        surface, ui_input, ui_text,
+        ui_input, ui_text,
     },
     system::credentials::Secret,
 };
 use iced::{
     Center, Element, Fill, Task,
-    widget::{button, column, container, row},
+    widget::{column, container, row},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -113,17 +114,17 @@ impl Settings {
         let mut form = column![
             row![
                 icon(Icon::Cloud, ACCENT, 21),
-                heading("自建同步服务").size(19)
+                heading("自建同步服务").size(style::type_size(style::Type::Title))
             ]
             .align_y(Center)
             .spacing(8),
             caption("不用账号或设备绑定。服务器地址可以保存；短语仅用于本次验证。"),
-            heading("HTTPS 服务器地址").size(12),
+            heading("HTTPS 服务器地址").size(style::type_size(style::Type::Body)),
             ui_input("https://sync.example.com", &self.endpoint)
                 .padding([8, 10])
                 .style(style::input)
                 .on_input(Message::EditEndpoint),
-            heading("同步口令短语").size(12),
+            heading("同步口令短语").size(style::type_size(style::Type::Body)),
             ui_input("至少 6 个字符，建议 16 个以上", self.phrase.expose())
                 .secure(true)
                 .padding([8, 10])
@@ -145,7 +146,8 @@ impl Settings {
                 .on_press_maybe(ready.then_some(Message::Verify)),
             ]
             .spacing(8),
-            caption("需要可信 HTTPS 证书。验证连接不会改动当前电脑或服务器里的同步数据。").size(11),
+            caption("需要可信 HTTPS 证书。验证连接不会改动当前电脑或服务器里的同步数据。")
+                .size(style::type_size(style::Type::Small)),
         ]
         .spacing(10)
         .width(Fill);
@@ -153,15 +155,17 @@ impl Settings {
             form = form.push(
                 ui_text(info)
                     .style(if *ok { SUCCESS } else { RED }.text_style())
-                    .size(12),
+                    .size(style::type_size(style::Type::Body)),
             );
         }
-        container(form)
-            .max_width(620)
-            .width(Fill)
-            .padding(14)
-            .style(|theme| surface(theme, FIELD, 8))
-            .into()
+        style::panel::card(
+            container(form)
+                .max_width(620)
+                .width(Fill)
+                .padding(style::SPACE_LG),
+            FIELD,
+            12.0,
+        )
     }
 }
 

@@ -1,5 +1,5 @@
 use iced::{
-    Element, Fill, Point, Rectangle, Renderer, Size, Theme, mouse,
+    Color, Element, Fill, Point, Rectangle, Renderer, Size, Theme, mouse,
     widget::{canvas, stack},
 };
 
@@ -13,6 +13,83 @@ pub(crate) fn continuous<'a, Message: 'a>(
         .width(Fill)
         .height(Fill)
         .into()
+}
+
+// Size the backing canvas from the actual content, including shrink-wrapped cards.
+pub(crate) fn card<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    color: UiColor,
+    radius: f32,
+) -> Element<'a, Message> {
+    stack![content.into()]
+        .push_under(canvas(CardPaint { color, radius }).width(Fill).height(Fill))
+        .into()
+}
+
+struct CardPaint {
+    color: UiColor,
+    radius: f32,
+}
+
+impl<Message> canvas::Program<Message> for CardPaint {
+    type State = ();
+
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &Renderer,
+        theme: &Theme,
+        bounds: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        paint(
+            &mut frame,
+            bounds.size(),
+            self.radius,
+            Some(self.color.resolve(theme)),
+            Color::TRANSPARENT,
+            0.0,
+        );
+        vec![frame.into_geometry()]
+    }
+}
+
+pub(super) fn paint(
+    frame: &mut canvas::Frame,
+    size: Size,
+    radius: f32,
+    fill: Option<Color>,
+    border: Color,
+    thickness: f32,
+) {
+    let thickness = thickness.clamp(0.0, size.width.min(size.height) / 2.0);
+    if thickness > 0.0 {
+        if fill.is_some() {
+            frame.fill(&panel_path(size, radius), border);
+        } else {
+            let half = thickness / 2.0;
+            let inset = Size::new(size.width - thickness, size.height - thickness);
+            frame.with_save(|frame| {
+                frame.translate(iced::Vector::new(half, half));
+                frame.stroke(
+                    &panel_path(inset, (radius - half).max(0.0)),
+                    canvas::Stroke::default()
+                        .with_color(border)
+                        .with_width(thickness),
+                );
+            });
+        }
+    }
+    if let Some(color) = fill {
+        let inner = Size::new(size.width - 2.0 * thickness, size.height - 2.0 * thickness);
+        if inner.width > 0.0 && inner.height > 0.0 {
+            frame.with_save(|frame| {
+                frame.translate(iced::Vector::new(thickness, thickness));
+                frame.fill(&panel_path(inner, (radius - thickness).max(0.0)), color);
+            });
+        }
+    }
 }
 
 struct PanelPaint(UiColor);
@@ -29,15 +106,15 @@ impl<Message> canvas::Program<Message> for PanelPaint {
         _: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        frame.fill(&panel_path(bounds.size()), self.0.resolve(theme));
+        frame.fill(&panel_path(bounds.size(), 12.0), self.0.resolve(theme));
         vec![frame.into_geometry()]
     }
 }
 
-fn panel_path(size: Size) -> canvas::Path {
+fn panel_path(size: Size, requested_radius: f32) -> canvas::Path {
     let width = size.width;
     let height = size.height;
-    let radius = 12.0_f32.min(width / 2.0).min(height / 2.0);
+    let radius = requested_radius.clamp(0.0, (width / 2.0).min(height / 2.0));
 
     // Two symmetric Bézier segments meet with continuous curvature.
     let midpoint = radius * 0.159_103_59;

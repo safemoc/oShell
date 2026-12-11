@@ -1,6 +1,7 @@
+use crate::style::control::button;
 use iced::{
     Element, Fill,
-    widget::{button, column, container, row},
+    widget::{column, container, row},
 };
 
 use crate::{
