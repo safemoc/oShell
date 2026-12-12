@@ -221,10 +221,6 @@ impl Monitor {
                 .style(quiet)
                 .padding([4, 6])
                 .on_press_maybe((!self.waiting).then_some(Message::RefreshMonitor)),
-            button(icon(Icon::Close, MUTED, 15))
-                .style(quiet)
-                .padding([4, 6])
-                .on_press(Message::ToggleMonitor),
         ]
         .align_y(iced::Center)
         .spacing(4);
@@ -350,7 +346,6 @@ impl Monitor {
                 .direction(scrollable::Direction::Vertical(
                     scrollable::Scrollbar::new().width(3).scroller_width(3)
                 )),
-            caption("每 2 秒采样 · 仅当前终端"),
         ]
         .spacing(9);
         container(panel::continuous(
