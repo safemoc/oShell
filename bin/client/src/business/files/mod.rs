@@ -44,6 +44,12 @@ pub(crate) enum Message {
     Go(PathBuf),
     Select(PathBuf),
     Clear,
+    OpenRename,
+    RenameText(String),
+    OpenDelete,
+    CancelLocalAction,
+    ConfirmLocalAction,
+    LocalActionDone(PathBuf, Result<(), String>),
     Back,
     Forward,
     Up,
@@ -73,6 +79,11 @@ pub(crate) enum Move {
     Refresh,
 }
 
+enum LocalAction {
+    Rename { name: String },
+    Delete,
+}
+
 pub(crate) struct Files {
     home: PathBuf,
     path: PathBuf,
@@ -81,6 +92,8 @@ pub(crate) struct Files {
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
     selected: Option<PathBuf>,
+    local_action: Option<LocalAction>,
+    editing_local: bool,
     remote: Option<i64>,
     sftp: remote::Pane,
     listing: Option<Listing>,
@@ -101,6 +114,8 @@ impl Default for Files {
             back: vec![],
             forward: vec![],
             selected: None,
+            local_action: None,
+            editing_local: false,
             remote: None,
             sftp: remote::Pane::default(),
             listing: None,
@@ -121,6 +136,7 @@ impl Files {
         }
     }
     fn load(&mut self, path: PathBuf, direction: Move) -> Task<Message> {
+        self.local_action = None;
         self.request = self.request.wrapping_add(1);
         self.loading = true;
         self.error = None;
@@ -159,8 +175,42 @@ impl Files {
                 }
             }
             Message::Go(path) => return self.load(path, Move::New),
-            Message::Select(path) => self.selected = Some(path),
-            Message::Clear => self.selected = None,
+            Message::Select(path) => {
+                self.selected = Some(path);
+                self.local_action = None;
+            }
+            Message::Clear => {
+                self.selected = None;
+                self.local_action = None;
+            }
+            Message::OpenRename => {
+                if let Some(entry) = self.editable_local_entry() {
+                    self.local_action = Some(LocalAction::Rename {
+                        name: entry.name.clone(),
+                    });
+                }
+            }
+            Message::RenameText(value) => {
+                if let Some(LocalAction::Rename { name }) = &mut self.local_action {
+                    *name = value;
+                }
+            }
+            Message::OpenDelete => {
+                if self.editable_local_entry().is_some() {
+                    self.local_action = Some(LocalAction::Delete);
+                }
+            }
+            Message::CancelLocalAction => self.local_action = None,
+            Message::ConfirmLocalAction => return self.commit_local_action(),
+            Message::LocalActionDone(directory, result) => {
+                self.editing_local = false;
+                if self.path == directory && !self.loading {
+                    match result {
+                        Ok(()) => return self.load(directory, Move::Refresh),
+                        Err(error) => self.error = Some(error),
+                    }
+                }
+            }
             Message::Pick(host) => {
                 if self.remote != Some(host.id)
                     && !self.sftp.transferring
@@ -189,11 +239,16 @@ impl Files {
             Message::RemoteSelect(path) => self.sftp.selected = Some(path),
             Message::RemoteLoaded(id, result) => self.sftp.loaded(id, result),
             Message::Upload => {
-                if let Some(file) = self.local_upload() {
+                if !self.editing_local
+                    && let Some(file) = self.local_upload()
+                {
                     return self.sftp.upload(file.to_path_buf());
                 }
             }
-            Message::Download => return self.sftp.download(self.path.clone()),
+            Message::Download if !self.editing_local => {
+                return self.sftp.download(self.path.clone());
+            }
+            Message::Download => {}
             Message::TransferDone(id, direction, result) => {
                 use crate::system::logging::{self, Event};
                 logging::record(if result.is_ok() {
@@ -326,24 +381,26 @@ impl Files {
         ]
         .spacing(3)
         .align_y(iced::Center);
-        let mut actions = row![
-            action(
+        let editable = self.editable_local_entry().is_some();
+        let actions = row![
+            compact_action(
                 "上传",
                 self.local_upload()
-                    .filter(|_| self.sftp.can_transfer())
+                    .filter(|_| !self.editing_local && self.sftp.can_transfer())
                     .map(|_| Message::Upload)
             ),
-            action("主目录", Some(Message::Home))
+            compact_action("主目录", Some(Message::Home)),
+            compact_action("重命名", editable.then_some(Message::OpenRename)),
+            compact_action("删除", editable.then_some(Message::OpenDelete)),
+            compact_action(
+                "取消选择",
+                self.selected.is_some().then_some(Message::Clear)
+            ),
         ]
-        .spacing(5);
-        if !narrow {
-            actions = actions
-                .push(action("重命名", None))
-                .push(action("删除", None));
-        }
-        if self.selected.is_some() {
-            actions = actions.push(action("取消选择", Some(Message::Clear)));
-        }
+        .align_y(iced::Center)
+        .spacing(4)
+        .width(Fill)
+        .wrap();
         let needle = self.search.trim().to_lowercase();
         let matches: Vec<_> = self
             .listing
@@ -383,6 +440,9 @@ impl Files {
             format!("{} 项", matches.len())
         };
         let mut pane = column![top, navigation, actions].spacing(7);
+        if let Some((action, entry)) = self.local_action.as_ref().zip(self.editable_local_entry()) {
+            pane = pane.push(local_action_prompt(action, &entry.name));
+        }
         if let Some(error) = &self.error {
             pane = pane.push(caption(error).style(RED.text_style()));
         }
@@ -447,6 +507,44 @@ impl Files {
             area = area.on_double_click(Message::Go(entry.path.clone()));
         }
         column![area, rule::horizontal(1).style(thin_rule)].into()
+    }
+
+    fn editable_local_entry(&self) -> Option<&Entry> {
+        if self.loading || self.editing_local || self.sftp.transferring {
+            return None;
+        }
+        let selected = self.selected.as_ref()?;
+        self.listing
+            .as_ref()?
+            .entries
+            .iter()
+            .find(|entry| &entry.path == selected && entry.kind != Kind::Other)
+    }
+
+    fn commit_local_action(&mut self) -> Task<Message> {
+        let Some(source) = self.editable_local_entry().map(|entry| entry.path.clone()) else {
+            return Task::none();
+        };
+        let Some(action) = self.local_action.take() else {
+            return Task::none();
+        };
+        self.editing_local = true;
+        self.error = None;
+        let directory = self.path.clone();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || match action {
+                    LocalAction::Rename { name } => transfer::rename_local(&source, &name)
+                        .map(|_| ())
+                        .map_err(|error| format!("重命名失败：{error}")),
+                    LocalAction::Delete => transfer::delete_local(&source)
+                        .map_err(|error| format!("删除失败：{error}")),
+                })
+                .await
+                .unwrap_or_else(|_| Err("本机文件操作异常中止".into()))
+            },
+            move |result| Message::LocalActionDone(directory.clone(), result),
+        )
     }
 
     fn local_upload(&self) -> Option<&Path> {
@@ -560,6 +658,59 @@ fn tool(kind: Icon, message: Option<Message>) -> Element<'static, Message> {
         .on_press_maybe(message)
         .into()
 }
+fn local_action_prompt<'a>(action: &'a LocalAction, filename: &str) -> Element<'a, Message> {
+    let cancel = compact_action("取消", Some(Message::CancelLocalAction));
+    let fields: Element<'_, _> = match action {
+        LocalAction::Rename { name } => {
+            let confirm = (!name.trim().is_empty()).then_some(Message::ConfirmLocalAction);
+            row![
+                ui_input("新文件名", name)
+                    .padding([3, 6])
+                    .width(Fill)
+                    .style(style::input)
+                    .on_input(Message::RenameText)
+                    .on_submit_maybe(confirm.clone()),
+                cancel,
+                compact_action("保存", confirm),
+            ]
+            .align_y(iced::Center)
+            .spacing(4)
+            .into()
+        }
+        LocalAction::Delete => column![
+            caption(format!(
+                "永久删除「{filename}」？不会移入回收站，且不支持删除非空目录。"
+            )),
+            row![
+                cancel,
+                compact_action("确认删除", Some(Message::ConfirmLocalAction))
+            ]
+            .spacing(4),
+        ]
+        .spacing(4)
+        .into(),
+    };
+    container(fields)
+        .width(Fill)
+        .padding(6)
+        .style(|theme| surface(theme, PANEL, 6))
+        .into()
+}
+
+fn compact_action(label: &'static str, message: Option<Message>) -> Element<'static, Message> {
+    let size = style::type_size(style::Type::Small);
+    button(
+        container(ui_text(label).wrapping(Wrapping::None).size(size))
+            .align_x(iced::Center)
+            .center_y((size * 1.3).max(24.0)),
+    )
+    .compact()
+    .padding([0, 8])
+    .style(action_style)
+    .on_press_maybe(message)
+    .into()
+}
+
 fn action(label: &'static str, message: Option<Message>) -> Element<'static, Message> {
     button(
         ui_text(label)
@@ -567,19 +718,22 @@ fn action(label: &'static str, message: Option<Message>) -> Element<'static, Mes
             .size(style::type_size(style::Type::Small)),
     )
     .padding([4, 6])
-    .style(move |theme, status| {
-        if status == native_button::Status::Disabled {
-            native_button::Style {
-                text_color: MUTED.resolve(theme).scale_alpha(0.6),
-                ..Default::default()
-            }
-        } else {
-            secondary(theme, status)
-        }
-    })
+    .style(action_style)
     .on_press_maybe(message)
     .into()
 }
+
+fn action_style(theme: &Theme, status: native_button::Status) -> native_button::Style {
+    if status == native_button::Status::Disabled {
+        native_button::Style {
+            text_color: MUTED.resolve(theme).scale_alpha(0.6),
+            ..Default::default()
+        }
+    } else {
+        secondary(theme, status)
+    }
+}
+
 fn thin_rule(theme: &iced::Theme) -> rule::Style {
     rule::Style {
         color: TEXT.resolve(theme).scale_alpha(0.07),
@@ -724,5 +878,87 @@ mod tests {
         ));
         assert_eq!(files.path, original);
         assert_eq!(files.forward, [dest]);
+    }
+}
+
+#[cfg(test)]
+mod local_actions_tests {
+    use super::*;
+    use futures_util::StreamExt;
+    use iced_runtime::{Action, task};
+
+    async fn update(files: &mut Files, first: Message) {
+        let mut tasks = std::collections::VecDeque::from([files.update(first)]);
+        while let Some(task) = tasks.pop_front() {
+            if let Some(mut stream) = task::into_stream(task) {
+                while let Some(Action::Output(message)) = stream.next().await {
+                    tasks.push_back(files.update(message));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn local_actions_require_selection_and_confirm_and_refresh_the_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_path_buf();
+        let before = home.join("before.txt");
+        let after = home.join("after.txt");
+        let child = home.join("folder");
+        std::fs::write(&before, "fixture").unwrap();
+        std::fs::create_dir(&child).unwrap();
+        let mut files = Files {
+            home: home.clone(),
+            path: child.clone(),
+            path_input: child.display().to_string(),
+            ..Default::default()
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                update(&mut files, Message::Home).await;
+                assert_eq!(files.path, home);
+                update(&mut files, Message::ConfirmLocalAction).await;
+                assert!(before.exists());
+                update(&mut files, Message::Select(before.clone())).await;
+                update(&mut files, Message::OpenRename).await;
+                update(&mut files, Message::RenameText("after.txt".into())).await;
+                update(&mut files, Message::ConfirmLocalAction).await;
+                assert_eq!(std::fs::read_to_string(&after).unwrap(), "fixture");
+                assert!(!before.exists());
+                assert!(files.selected.is_none());
+                assert!(
+                    files
+                        .listing
+                        .as_ref()
+                        .unwrap()
+                        .entries
+                        .iter()
+                        .any(|e| e.path == after)
+                );
+                update(&mut files, Message::Select(after.clone())).await;
+                update(&mut files, Message::OpenDelete).await;
+                assert!(
+                    after.exists(),
+                    "opening confirmation cannot delete anything"
+                );
+                update(&mut files, Message::CancelLocalAction).await;
+                update(&mut files, Message::ConfirmLocalAction).await;
+                assert!(after.exists());
+                update(&mut files, Message::OpenDelete).await;
+                update(&mut files, Message::Clear).await;
+                update(&mut files, Message::ConfirmLocalAction).await;
+                assert!(
+                    after.exists(),
+                    "clearing the selection cancels confirmation"
+                );
+                update(&mut files, Message::Select(after.clone())).await;
+                update(&mut files, Message::OpenDelete).await;
+                update(&mut files, Message::ConfirmLocalAction).await;
+                assert!(!after.exists());
+                assert!(files.selected.is_none());
+            });
     }
 }
