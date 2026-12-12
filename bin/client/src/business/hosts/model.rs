@@ -3,7 +3,7 @@ use std::{fmt, net::Ipv6Addr};
 use crate::system::{
     credentials::Secret,
     ssh::{Auth, Endpoint},
-    storage::hosts::{Group, Host, HostUpdate, Inventory, Status},
+    storage::hosts::{Group, Host, HostUpdate, Inventory, SavedCredential, Status},
 };
 
 pub(super) fn host_address(host: &Host, show_default_port: bool) -> String {
@@ -125,6 +125,8 @@ pub(super) struct Draft {
     pub(super) command: String,
     pub(super) password: Secret,
     pub(super) clear_password: bool,
+    pub(super) library_credential_id: Option<i64>,
+    pub(super) credential_name: Option<String>,
 }
 
 impl Draft {
@@ -145,6 +147,8 @@ impl Draft {
             command: String::new(),
             password: Secret::default(),
             clear_password: false,
+            library_credential_id: None,
+            credential_name: None,
         }
     }
 
@@ -160,6 +164,7 @@ impl Draft {
             jump_ids: host.jump_ids.clone(),
             auth: host.endpoint.auth,
             key_path: host.endpoint.key_path.clone(),
+            library_credential_id: host.library_credential_id,
             ..Self::new(host.group.clone(), None)
         }
     }
@@ -173,6 +178,8 @@ impl Draft {
             tags: &self.tags,
             jump_ids: &self.jump_ids,
             clear_password: self.clear_password,
+            library_credential_id: self.library_credential_id,
+            new_library_credential: None,
         }
     }
 
@@ -208,14 +215,7 @@ impl Draft {
             .filter(|port| *port > 0)
             .ok_or("请输入 1–65535 之间的端口号。")?;
         let user = self.user.trim();
-        if user.chars().any(|c| {
-            c.is_control()
-                || c.is_whitespace()
-                || matches!(
-                    c,
-                    '@' | '%' | '$' | '`' | '\'' | '"' | '\\' | ';' | '&' | '|'
-                )
-        }) {
+        if !valid_username(user) {
             return Err("用户名含有无效字符。");
         }
         let key_path = if self.auth == Auth::IdentityFile {
@@ -227,8 +227,8 @@ impl Draft {
             return Err("请输入有效的私钥文件路径。");
         }
 
-        if self.auth == Auth::Password && !self.password.valid() {
-            return Err("密码不能包含换行或空字符，且不能超过 1022 字节。");
+        if matches!(self.auth, Auth::Password | Auth::IdentityFile) && !self.password.valid() {
+            return Err("密码或私钥口令不能包含换行或空字符，且不能超过 1022 字节。");
         }
 
         Ok(Endpoint {
@@ -240,6 +240,42 @@ impl Draft {
         })
     }
 
+    pub(super) fn select_credential(&mut self, choice: Option<&SavedCredential>) {
+        self.library_credential_id = choice.map(|credential| credential.id);
+        self.credential_name = None;
+        self.password = Secret::default();
+        self.clear_password = true;
+        if let Some(credential) = choice {
+            // Older entries had no stored username; keep the user's current choice.
+            if !credential.username.is_empty() {
+                self.user = credential.username.clone();
+            }
+            self.auth = if credential.key_path.is_some() {
+                Auth::IdentityFile
+            } else {
+                Auth::Password
+            };
+            self.key_path = credential.key_path.clone().unwrap_or_default();
+        }
+    }
+
+    pub(super) fn reusable_name(&self) -> Result<Option<&str>, &'static str> {
+        let Some(name) = self.credential_name.as_deref() else {
+            return Ok(None);
+        };
+        let name = name.trim();
+        if !valid_name(name) {
+            return Err("请输入 1–40 个字符的凭证名称。");
+        }
+        match self.auth {
+            Auth::Password if self.password.expose().is_empty() => {
+                Err("请输入要保存到凭证库的密码。")
+            }
+            Auth::Password | Auth::IdentityFile => Ok(Some(name)),
+            _ => Err("此认证方式不使用凭证库。"),
+        }
+    }
+
     pub(super) fn import_command(&mut self) -> Result<(), &'static str> {
         let words = shell_words::split(&self.command).map_err(|_| "SSH 命令的引号未闭合。")?;
         let mut words = words.iter().map(String::as_str);
@@ -248,6 +284,7 @@ impl Draft {
         }
 
         let mut candidate = self.clone();
+        candidate.select_credential(None);
         candidate.port = "22".to_owned();
         candidate.user.clear();
         if candidate.auth == Auth::IdentityFile {
@@ -285,6 +322,17 @@ impl Draft {
         *self = candidate;
         Ok(())
     }
+}
+
+pub(super) fn valid_username(user: &str) -> bool {
+    !user.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                '@' | '%' | '$' | '`' | '\'' | '"' | '\\' | ';' | '&' | '|'
+            )
+    })
 }
 
 pub(super) fn valid_name(value: &str) -> bool {

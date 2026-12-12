@@ -14,6 +14,8 @@ use zeroize::Zeroizing;
 
 use crate::system::credentials::{Secret, Source};
 
+use super::{Auth, Endpoint};
+
 const HELPER: &str = "OSHELL_SSH_ASKPASS_SOCKET";
 const TOKEN: &str = "OSHELL_SSH_ASKPASS_TOKEN";
 const MAX_PROMPT: u64 = 8192;
@@ -39,8 +41,45 @@ pub(crate) enum PromptKind {
     Input(String),
 }
 
+struct PendingCredential {
+    source: Source,
+    auth: Auth,
+    identity: String,
+}
+
+impl PendingCredential {
+    fn matches(&self, method: Option<&str>, hint: &str, prompt: &str) -> bool {
+        if hint != "input" {
+            return false;
+        }
+        match (self.auth, method) {
+            (Auth::Password, Some("password")) => prompt.ends_with("'s password:"),
+            (Auth::IdentityFile, Some("publickey")) => {
+                let Some(path) = prompt
+                    .strip_prefix("Enter passphrase for key '")
+                    .and_then(|path| path.strip_suffix("':"))
+                else {
+                    return false;
+                };
+                path == self.identity
+                    || self
+                        .identity
+                        .strip_prefix("~/")
+                        .and_then(|relative| env::home_dir().map(|home| home.join(relative)))
+                        .is_some_and(|expanded| expanded == Path::new(path))
+            }
+            _ => false,
+        }
+    }
+}
+
 impl Bridge {
-    pub(super) fn start(trace: PathBuf, source: Source) -> io::Result<Self> {
+    pub(super) fn start(trace: PathBuf, endpoint: &Endpoint, source: Source) -> io::Result<Self> {
+        let mut credential = PendingCredential {
+            source,
+            auth: endpoint.auth,
+            identity: endpoint.key_path.clone(),
+        };
         let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
@@ -51,7 +90,6 @@ impl Bridge {
         thread::Builder::new()
             .name("oshell-askpass".into())
             .spawn(move || {
-                let mut source = source;
                 loop {
                     match stop.recv_timeout(Duration::from_millis(40)) {
                         Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -59,8 +97,14 @@ impl Bridge {
                     }
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            let _ =
-                                handle(stream, &worker_token, &trace, &mut source, &prompts, &stop);
+                            let _ = handle(
+                                stream,
+                                &worker_token,
+                                &trace,
+                                &mut credential,
+                                &prompts,
+                                &stop,
+                            );
                         }
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                         Err(_) => break,
@@ -130,7 +174,7 @@ fn handle(
     mut connection: TcpStream,
     token: &str,
     trace: &Path,
-    source: &mut Source,
+    credential: &mut PendingCredential,
     prompts: &mpsc::Sender<Prompt>,
     stop: &mpsc::Receiver<()>,
 ) -> io::Result<()> {
@@ -155,11 +199,12 @@ fn handle(
         .lines()
         .rev()
         .find_map(|line| line.strip_prefix("debug1: Next authentication method: "));
-    if method == Some("password")
-        && text.ends_with("'s password:")
-        && let Some(password) = std::mem::take(source).resolve().filter(Secret::valid)
+    if credential.matches(method, hint, text)
+        && let Some(secret) = std::mem::take(&mut credential.source)
+            .resolve()
+            .filter(Secret::valid)
     {
-        return answer(connection, &password);
+        return answer(connection, &secret);
     }
     let kind = if let Some(trust) = host_key(text) {
         // OpenSSH completes host verification before starting user authentication.
@@ -238,6 +283,31 @@ fn host_key(prompt: &str) -> Option<PromptKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_passphrase_is_only_for_the_selected_identity() {
+        let key = PendingCredential {
+            source: Source::Prompt,
+            auth: Auth::IdentityFile,
+            identity: "/keys/test key".to_owned(),
+        };
+        let prompt = "Enter passphrase for key '/keys/test key':";
+        assert!(key.matches(Some("publickey"), "input", prompt));
+        assert!(!key.matches(Some("publickey"), "confirm", prompt));
+        assert!(!key.matches(Some("keyboard-interactive"), "input", prompt));
+        assert!(!key.matches(Some("password"), "input", "test's password:"));
+        assert!(!key.matches(
+            Some("publickey"),
+            "input",
+            "Enter passphrase for key '/keys/other':"
+        ));
+        let password = PendingCredential {
+            auth: Auth::Password,
+            ..key
+        };
+        assert!(!password.matches(Some("publickey"), "input", prompt));
+        assert!(password.matches(Some("password"), "input", "test's password:"));
+    }
 
     #[test]
     fn only_offers_trust_for_a_fingerprinted_first_connection() {
