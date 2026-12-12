@@ -180,6 +180,18 @@ impl Desktop {
                 }
             }
             Message::Files(files::Message::Connect) => return self.connect_files(),
+            Message::Files(files::Message::Test) => {
+                let endpoint = self.files.remote_host().and_then(|host| {
+                    self.hosts
+                        .mcp_target(host)
+                        .map(|(end, hops)| (end.clone(), !hops.is_empty()))
+                });
+                let refresh = self.refresh_file_connection();
+                return Task::batch([
+                    refresh,
+                    self.files.test_remote(endpoint).map(Message::Files),
+                ]);
+            }
             Message::Files(message) => {
                 if matches!(
                     message,
@@ -188,6 +200,10 @@ impl Desktop {
                         | files::Message::RemoteSubmit
                         | files::Message::RemoteGo(_)
                         | files::Message::RemoteUp
+                        | files::Message::RemoteBack
+                        | files::Message::RemoteForward
+                        | files::Message::RemoteHome
+                        | files::Message::RemoteConfirmAction
                         | files::Message::RemoteRefresh
                 ) && self.files.remote_progress()
                 {

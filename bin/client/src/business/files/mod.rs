@@ -56,14 +56,26 @@ pub(crate) enum Message {
     Refresh,
     Pick(HostChoice),
     Connect,
+    Test,
+    RemoteTestDone(u64, Result<String, String>),
     Disconnect,
     RemotePath(String),
     RemoteSubmit,
     RemoteGo(String),
     RemoteUp,
+    RemoteBack,
+    RemoteForward,
+    RemoteHome,
+    RemoteClear,
+    RemoteOpenRename,
+    RemoteRenameText(String),
+    RemoteOpenDelete,
+    RemoteCancelAction,
+    RemoteConfirmAction,
+    RemoteActionDone(u64, Result<(), String>),
     RemoteRefresh,
     RemoteSelect(String),
-    RemoteLoaded(u64, Result<transfer::sftp::Directory, String>),
+    RemoteLoaded(u64, Move, Result<transfer::sftp::Directory, String>),
     Upload,
     Download,
     TransferDone(u64, remote::Direction, Result<u64, String>),
@@ -211,17 +223,16 @@ impl Files {
                 }
             }
             Message::Pick(host) => {
-                if self.remote != Some(host.id)
-                    && !self.sftp.transferring
-                    && self.sftp.pending.is_none()
+                if self.remote != Some(host.id) && !self.sftp.busy() && self.sftp.pending.is_none()
                 {
                     self.remote = Some(host.id);
                     self.sftp.reset();
                 }
             }
-            Message::Connect => {}
+            Message::Connect | Message::Test => {}
+            Message::RemoteTestDone(nonce, result) => self.sftp.test_done(nonce, result),
             Message::Disconnect => {
-                if !self.sftp.transferring {
+                if !self.sftp.busy() {
                     self.sftp.reset();
                 }
             }
@@ -229,14 +240,26 @@ impl Files {
             Message::RemoteSubmit => {
                 if !self.sftp.path_input.trim().is_empty() {
                     let path = self.sftp.resolve(&self.sftp.path_input);
-                    return self.sftp.load(path);
+                    return self.sftp.load(path, Move::New);
                 }
             }
-            Message::RemoteGo(path) => return self.sftp.load(path),
+            Message::RemoteGo(path) => return self.sftp.load(path, Move::New),
             Message::RemoteUp => return self.sftp.up(),
-            Message::RemoteRefresh => return self.sftp.load(self.sftp.current()),
-            Message::RemoteSelect(path) => self.sftp.selected = Some(path),
-            Message::RemoteLoaded(id, result) => self.sftp.loaded(id, result),
+            Message::RemoteBack => return self.sftp.back(),
+            Message::RemoteForward => return self.sftp.forward(),
+            Message::RemoteHome => return self.sftp.home(),
+            Message::RemoteRefresh => return self.sftp.load(self.sftp.current(), Move::Refresh),
+            Message::RemoteSelect(path) => self.sftp.select(path),
+            Message::RemoteClear => self.sftp.clear_selection(),
+            Message::RemoteOpenRename => self.sftp.open_rename(),
+            Message::RemoteRenameText(name) => self.sftp.rename_text(name),
+            Message::RemoteOpenDelete => self.sftp.open_delete(),
+            Message::RemoteCancelAction => self.sftp.action = None,
+            Message::RemoteConfirmAction => return self.sftp.commit_action(),
+            Message::RemoteActionDone(nonce, result) => {
+                return self.sftp.action_done(nonce, result);
+            }
+            Message::RemoteLoaded(id, direction, result) => self.sftp.loaded(id, direction, result),
             Message::Upload => {
                 if !self.editing_local
                     && let Some(file) = self.local_upload()
@@ -257,7 +280,9 @@ impl Files {
                 });
                 if self.sftp.finished(id, direction, result) {
                     return match direction {
-                        remote::Direction::Upload => self.sftp.load(self.sftp.current()),
+                        remote::Direction::Upload => {
+                            self.sftp.load(self.sftp.current(), Move::Refresh)
+                        }
                         remote::Direction::Download => self.load(self.path.clone(), Move::Refresh),
                     };
                 }
@@ -354,52 +379,37 @@ impl Files {
             .padding([4, 7])
             .width(if narrow { 96 } else { 138 })
             .style(style::input);
-        let top = row![title, Space::new().width(Fill), search]
-            .align_y(iced::Center)
-            .spacing(5);
-        let navigation = row![
-            tool(
-                Icon::ChevronLeft,
-                (!self.loading && !self.back.is_empty()).then_some(Message::Back)
-            ),
-            tool(
-                Icon::Chevron,
-                (!self.loading && !self.forward.is_empty()).then_some(Message::Forward)
-            ),
-            tool(
-                Icon::ChevronDown,
-                (!self.loading && self.path.parent().is_some()).then_some(Message::Up)
-            ),
+        let controls = row![Space::new().width(Fill), search].align_y(iced::Center);
+        let top = pane_heading(title.into(), controls.into());
+        let navigation = navigation_row(
+            (!self.loading && !self.back.is_empty()).then_some(Message::Back),
+            (!self.loading && !self.forward.is_empty()).then_some(Message::Forward),
+            (!self.loading && self.path.parent().is_some()).then_some(Message::Up),
             ui_input("路径", &self.path_input)
                 .on_input(Message::ChangePath)
                 .on_submit(Message::Submit)
                 .padding([4, 6])
                 .width(Fill)
-                .style(style::input),
-            tool(Icon::Refresh, (!self.loading).then_some(Message::Refresh)),
-        ]
-        .spacing(3)
-        .align_y(iced::Center);
+                .style(style::input)
+                .into(),
+            (!self.loading).then_some(Message::Refresh),
+        );
         let editable = self.editable_local_entry().is_some();
-        let actions = row![
-            compact_action(
+        let actions = action_row([
+            (
                 "上传",
                 self.local_upload()
                     .filter(|_| !self.editing_local && self.sftp.can_transfer())
-                    .map(|_| Message::Upload)
+                    .map(|_| Message::Upload),
             ),
-            compact_action("主目录", Some(Message::Home)),
-            compact_action("重命名", editable.then_some(Message::OpenRename)),
-            compact_action("删除", editable.then_some(Message::OpenDelete)),
-            compact_action(
+            ("主目录", Some(Message::Home)),
+            ("重命名", editable.then_some(Message::OpenRename)),
+            ("删除", editable.then_some(Message::OpenDelete)),
+            (
                 "取消选择",
-                self.selected.is_some().then_some(Message::Clear)
+                self.selected.is_some().then_some(Message::Clear),
             ),
-        ]
-        .align_y(iced::Center)
-        .spacing(4)
-        .width(Fill)
-        .wrap();
+        ]);
         let needle = self.search.trim().to_lowercase();
         let matches: Vec<_> = self
             .listing
@@ -440,7 +450,7 @@ impl Files {
         };
         let mut pane = column![top, navigation, actions].spacing(7);
         if let Some((action, entry)) = self.local_action.as_ref().zip(self.editable_local_entry()) {
-            pane = pane.push(local_action_prompt(action, &entry.name));
+            pane = pane.push(file_action_prompt(action, &entry.name, false));
         }
         if let Some(error) = &self.error {
             pane = pane.push(caption(error).style(RED.text_style()));
@@ -563,13 +573,13 @@ fn host_picker(hosts: Vec<HostChoice>, selected: Option<i64>) -> Element<'static
         return container(
             row![
                 icon(Icon::Server, MUTED, 14),
-                caption("主机库暂无主机").size(style::type_size(style::Type::Body)),
+                caption("暂无主机").size(style::type_size(style::Type::Body)),
             ]
             .align_y(iced::Center)
             .spacing(7),
         )
         .width(Fill)
-        .padding([8, 11])
+        .padding([4, 6])
         .style(|theme| surface(theme, PANEL, 8))
         .into();
     }
@@ -577,7 +587,7 @@ fn host_picker(hosts: Vec<HostChoice>, selected: Option<i64>) -> Element<'static
     let selected = hosts.iter().find(|host| Some(host.id) == selected).cloned();
     ui_pick_list(hosts, selected, Message::Pick)
         .placeholder("选择 SSH 主机")
-        .padding([8, 11])
+        .padding([4, 6])
         .text_size(12)
         .into()
 }
@@ -605,17 +615,30 @@ fn tool(kind: Icon, message: Option<Message>) -> Element<'static, Message> {
         .on_press_maybe(message)
         .into()
 }
-fn local_action_prompt<'a>(action: &'a LocalAction, filename: &str) -> Element<'a, Message> {
-    let cancel = compact_action("取消", Some(Message::CancelLocalAction));
+fn file_action_prompt<'a>(
+    action: &'a LocalAction,
+    filename: &str,
+    remote: bool,
+) -> Element<'a, Message> {
+    let (cancel, confirm) = if remote {
+        (Message::RemoteCancelAction, Message::RemoteConfirmAction)
+    } else {
+        (Message::CancelLocalAction, Message::ConfirmLocalAction)
+    };
+    let cancel = compact_action("取消", Some(cancel));
     let fields: Element<'_, _> = match action {
         LocalAction::Rename { name } => {
-            let confirm = (!name.trim().is_empty()).then_some(Message::ConfirmLocalAction);
+            let confirm = (!name.trim().is_empty()).then_some(confirm.clone());
             row![
                 ui_input("新文件名", name)
                     .padding([3, 6])
                     .width(Fill)
                     .style(style::input)
-                    .on_input(Message::RenameText)
+                    .on_input(if remote {
+                        Message::RemoteRenameText
+                    } else {
+                        Message::RenameText
+                    })
                     .on_submit_maybe(confirm.clone()),
                 cancel,
                 compact_action("保存", confirm),
@@ -628,11 +651,7 @@ fn local_action_prompt<'a>(action: &'a LocalAction, filename: &str) -> Element<'
             caption(format!(
                 "永久删除「{filename}」？不会移入回收站，且不支持删除非空目录。"
             )),
-            row![
-                cancel,
-                compact_action("确认删除", Some(Message::ConfirmLocalAction))
-            ]
-            .spacing(4),
+            row![cancel, compact_action("确认删除", Some(confirm.clone()))].spacing(4),
         ]
         .spacing(4)
         .into(),
@@ -658,15 +677,44 @@ fn compact_action(label: &'static str, message: Option<Message>) -> Element<'sta
     .into()
 }
 
-fn action(label: &'static str, message: Option<Message>) -> Element<'static, Message> {
-    button(
-        ui_text(label)
-            .wrapping(Wrapping::None)
-            .size(style::type_size(style::Type::Small)),
-    )
-    .padding([4, 6])
-    .style(action_style)
-    .on_press_maybe(message)
+fn pane_heading<'a>(
+    title: Element<'a, Message>,
+    controls: Element<'a, Message>,
+) -> Element<'a, Message> {
+    container(row![title, controls].spacing(6).align_y(iced::Center))
+        .width(Fill)
+        .height(32)
+        .align_y(iced::Center)
+        .into()
+}
+
+fn navigation_row<'a>(
+    back: Option<Message>,
+    forward: Option<Message>,
+    up: Option<Message>,
+    path: Element<'a, Message>,
+    refresh: Option<Message>,
+) -> Element<'a, Message> {
+    row![
+        tool(Icon::ChevronLeft, back),
+        tool(Icon::Chevron, forward),
+        tool(Icon::ChevronDown, up),
+        path,
+        tool(Icon::Refresh, refresh),
+    ]
+    .spacing(3)
+    .align_y(iced::Center)
+    .into()
+}
+
+fn action_row(items: [(&'static str, Option<Message>); 5]) -> Element<'static, Message> {
+    row(items
+        .into_iter()
+        .map(|(label, message)| compact_action(label, message)))
+    .align_y(iced::Center)
+    .spacing(4)
+    .width(Fill)
+    .wrap()
     .into()
 }
 
