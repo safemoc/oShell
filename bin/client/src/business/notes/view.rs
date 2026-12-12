@@ -156,14 +156,19 @@ fn list<'a>(notes: &'a Notes, visible: &[&'a Note], width: f32) -> Element<'a, M
             button(
                 row![
                     icon(Icon::Plus, style::ON_PRIMARY, 13),
-                    ui_text("新建").size(style::type_size(style::Type::Small))
+                    heading("新建")
+                        .size(style::type_size(style::Type::Body))
+                        .style(|_| iced::widget::text::Style {
+                            color: Some(style::ON_PRIMARY)
+                        })
                 ]
-                .spacing(3)
+                .spacing(4)
                 .align_y(iced::Center)
             )
-            .padding([6, if compact { 5 } else { 9 }])
-            .on_press(Message::New)
-            .style(style::primary),
+            .compact()
+            .padding([4, 8])
+            .style(style::primary)
+            .on_press(Message::New),
         ]
         .spacing(3)
         .align_y(iced::Center)

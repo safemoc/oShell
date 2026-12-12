@@ -10,3 +10,5 @@
 Linux 可单独验证从连接表单保存到实际查询及重开后加载历史的完整状态流：
 
 `root=$(mktemp -d /tmp/oshell-sql-test.XXXXXX); OSHELL_SQL_UI_TEST_ROOT="$root" XDG_DATA_HOME="$root/data" cargo test -p oshell-client create_connect_execute_and_reopen_history -- --ignored`
+
+- 对照 SQL 两个新建入口的紧凑高度，并点击检查表单正常打开。
