@@ -16,3 +16,5 @@ I/O。趋势在客户端按当前会话保留最多 150 个采样点，缺失断
 APT 语义参见 Debian [apt(8)](https://manpages.debian.org/stable/apt/apt.8.en.html) 和 [apt-cache(8)](https://manpages.debian.org/stable/apt/apt-cache.8.en.html)；变更系统的模板不含自动确认参数。
 
 - 监控抽屉共享桌面 16 ms 帧时钟，并使用与主机详情相同的弹簧响应（阻尼比 1）。绘制进度和采样开关分开处理。
+
+- 主键拖动超过阈值后显示插入位置，仅在标签栏内释放时改变顺序；低于阈值的是正常点击。中键走现有关闭消息。

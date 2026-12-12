@@ -2,6 +2,7 @@ mod completion;
 mod completion_catalog;
 mod monitor;
 mod paste_prompt;
+mod tab_strip;
 
 use std::time::Duration;
 
@@ -77,6 +78,7 @@ pub(crate) enum Message {
     OpenWorkspace,
     Open,
     Select(u64),
+    MoveTab { id: u64, before: Option<u64> },
     Close(u64),
     TerminalEvent(Event),
     InsertCompletion(u64, Option<String>),
@@ -385,6 +387,10 @@ impl Terminals {
                 }
             }
             Message::Select(id) => Navigation::Select(id),
+            Message::MoveTab { id, before } => {
+                tab_strip::move_tab(&mut self.sessions, id, before, |s| s.terminal.id);
+                Navigation::Stay
+            }
             Message::Close(id) => self.close_terminal(id, true, active, hosts),
             Message::SurfaceReady(id, size) => {
                 if active == Some(id)
@@ -987,12 +993,11 @@ impl Terminals {
             });
         // Keep the add button in the tab strip, so it remains after the last
         // tab even when the strip is wider than its viewport.
-        scrollable(items.push(terminal_icon_button(
-            Icon::Plus,
-            "新建终端",
-            Message::Open,
-            false,
-        )))
+        let ids = self.sessions.iter().map(|s| s.terminal.id).collect();
+        scrollable(tab_strip::view(
+            items.push(terminal_icon_button(Icon::Plus, "新建终端", Message::Open, false)),
+            ids,
+        ))
         .direction(scrollable::Direction::Horizontal(
             scrollable::Scrollbar::new().width(3).scroller_width(3),
         ))
