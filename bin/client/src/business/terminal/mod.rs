@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use iced::{
     Element, Fill, Size, Subscription, Task,
+    animation::Animation,
+    time::Instant,
     widget::{
         Space, button, column, container, pin, row, scrollable, sensor, stack, text::Wrapping,
         tooltip,
@@ -39,7 +41,8 @@ pub(crate) struct Terminals {
     sessions: Vec<Session>,
     next_id: u64,
     last_selected: Option<u64>,
-    monitor_visible: bool,
+    monitor_visibility: Animation<bool>,
+    monitor_frame: Instant,
     catalog: completion_catalog::Catalog,
     path_scan_started: bool,
     monitor: monitor::Monitor,
@@ -107,7 +110,8 @@ impl Terminals {
             sessions: Vec::new(),
             next_id: 1,
             last_selected: None,
-            monitor_visible: false,
+            monitor_visibility: style::sidebar_animation(),
+            monitor_frame: Instant::now(),
             catalog: completion_catalog::Catalog::default(),
             path_scan_started: false,
             monitor: monitor::Monitor::default(),
@@ -538,9 +542,15 @@ impl Terminals {
                 None => Navigation::Stay,
             },
             Message::ToggleMonitor => {
-                self.monitor_visible = !self.monitor_visible;
-                self.monitor.reset(active.filter(|_| self.monitor_visible));
-                return (Navigation::Stay, self.refresh_monitor(active));
+                let open = !self.monitor_visibility.value();
+                self.monitor_frame = Instant::now();
+                self.monitor_visibility.go_mut(open, self.monitor_frame);
+                if open {
+                    self.monitor.reset(active);
+                    return (Navigation::Stay, self.refresh_monitor(active));
+                }
+                // Stop sampling now; retain the last image through the closing slide.
+                Navigation::Stay
             }
             Message::SelectMonitorTab(tab) => {
                 self.monitor.select(tab);
@@ -550,14 +560,19 @@ impl Terminals {
                 self.monitor.sort = sort;
                 Navigation::Stay
             }
-            Message::RefreshMonitor => return (Navigation::Stay, self.refresh_monitor(active)),
+            Message::RefreshMonitor if self.monitor_visibility.value() => {
+                return (Navigation::Stay, self.refresh_monitor(active));
+            }
+            Message::RefreshMonitor => Navigation::Stay,
             Message::MonitorSample {
                 id,
                 request,
                 result,
             } => {
-                self.monitor.sync(active.filter(|_| self.monitor_visible));
-                self.monitor.receive(id, request, result);
+                if self.monitor_visibility.value() {
+                    self.monitor.sync(active);
+                    self.monitor.receive(id, request, result);
+                }
                 Navigation::Stay
             }
             Message::DismissTerminalError => {
@@ -792,8 +807,19 @@ impl Terminals {
         })
     }
 
+    pub(crate) fn monitor_animating(&self) -> bool {
+        self.monitor_visibility.is_animating(self.monitor_frame)
+    }
+
+    pub(crate) fn advance_monitor_animation(&mut self, at: Instant) {
+        self.monitor_frame = self.monitor_frame.max(at);
+        if !self.monitor_visibility.value() && !self.monitor_animating() {
+            self.monitor.sync(None);
+        }
+    }
+
     pub(crate) fn refresh_monitor(&mut self, active: Option<u64>) -> Task<Message> {
-        let active = active.filter(|_| self.monitor_visible && self.ssh_prompt.is_none());
+        let active = active.filter(|_| self.monitor_visibility.value() && self.ssh_prompt.is_none());
         self.monitor.sync(active);
         let Some(id) = active else {
             return Task::none();
@@ -832,7 +858,7 @@ impl Terminals {
                 iced::time::every(Duration::from_millis(200)).map(|_| Message::CheckConnections),
             );
         }
-        if self.monitor_visible && active.is_some() && self.ssh_prompt.is_none() {
+        if self.monitor_visibility.value() && active.is_some() && self.ssh_prompt.is_none() {
             subscriptions
                 .push(iced::time::every(Duration::from_secs(2)).map(|_| Message::RefreshMonitor));
         }
@@ -883,13 +909,25 @@ impl Terminals {
                 .into(),
             style::TERMINAL_CANVAS,
         );
+        let progress = self
+            .monitor_visibility
+            .interpolate(0.0_f32, 1.0, self.monitor_frame)
+            .clamp(0.0, 1.0);
         let mut workspace = row![terminal].height(Fill);
-        if self.monitor_visible {
+        if progress > 0.0 {
             let label = session
                 .ssh
                 .as_ref()
                 .map_or("本机", |_| session.title.as_str());
-            workspace = workspace.spacing(8).push(self.monitor.view(id, label));
+            // Like the host details drawer, reveal the fixed-width content
+            // from the right without relaying out the monitor cards.
+            let drawer = scrollable(self.monitor.view(id, label))
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::hidden(),
+                ))
+                .width(monitor::PANEL_WIDTH * progress)
+                .height(Fill);
+            workspace = workspace.spacing(8.0 * progress).push(drawer);
         }
         Some(
             column![]
@@ -905,13 +943,13 @@ impl Terminals {
                             ),
                             terminal_icon_button(
                                 Icon::Activity,
-                                if self.monitor_visible {
+                                if self.monitor_visibility.value() {
                                     "隐藏监控"
                                 } else {
                                     "显示监控"
                                 },
                                 Message::ToggleMonitor,
-                                self.monitor_visible,
+                                self.monitor_visibility.value(),
                             ),
                         ]
                         .align_y(iced::Center)

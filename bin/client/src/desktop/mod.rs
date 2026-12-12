@@ -280,6 +280,7 @@ impl Desktop {
             Message::AnimationFrame(at) => {
                 self.navigation_frame = self.navigation_frame.max(at);
                 self.hosts.advance_animations(at);
+                self.terminals.advance_monitor_animation(at);
             }
             Message::ToggleTheme => {
                 self.update_settings(settings::Message::Appearance(
@@ -475,6 +476,7 @@ impl Desktop {
         }
         if self.navigation.is_animating(self.navigation_frame)
             || (self.page == Page::Hosts && self.hosts.animations_running())
+            || (self.page.terminal().is_some() && self.terminals.monitor_animating())
         {
             subscriptions
                 .push(iced::time::every(Duration::from_millis(16)).map(Message::AnimationFrame));
