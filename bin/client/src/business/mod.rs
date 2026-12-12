@@ -9,5 +9,4 @@ pub(crate) mod search;
 pub(crate) mod settings;
 pub(crate) mod sql;
 pub(crate) mod sync;
-pub(crate) mod tasks;
 pub(crate) mod terminal;
