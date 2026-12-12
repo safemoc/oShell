@@ -13,6 +13,7 @@ use crate::style::{
 const PREVIEW: UiColor = UiColor::new(color!(0x1e1e21), color!(0xf2f4f8));
 const BLUE_BAR: UiColor = UiColor::new(color!(0x17263b), color!(0xe9f1ff));
 const ACTIVE: UiColor = style::ACCENT_SURFACE;
+const SIDEBAR_ICON_BLUE: UiColor = UiColor::new(color!(0x82b7ff), color!(0x285ca8));
 
 pub(super) fn render(state: &Commands) -> Element<'_, Message> {
     let narrow = state.width < 870.0;
@@ -38,7 +39,7 @@ fn sidebar(state: &Commands, narrow: bool) -> Element<'_, Message> {
             .count();
         let label = truncate(label, if narrow { 5 } else { 14 });
         let content = row![
-            icon(symbol, MUTED, 14),
+            icon(symbol, SIDEBAR_ICON_BLUE, 14),
             heading(label)
                 .size(style::type_size(style::Type::Body))
                 .width(Fill)
@@ -64,7 +65,7 @@ fn sidebar(state: &Commands, narrow: bool) -> Element<'_, Message> {
         row![
             caption("分组").size(style::type_size(style::Type::Small)),
             Space::new().width(Fill),
-            icon_button(Icon::Plus, "新建分组", Message::Group, MUTED)
+            icon_button(Icon::Plus, "新建分组", Message::Group, SIDEBAR_ICON_BLUE)
         ]
         .align_y(Center)
         .padding([0, 8])
