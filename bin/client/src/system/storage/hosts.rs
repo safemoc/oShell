@@ -692,6 +692,8 @@ mod tests {
                 jump_ids: &[],
                 tags: &[],
                 clear_password: false,
+                library_credential_id: None,
+                new_library_credential: None,
             },
             &endpoint,
             Some(Status::Offline),
