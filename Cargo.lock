@@ -3418,6 +3418,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "oShell"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "axum",
+ "base64 0.22.1",
+ "futures-util",
+ "iced",
+ "iced_runtime",
+ "iced_term",
+ "image",
+ "keyring",
+ "ksni",
+ "opaque-ke",
+ "reqwest",
+ "rusqlite",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2",
+ "shell-words",
+ "sqlx-core",
+ "sqlx-mysql",
+ "sqlx-postgres",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "toml 1.2.3+spec-1.1.0",
+ "tray-icon",
+ "unicode-script",
+ "uuid",
+ "windows-sys 0.61.2",
+ "winresource",
+ "zeroize",
+]
+
+[[package]]
 name = "objc"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3856,43 +3893,6 @@ checksum = "9aa2b01e1d916879f73a53d01d1d6cee68adbb31d6d9177a8cfce093cced1d50"
 dependencies = [
  "futures-core",
  "pin-project-lite",
-]
-
-[[package]]
-name = "oshell-client"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "axum",
- "base64 0.22.1",
- "futures-util",
- "iced",
- "iced_runtime",
- "iced_term",
- "image",
- "keyring",
- "ksni",
- "opaque-ke",
- "reqwest",
- "rusqlite",
- "rustix 1.1.6",
- "serde",
- "serde_json",
- "sha2",
- "shell-words",
- "sqlx-core",
- "sqlx-mysql",
- "sqlx-postgres",
- "subtle",
- "tempfile",
- "tokio",
- "toml 1.2.3+spec-1.1.0",
- "tray-icon",
- "unicode-script",
- "uuid",
- "windows-sys 0.61.2",
- "winresource",
- "zeroize",
 ]
 
 [[package]]

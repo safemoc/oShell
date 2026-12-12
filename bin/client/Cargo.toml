@@ -1,9 +1,5 @@
-[[bin]]
-name = "oShell"
-path = "src/main.rs"
-
 [package]
-name = "oshell-client"
+name = "oShell"
 version = "0.1.0"
 edition = "2024"
 authors = ["oShell contributors"]
