@@ -190,3 +190,97 @@ fn status_refresh_checks_all_saved_endpoints_and_discards_stale_results() -> Res
     );
     Ok(())
 }
+
+#[test]
+fn collections_follow_authenticated_sessions_and_favorite_actions() -> Result<()> {
+    use super::{Collection, ConnectionResult, Event, Group, Library, Message};
+
+    let mut store = Store::in_memory()?;
+    let mut draft = Draft::new(Group::ungrouped(), None);
+    for address in ["127.0.0.1", "127.0.0.2", "127.0.0.3", "127.0.0.4"] {
+        draft.address = address.into();
+        store.save(
+            draft.storage_update(),
+            &draft.endpoint().unwrap(),
+            None,
+            None,
+        )?;
+    }
+    let mut library = Library::with_store(Ok(store));
+    let ids: Vec<_> = library.inventory.hosts.iter().map(|host| host.id).collect();
+    let [first, second, test_only, never_attempted] = ids.try_into().unwrap();
+
+    // Both the application action and a separate SQLite read see the favorite.
+    library.update(Message(Event::ToggleFavorite(first)));
+    assert!(library.host(first).unwrap().favorite);
+    assert!(library.store.as_ref().unwrap().read()?.hosts[0].favorite);
+    library.update(Message(Event::SetHostSelected(first, true)));
+    library.update(Message(Event::SetHostSelected(second, true)));
+    library.update(Message(Event::ToggleCheckedFavorites));
+    assert!(library.host(first).unwrap().favorite);
+    assert!(library.host(second).unwrap().favorite);
+    library.update(Message(Event::SelectCollection(Collection::Favorites)));
+    library.update(Message(Event::SetHostSelected(first, true)));
+    library.update(Message(Event::SetHostSelected(second, true)));
+    library.update(Message(Event::ToggleCheckedFavorites));
+    assert!(!library.inventory.hosts.iter().any(|host| host.favorite));
+    assert!(library.checked_hosts.is_empty());
+
+    let login = library.mcp_connect(first).unwrap();
+    library.record(&login, ConnectionResult::Connected);
+    let login = library.mcp_connect(second).unwrap();
+    library.record(&login, ConnectionResult::Connected);
+    let failed = library.mcp_connect(first).unwrap();
+    library.record(&failed, ConnectionResult::Failed("fixture".into()));
+    let cancelled = library.mcp_connect(first).unwrap();
+    library.record(&cancelled, ConnectionResult::Cancelled);
+    assert!(Collection::Offline.includes(library.host(first).unwrap()));
+    assert!(!Collection::Offline.includes(library.host(never_attempted).unwrap()));
+
+    // A superseded login cannot overwrite a newer result or move to the top.
+    let stale = library.mcp_connect(first).unwrap();
+    let cancelled = library.mcp_connect(first).unwrap();
+    library.record(&cancelled, ConnectionResult::Cancelled);
+    library.record(&stale, ConnectionResult::Connected);
+    assert!(Collection::Offline.includes(library.host(first).unwrap()));
+
+    let mut connection_test = library.mcp_connect(test_only).unwrap();
+    connection_test.test = true;
+    library.record(&connection_test, ConnectionResult::Connected);
+    let probes = library.store.as_ref().unwrap().start_status_refresh()?;
+    let probe = probes.iter().find(|probe| probe.id == test_only).unwrap();
+    library.update(Message(Event::HostStatusesRefreshed(vec![(
+        test_only,
+        probe.attempt,
+        Status::Online,
+    )])));
+
+    let mut recent = library
+        .inventory
+        .hosts
+        .iter()
+        .filter(|host| Collection::Recent.includes(host))
+        .collect::<Vec<_>>();
+    Collection::Recent.order(&mut recent);
+    assert_eq!(
+        recent.iter().map(|host| host.id).collect::<Vec<_>>(),
+        [second, first]
+    );
+    assert!(!Collection::Recent.includes(library.host(test_only).unwrap()));
+
+    let relogin = library.mcp_connect(first).unwrap();
+    library.record(&relogin, ConnectionResult::Connected);
+    let mut recent = library
+        .inventory
+        .hosts
+        .iter()
+        .filter(|host| Collection::Recent.includes(host))
+        .collect::<Vec<_>>();
+    Collection::Recent.order(&mut recent);
+    assert_eq!(
+        recent.iter().map(|host| host.id).collect::<Vec<_>>(),
+        [first, second]
+    );
+    assert!(!Collection::Offline.includes(library.host(first).unwrap()));
+    Ok(())
+}

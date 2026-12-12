@@ -31,6 +31,8 @@ pub(crate) struct Host {
     pub(crate) jump_ids: Vec<i64>,
     pub(crate) tags: Vec<String>,
     pub(crate) status: Status,
+    pub(crate) favorite: bool,
+    pub(crate) last_used_order: Option<i64>,
     pub(crate) credential_id: Option<String>,
 }
 
@@ -124,7 +126,9 @@ impl Store {
                 key_path TEXT NOT NULL,
                 status INTEGER NOT NULL DEFAULT 0 CHECK(status BETWEEN 0 AND 2),
                 attempt INTEGER NOT NULL DEFAULT 0,
-                credential_id TEXT
+                credential_id TEXT,
+                favorite INTEGER NOT NULL DEFAULT 0 CHECK(favorite IN (0, 1)),
+                last_used_order INTEGER
             );
             CREATE TABLE IF NOT EXISTS host_tags (
                 host_id INTEGER NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
@@ -162,6 +166,16 @@ impl Store {
                 "hosts",
                 "credential_id",
                 "ALTER TABLE hosts ADD COLUMN credential_id TEXT",
+            ),
+            (
+                "hosts",
+                "favorite",
+                "ALTER TABLE hosts ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0 CHECK(favorite IN (0, 1))",
+            ),
+            (
+                "hosts",
+                "last_used_order",
+                "ALTER TABLE hosts ADD COLUMN last_used_order INTEGER",
             ),
         ] {
             let exists: bool = transaction.query_row(
@@ -206,7 +220,8 @@ impl Store {
         let mut hosts: Vec<Host> = tx
             .prepare(
                 "SELECT h.id, h.name, h.address, h.port, h.username, g.id, g.name, h.notes, h.auth,
-                    h.key_path, h.status, h.credential_id, g.parent_id, g.color FROM hosts h LEFT JOIN host_groups g ON h.group_id = g.id
+                    h.key_path, h.status, h.credential_id, g.parent_id, g.color, h.favorite, h.last_used_order
+             FROM hosts h LEFT JOIN host_groups g ON h.group_id = g.id
              ORDER BY h.name COLLATE NOCASE, h.id",
             )?
             .query_map([], |row| {
@@ -235,6 +250,8 @@ impl Store {
                     },
                     status: Status::from_db(row.get(10)?),
                     credential_id: row.get(11)?,
+                    favorite: row.get(14)?,
+                    last_used_order: row.get(15)?,
                 })
             })?
             .collect::<Result<_>>()?;
@@ -330,6 +347,19 @@ impl Store {
         tx.commit()
     }
 
+    pub(crate) fn set_favorite(&mut self, ids: &[i64], favorite: bool) -> Result<()> {
+        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut update = tx.prepare("UPDATE hosts SET favorite=?1 WHERE id=?2")?;
+            for id in ids {
+                if update.execute(params![favorite, id])? == 0 {
+                    return Err(rusqlite::Error::QueryReturnedNoRows);
+                }
+            }
+        }
+        tx.commit()
+    }
+
     pub(crate) fn save(
         &mut self,
         draft: HostUpdate<'_>,
@@ -378,6 +408,8 @@ impl Store {
                          notes=?6, auth=?7, key_path=?8, credential_id=?10,
                          status=CASE WHEN address=?2 AND port=?3 AND username=?4 AND auth=?7 AND key_path=?8 AND credential_id IS ?10
                                      THEN status ELSE ?9 END,
+                         last_used_order=CASE WHEN address=?2 AND port=?3 AND username=?4 AND auth=?7 AND key_path=?8 AND credential_id IS ?10
+                                              THEN last_used_order ELSE NULL END,
                          attempt=CASE WHEN address=?2 AND port=?3 AND username=?4 AND auth=?7 AND key_path=?8 AND credential_id IS ?10
                                       THEN attempt ELSE attempt+1 END
                      WHERE id=?11 RETURNING id",
@@ -408,12 +440,12 @@ impl Store {
                 )?;
             }
             tx.execute(
-                "UPDATE hosts SET status=?1, attempt=attempt+1 WHERE id=?2",
+                "UPDATE hosts SET status=?1, last_used_order=NULL, attempt=attempt+1 WHERE id=?2",
                 params![status, id],
             )?;
         }
         if !same_endpoint || old_jumps != draft.jump_ids {
-            tx.execute("UPDATE hosts SET status=0, attempt=attempt+1 WHERE id IN (SELECT host_id FROM host_jumps WHERE jump_id=?1)", [id])?;
+            tx.execute("UPDATE hosts SET status=0, last_used_order=NULL, attempt=attempt+1 WHERE id IN (SELECT host_id FROM host_jumps WHERE jump_id=?1)", [id])?;
         }
         for tag in draft.tags {
             attach_host_tag(&tx, id, tag)?;
@@ -447,6 +479,17 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
+    }
+
+    pub(crate) fn record_ssh_login(&self, id: i64, attempt: i64) -> Result<()> {
+        // A durable order gives deterministic recency even for logins in the same clock tick.
+        self.0.execute(
+            "UPDATE hosts SET status=?1,
+                 last_used_order=(SELECT COALESCE(MAX(last_used_order), 0) + 1 FROM hosts)
+             WHERE id=?2 AND attempt=?3",
+            params![Status::Online as i64, id, attempt],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn record_attempt(&self, id: i64, attempt: i64, status: Status) -> Result<()> {
@@ -553,6 +596,64 @@ mod tests {
                 .execute("DELETE FROM hosts WHERE id=?1", [first])
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn host_collections_migrate_and_persist_in_a_legacy_database() -> rusqlite::Result<()> {
+        use super::{Auth, Endpoint, HostUpdate, Status};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("hosts.sqlite3");
+        let mut legacy = Store::initialize(Connection::open(&path)?)?;
+        let endpoint = Endpoint {
+            address: "127.0.0.1".into(),
+            port: 22,
+            user: "tester".into(),
+            auth: Auth::Default,
+            key_path: String::new(),
+        };
+        legacy.save(
+            HostUpdate {
+                id: None,
+                name: "旧服务器",
+                group_id: None,
+                notes: "旧备注",
+                jump_ids: &[],
+                tags: &[],
+                clear_password: false,
+            },
+            &endpoint,
+            Some(Status::Offline),
+            None,
+        )?;
+        legacy.0.execute_batch(
+            "ALTER TABLE hosts DROP COLUMN favorite;
+             ALTER TABLE hosts DROP COLUMN last_used_order;",
+        )?;
+        drop(legacy);
+
+        let mut store = Store::initialize(Connection::open(&path)?)?;
+        let host = store.read()?.hosts.remove(0);
+        assert_eq!(host.notes, "旧备注");
+        assert_eq!(host.status, Status::Offline);
+        assert!(!host.favorite);
+        assert_eq!(host.last_used_order, None);
+        assert!(store.set_favorite(&[host.id, -1], true).is_err());
+        assert!(!store.read()?.hosts[0].favorite);
+        store.set_favorite(&[host.id], true)?;
+        let attempt = store.start_attempt(host.id, &host.endpoint, None)?.unwrap();
+        store.record_ssh_login(host.id, attempt)?;
+        drop(store);
+
+        let mut store = Store::initialize(Connection::open(&path)?)?;
+        let persisted = store.read()?.hosts.remove(0);
+        assert!(persisted.favorite);
+        assert_eq!(persisted.last_used_order, Some(1));
+        assert_eq!(persisted.status, Status::Online);
+        store.set_favorite(&[host.id], false)?;
+        assert!(!store.read()?.hosts[0].favorite);
+        assert_eq!(store.read()?.hosts[0].last_used_order, Some(1));
         Ok(())
     }
 
