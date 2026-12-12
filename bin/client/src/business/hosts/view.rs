@@ -36,6 +36,7 @@ const HEADER_TOP: u32 = 24;
 const ACTION_TOP: u32 = 6;
 const ACTION_HEIGHT: u32 = 38;
 const HOST_SELECTION: Color = color!(0x24588d);
+const FAVORITE_BLUE: UiColor = UiColor::new(color!(0x82b7ff), color!(0x285ca8));
 const CHECKBOX_SIZE: u32 = 16;
 const CONTEXT_MENU_WIDTH: u32 = 224;
 const CONTEXT_MENU_MAX_HEIGHT: u32 = 350;
@@ -1260,7 +1261,7 @@ fn host_selection_bar(
     for (glyph, label, color, action) in [
         (Icon::Terminal, "连接", TEXT, Event::Noop),
         (
-            Icon::Star,
+            favorite_icon(all_favorite),
             favorite_action(all_favorite),
             TEXT,
             Event::ToggleCheckedFavorites,
@@ -1320,10 +1321,10 @@ fn host_card(host: &Host, active: bool, checked: bool) -> View<'_> {
                     .style(|theme| surface(theme, FIELD, 9)),
                 Space::new().width(Fill),
                 control_icon(
-                    Icon::Star,
+                    favorite_icon(host.favorite),
                     favorite_action(host.favorite),
                     Event::ToggleFavorite(id),
-                    host.favorite,
+                    false,
                 ),
                 control_icon(Icon::Sliders, "编辑主机", Event::OpenHost(Some(id)), false),
                 Space::new().width(CHECKBOX_SIZE),
@@ -1532,6 +1533,10 @@ fn host_detail_actions(id: i64, position: Point, can_probe: bool) -> View<'stati
     )
 }
 
+fn favorite_icon(favorite: bool) -> Icon {
+    if favorite { Icon::StarFilled } else { Icon::Star }
+}
+
 fn favorite_action(favorite: bool) -> &'static str {
     if favorite { "取消收藏" } else { "收藏主机" }
 }
@@ -1544,7 +1549,7 @@ fn host_context_menu(id: i64, favorite: bool, width: f32, height: f32) -> View<'
         (Icon::Info, "查看详情", "", Event::OpenHostDetails(id)),
         (Icon::Pencil, "编辑", "E", Event::OpenHost(Some(id))),
         (
-            Icon::Star,
+            favorite_icon(favorite),
             favorite_action(favorite),
             "F",
             Event::ToggleFavorite(id),
@@ -1617,7 +1622,6 @@ fn host_actions_menu(can_refresh: bool) -> View<'static> {
             can_refresh.then_some(Event::RefreshHostStatus),
         ),
         (Icon::Cloud, "云同步设置", Some(Event::OpenSyncSettings)),
-        (Icon::Shield, "开启隐私模式", Some(Event::Noop)),
         (
             Icon::Tag,
             "管理分组与标签",
@@ -1653,7 +1657,14 @@ fn control_icon(glyph: Icon, label: &'static str, action: Event, active: bool) -
 }
 
 fn icon_button(glyph: Icon, action: Event, active: bool) -> button::Button<'static, Message> {
-    button(icon(glyph, if active { TEXT } else { MUTED }, 15))
+    let tint = if matches!(glyph, Icon::StarFilled) {
+        FAVORITE_BLUE
+    } else if active {
+        TEXT
+    } else {
+        MUTED
+    };
+    button(icon(glyph, tint, 15))
         .padding([5, 7])
         .style(if active { selected } else { quiet })
         .on_press(Message(action))

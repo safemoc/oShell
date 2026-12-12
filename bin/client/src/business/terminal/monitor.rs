@@ -1,11 +1,11 @@
 use std::{
     collections::{HashMap, VecDeque},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use iced::{
     Element, Fill, Point, Rectangle, Renderer, Task, Theme, mouse,
-    widget::{button, canvas, column, container, progress_bar, row, scrollable, text::Wrapping},
+    widget::{button, canvas, column, container, progress_bar, row, scrollable, text::Wrapping, tooltip},
 };
 
 use super::Message;
@@ -18,7 +18,8 @@ use crate::{
 };
 
 pub(super) const PANEL_WIDTH: f32 = 304.0;
-const HISTORY_POINTS: usize = 150;
+pub(super) const SAMPLE_INTERVAL: Duration = Duration::from_secs(3);
+const HISTORY_POINTS: usize = (5 * 60 / SAMPLE_INTERVAL.as_secs()) as usize;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Tab {
@@ -46,6 +47,7 @@ pub(super) struct Monitor {
     request: u64,
     active: Option<u64>,
     waiting: bool,
+    discard_inflight: bool,
     snapshot: Option<(Sample, Instant)>,
     cpu: Option<f32>,
     cpu_parts: Option<[f32; 3]>,
@@ -60,6 +62,7 @@ pub(super) struct Monitor {
 
 impl Monitor {
     pub(super) fn reset(&mut self, active: Option<u64>) {
+        self.discard_pending();
         self.active = active;
         self.snapshot = None;
         self.cpu = None;
@@ -69,6 +72,10 @@ impl Monitor {
         self.process_cpu.clear();
         self.error = None;
         self.history.clear();
+    }
+
+    pub(super) fn discard_pending(&mut self) {
+        self.discard_inflight |= self.waiting;
     }
 
     pub(super) fn select(&mut self, tab: Tab) {
@@ -126,7 +133,7 @@ impl Monitor {
             return;
         }
         self.waiting = false;
-        if self.active != Some(id) {
+        if std::mem::take(&mut self.discard_inflight) || self.active != Some(id) {
             return;
         }
         match result {
@@ -217,14 +224,14 @@ impl Monitor {
         };
         let header = row![
             caption("系统监控").width(Fill),
-            button(icon(Icon::Refresh, MUTED, 15))
-                .style(quiet)
-                .padding([4, 6])
-                .on_press_maybe((!self.waiting).then_some(Message::RefreshMonitor)),
-            button(icon(Icon::Close, MUTED, 15))
-                .style(quiet)
-                .padding([4, 6])
-                .on_press(Message::ToggleMonitor),
+            tooltip(
+                button(icon(Icon::Refresh, MUTED, 15))
+                    .style(quiet)
+                    .padding([4, 6])
+                    .on_press(Message::ResetMonitorHistory),
+                container(caption("清空采样记录")).padding(5),
+                tooltip::Position::Bottom,
+            ),
         ]
         .align_y(iced::Center)
         .spacing(4);
@@ -350,7 +357,6 @@ impl Monitor {
                 .direction(scrollable::Direction::Vertical(
                     scrollable::Scrollbar::new().width(3).scroller_width(3)
                 )),
-            caption("每 2 秒采样 · 仅当前终端"),
         ]
         .spacing(9);
         container(panel::continuous(
@@ -846,6 +852,38 @@ mod tests {
             }),
         );
         assert!(model.snapshot.is_none());
+    }
+
+    #[test]
+    fn reset_clears_history_and_discards_the_inflight_baseline() {
+        let mut monitor = Monitor {
+            active: Some(1),
+            request: 7,
+            ..Monitor::default()
+        };
+        monitor.select(Tab::Network);
+        let sample = || Ok(Sample {
+            cpu: Some(Cpu::Percent(42.0)),
+            ..Sample::default()
+        });
+        monitor.receive(1, 7, sample());
+        assert_eq!(monitor.history.len(), 1);
+        monitor.waiting = true;
+        monitor.reset(Some(1));
+        assert!(monitor.snapshot.is_none());
+        assert!(monitor.history.is_empty());
+        assert_eq!(monitor.tab, Tab::Network);
+        assert!(monitor.waiting);
+
+        monitor.receive(1, 7, sample());
+        assert!(!monitor.waiting);
+        assert!(monitor.snapshot.is_none());
+        assert!(monitor.history.is_empty());
+
+        monitor.request = 8;
+        monitor.receive(1, 8, sample());
+        assert_eq!(monitor.history.len(), 1);
+        assert_eq!(monitor.cpu, Some(42.0));
     }
 
     #[test]

@@ -18,7 +18,7 @@ pub(super) fn render(ws: &Workspace) -> View<'_> {
         heading("连接")
             .size(style::type_size(style::Type::Section))
             .width(Fill),
-        action("新建连接", Message::New, ws.busy.is_none(), true),
+        new_connection(ws.busy.is_none()),
     ]
     .align_y(Center);
     let mut hosts = column![].spacing(6);
@@ -85,7 +85,7 @@ pub(super) fn render(ws: &Workspace) -> View<'_> {
                     icon(Icon::Database, MUTED, 37),
                     heading("还没有数据库连接").size(style::type_size(style::Type::Section)),
                     caption("新增一个 PostgreSQL、MySQL 或 SQLite 连接开始使用。"),
-                    action("新建连接", Message::New, ws.busy.is_none(), true),
+                    new_connection(ws.busy.is_none()),
                 ]
                 .align_x(Center)
                 .spacing(10),
@@ -413,6 +413,22 @@ fn field<'a>(label: &'static str, value: &str, kind: Field) -> View<'a> {
     ]
     .spacing(3)
     .width(Fill)
+    .into()
+}
+
+fn new_connection(enabled: bool) -> View<'static> {
+    let font_size = style::type_size(style::Type::Body);
+    let line_box = (font_size * crate::config::typography().line_height).ceil().max(16.0);
+    button(
+        heading("新建连接")
+            .size(font_size)
+            .height(line_box)
+            .align_y(Center),
+    )
+    .compact()
+    .padding([4, 8])
+    .style(primary)
+    .on_press_maybe(enabled.then_some(Message::New))
     .into()
 }
 

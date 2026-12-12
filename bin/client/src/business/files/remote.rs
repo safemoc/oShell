@@ -1,11 +1,14 @@
 use super::{
-    ACCENT, Element, Files, Fill, GOLD, HostChoice, Icon, Kind, MUTED, Message, PANEL, Path,
-    PathBuf, RED, ROWS, Space, Task, Wrapping, action, caption, container, heading, host_picker,
-    icon, modified, mouse_area, pane_card, readable_size, rule, scrollable, style, surface,
-    table_header, thin_rule, tool, ui_input, ui_text,
+    ACCENT, Element, Files, Fill, GOLD, HostChoice, Icon, Kind, LocalAction, MUTED, Message, Move,
+    PANEL, Path, PathBuf, RED, ROWS, Space, Task, Wrapping, action_row, caption, compact_action,
+    container, file_action_prompt, heading, host_picker, icon, modified, mouse_area,
+    navigation_row, pane_card, pane_heading, readable_size, rule, scrollable, style, surface,
+    table_header, thin_rule, ui_input, ui_text,
 };
+use crate::system::ssh::Endpoint;
 use crate::system::transfer::sftp::{self, Directory, Entry as RemoteEntry, Target};
 use iced::widget::{column, row};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Direction {
@@ -18,6 +21,14 @@ pub(super) struct Pane {
     pub(super) target: Option<Target>,
     pub(super) path_input: String,
     directory: Option<Directory>,
+    home: Option<String>,
+    back: Vec<String>,
+    forward: Vec<String>,
+    pub(super) action: Option<LocalAction>,
+    editing: bool,
+    testing: bool,
+    test_nonce: u64,
+    test_notice: Option<Result<String, String>>,
     pub(super) selected: Option<String>,
     error: Option<String>,
     notice: Option<String>,
@@ -34,6 +45,53 @@ impl Files {
     pub(crate) fn remote_progress(&self) -> bool {
         self.sftp.pending.is_some() || self.sftp.target.is_some()
     }
+    pub(crate) fn test_remote(&mut self, endpoint: Option<(Endpoint, bool)>) -> Task<Message> {
+        if self.sftp.testing
+            || self.sftp.pending.is_some()
+            || self.sftp.transferring
+            || self.sftp.editing
+        {
+            return Task::none();
+        }
+        self.sftp.test_notice = None;
+        let target = self.sftp.target.clone();
+        if target.is_none() && endpoint.is_none() {
+            self.sftp.test_notice = Some(Err("主机不存在或跳板配置无效。".into()));
+            return Task::none();
+        }
+        if target.is_none() && endpoint.as_ref().is_some_and(|(_, has_jumps)| *has_jumps) {
+            self.sftp.test_notice =
+                Some(Err("该主机使用跳板，请先连接，再测试 SFTP 通道。".into()));
+            return Task::none();
+        }
+        self.sftp.testing = true;
+        self.sftp.test_nonce = self.sftp.test_nonce.wrapping_add(1);
+        let nonce = self.sftp.test_nonce;
+        Task::perform(
+            async move {
+                if let Some(target) = target {
+                    sftp::check(target)
+                        .await
+                        .map(|_| "SFTP 通道可用。".into())
+                        .map_err(|error| format!("SFTP 测试失败：{error}"))
+                } else if let Some((endpoint, _)) = endpoint {
+                    match tokio::time::timeout(
+                        Duration::from_secs(3),
+                        tokio::net::TcpStream::connect((endpoint.address.as_str(), endpoint.port)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => Ok("SSH 端口可达，尚未验证登录。".into()),
+                        _ => Err("SSH 端口不可达。".into()),
+                    }
+                } else {
+                    Err("未选择主机。".into())
+                }
+            },
+            move |result| Message::RemoteTestDone(nonce, result),
+        )
+    }
+
     pub(crate) fn remote_session(&self) -> Option<u64> {
         self.sftp.pending
     }
@@ -49,7 +107,7 @@ impl Files {
     pub(crate) fn attach_remote(&mut self, target: Target) -> Task<Message> {
         self.sftp.reset();
         self.sftp.target = Some(target);
-        self.sftp.load(".".into())
+        self.sftp.load(".".into(), Move::Refresh)
     }
     pub(crate) fn check_remote(&mut self, target: Option<Target>, alive: bool) -> Task<Message> {
         if let Some(old) = &self.sftp.target {
@@ -79,77 +137,104 @@ impl Files {
     ) -> Element<'_, Message> {
         let has_host = hosts.iter().any(|h| Some(h.id) == self.remote);
         let connected = self.sftp.target.is_some();
-        let busy = self.sftp.transferring || self.sftp.pending.is_some();
+        let busy = self.sftp.transferring || self.sftp.editing || self.sftp.pending.is_some();
         let choice = if busy {
             let label = hosts
                 .iter()
                 .find(|h| Some(h.id) == self.remote)
                 .map_or_else(|| "SSH 主机".into(), |host| host.name.clone());
-            container(caption(label))
-                .padding([8, 11])
+            container(caption(label).wrapping(Wrapping::None))
+                .padding([6, 8])
                 .width(Fill)
+                .clip(true)
                 .style(|theme| surface(theme, PANEL, 8))
                 .into()
         } else {
             host_picker(hosts, self.remote)
         };
-        let controls = if self.sftp.pending.is_some() {
-            action("连接中…", None)
+        let connect = if self.sftp.pending.is_some() {
+            compact_action("连接中", None)
         } else if connected {
-            action("关闭文件视图", (!busy).then_some(Message::Disconnect))
+            compact_action("断开", (!busy).then_some(Message::Disconnect))
         } else {
-            action("连接", (has_host && cfg!(unix)).then_some(Message::Connect))
+            compact_action(
+                "连接",
+                (has_host && cfg!(unix) && !self.sftp.testing).then_some(Message::Connect),
+            )
         };
-        let title = row![
-            icon(Icon::Server, ACCENT, 15),
-            heading("远程"),
-            Space::new().width(Fill),
-            controls
-        ]
-        .align_y(iced::Center)
-        .spacing(5);
-        let mut pane = column![title, choice].width(Fill).height(Fill).spacing(7);
-        if connected {
-            let enabled = self.sftp.can_browse();
-            let mut path = ui_input("远程路径", &self.sftp.path_input)
-                .padding([4, 6])
-                .width(Fill)
-                .style(style::input);
-            if enabled {
-                path = path
-                    .on_input(Message::RemotePath)
-                    .on_submit(Message::RemoteSubmit);
-            }
-            pane = pane
-                .push(
-                    row![
-                        tool(Icon::ChevronDown, enabled.then_some(Message::RemoteUp)),
-                        path,
-                        tool(Icon::Refresh, enabled.then_some(Message::RemoteRefresh))
-                    ]
-                    .spacing(4)
-                    .align_y(iced::Center),
-                )
-                .push(
-                    row![
-                        action(
-                            "下载",
-                            (self.sftp.selected_file().is_some()
-                                && self.sftp.can_transfer()
-                                && self.listing.is_some()
-                                && !self.loading)
-                                .then_some(Message::Download)
-                        ),
-                        caption(if self.sftp.transferring {
-                            "正在传输…"
-                        } else {
-                            "下载到左侧目录 · 不覆盖同名文件"
-                        })
-                        .size(style::type_size(style::Type::Small)),
-                    ]
-                    .spacing(5)
-                    .align_y(iced::Center),
-                );
+        let test = compact_action(
+            if self.sftp.testing {
+                "测试中"
+            } else {
+                "测试"
+            },
+            (has_host && cfg!(unix) && !busy && !self.sftp.testing).then_some(Message::Test),
+        );
+        let header_wide = self.width >= 900.0;
+        let controls = if header_wide {
+            row![Space::new().width(Fill)]
+        } else {
+            row![]
+        };
+        let controls = controls
+            .push(container(choice).width(if header_wide {
+                iced::Length::Fixed(244.0)
+            } else {
+                Fill
+            }))
+            .push(test)
+            .push(connect)
+            .width(Fill)
+            .align_y(iced::Center)
+            .spacing(4);
+        let title = row![icon(Icon::Server, ACCENT, 15), heading("远程")]
+            .align_y(iced::Center)
+            .spacing(6);
+        let enabled = self.sftp.can_browse();
+        let mut path = ui_input("路径", &self.sftp.path_input)
+            .padding([4, 6])
+            .width(Fill)
+            .style(style::input);
+        if enabled {
+            path = path
+                .on_input(Message::RemotePath)
+                .on_submit(Message::RemoteSubmit);
+        }
+        let nav = navigation_row(
+            (enabled && !self.sftp.back.is_empty()).then_some(Message::RemoteBack),
+            (enabled && !self.sftp.forward.is_empty()).then_some(Message::RemoteForward),
+            (enabled && self.sftp.current() != "/").then_some(Message::RemoteUp),
+            path.into(),
+            enabled.then_some(Message::RemoteRefresh),
+        );
+        let editable = self.sftp.editable().is_some();
+        let actions = action_row([
+            (
+                "下载",
+                (self.sftp.selected_file().is_some()
+                    && self.sftp.can_transfer()
+                    && self.listing.is_some()
+                    && !self.loading
+                    && !self.editing_local)
+                    .then_some(Message::Download),
+            ),
+            (
+                "主目录",
+                (enabled && self.sftp.home.is_some()).then_some(Message::RemoteHome),
+            ),
+            ("重命名", editable.then_some(Message::RemoteOpenRename)),
+            ("删除", editable.then_some(Message::RemoteOpenDelete)),
+            (
+                "取消选择",
+                self.sftp.selected.is_some().then_some(Message::RemoteClear),
+            ),
+        ]);
+        let mut pane = column![pane_heading(title.into(), controls.into()), nav, actions]
+            .width(Fill)
+            .height(Fill)
+            .spacing(7);
+        if let Some((action, entry)) = self.sftp.action.as_ref().zip(self.sftp.editable()) {
+            pane = pane.push(file_action_prompt(action, &entry.name, true));
         }
         if let Some(error) = &self.sftp.error {
             pane = pane.push(caption(error).style(RED.text_style()));
@@ -182,7 +267,7 @@ impl Files {
             pane = pane
                 .push(table_header(wide))
                 .push(scrollable(entries).height(Fill).width(Fill))
-                .push(caption(count));
+                .push(test_footer(count, self.sftp.test_notice.as_ref()));
         } else {
             let hint = if !cfg!(unix) {
                 "当前系统尚不支持复用 OpenSSH 通道。"
@@ -191,14 +276,11 @@ impl Files {
             } else {
                 "选择主机后连接。认证与主机指纹验证与终端共享。"
             };
-            let empty = column![
-                icon(Icon::Server, MUTED, 25),
-                heading("SFTP 文件浏览"),
-                caption(hint)
-            ]
-            .align_x(iced::Center)
-            .spacing(8);
-            pane = pane.push(container(empty).center_x(Fill).center_y(Fill).padding(8));
+            let empty = column![container(caption(hint)).padding(12)].width(Fill);
+            pane = pane
+                .push(table_header(wide))
+                .push(scrollable(empty).height(Fill).width(Fill))
+                .push(test_footer("0 项".into(), self.sftp.test_notice.as_ref()));
         }
         pane_card(pane, narrow)
     }
@@ -254,17 +336,40 @@ impl Files {
     }
 }
 
+fn test_footer(count: String, notice: Option<&Result<String, String>>) -> Element<'_, Message> {
+    let Some(notice) = notice else {
+        return caption(count).into();
+    };
+    row![
+        caption(count),
+        caption("·"),
+        match notice {
+            Ok(note) => caption(note),
+            Err(error) => caption(error).style(RED.text_style()),
+        },
+    ]
+    .spacing(5)
+    .align_y(iced::Center)
+    .into()
+}
+
 impl Pane {
+    pub(super) fn busy(&self) -> bool {
+        self.transferring || self.editing
+    }
+
     pub(super) fn reset(&mut self) {
         let nonce = self.nonce.wrapping_add(1);
+        let test_nonce = self.test_nonce.wrapping_add(1);
         *self = Self {
             nonce,
+            test_nonce,
             ..Self::default()
         };
     }
 
     fn can_browse(&self) -> bool {
-        self.target.is_some() && !self.transferring && !self.loading
+        self.target.is_some() && !self.transferring && !self.loading && !self.editing
     }
     pub(super) fn can_transfer(&self) -> bool {
         self.can_browse() && self.directory.is_some()
@@ -276,51 +381,198 @@ impl Pane {
             .map_or(".".into(), |dir| dir.path.clone())
     }
     pub(super) fn resolve(&self, entered: &str) -> String {
+        let entered = entered.trim();
         if entered.starts_with('/') {
             entered.into()
+        } else if let Some(home) = self.home.as_ref().filter(|_| entered == "~") {
+            home.clone()
+        } else if let Some((home, rest)) = self.home.as_ref().zip(entered.strip_prefix("~/")) {
+            format!("{}/{}", home.trim_end_matches('/'), rest)
         } else {
             format!("{}/{}", self.current().trim_end_matches('/'), entered)
         }
     }
     pub(super) fn up(&mut self) -> Task<Message> {
         let current = self.current();
+        if current == "/" {
+            return Task::none();
+        }
         let Some((parent, _)) = current.rsplit_once('/') else {
             return Task::none();
         };
-        self.load(if parent.is_empty() {
-            "/".into()
-        } else {
-            parent.into()
-        })
+        self.load(
+            if parent.is_empty() {
+                "/".into()
+            } else {
+                parent.into()
+            },
+            Move::New,
+        )
     }
-    pub(super) fn load(&mut self, path: String) -> Task<Message> {
+    pub(super) fn back(&mut self) -> Task<Message> {
+        self.back
+            .last()
+            .cloned()
+            .map_or_else(Task::none, |path| self.load(path, Move::Back))
+    }
+    pub(super) fn forward(&mut self) -> Task<Message> {
+        self.forward
+            .last()
+            .cloned()
+            .map_or_else(Task::none, |path| self.load(path, Move::Forward))
+    }
+    pub(super) fn home(&mut self) -> Task<Message> {
+        self.home
+            .clone()
+            .map_or_else(Task::none, |path| self.load(path, Move::New))
+    }
+    pub(super) fn load(&mut self, path: String, direction: Move) -> Task<Message> {
         let Some(target) = self.target.clone().filter(|_| self.can_browse()) else {
             return Task::none();
         };
         self.nonce = self.nonce.wrapping_add(1);
         let nonce = self.nonce;
+        self.action = None;
         self.loading = true;
         self.error = None;
         Task::perform(
             async move { sftp::list(target, path).await.map_err(|e| e.to_string()) },
-            move |result| Message::RemoteLoaded(nonce, result),
+            move |result| Message::RemoteLoaded(nonce, direction, result),
         )
     }
-    pub(super) fn loaded(&mut self, nonce: u64, result: Result<Directory, String>) {
+    pub(super) fn loaded(
+        &mut self,
+        nonce: u64,
+        direction: Move,
+        result: Result<Directory, String>,
+    ) {
         if nonce != self.nonce {
             return;
         }
         self.loading = false;
         match result {
             Ok(dir) => {
+                if let Some(previous) = self
+                    .directory
+                    .as_ref()
+                    .map(|d| &d.path)
+                    .filter(|p| **p != dir.path)
+                {
+                    match direction {
+                        Move::New => {
+                            self.back.push(previous.clone());
+                            self.forward.clear();
+                        }
+                        Move::Back => {
+                            self.back.pop();
+                            self.forward.push(previous.clone());
+                        }
+                        Move::Forward => {
+                            self.forward.pop();
+                            self.back.push(previous.clone());
+                        }
+                        Move::Refresh => {}
+                    }
+                }
+                self.home.get_or_insert_with(|| dir.path.clone());
                 self.path_input.clone_from(&dir.path);
-                self.selected = None;
+                self.clear_selection();
                 self.directory = Some(dir);
             }
             Err(error) => {
                 self.error = Some(format!("无法浏览远程目录：{error}"));
                 self.path_input = self.current();
             }
+        }
+    }
+
+    pub(super) fn select(&mut self, path: String) {
+        self.selected = Some(path);
+        self.action = None;
+    }
+
+    pub(super) fn clear_selection(&mut self) {
+        self.selected = None;
+        self.action = None;
+    }
+
+    fn editable(&self) -> Option<&RemoteEntry> {
+        let selected = self.selected.as_ref().filter(|_| self.can_transfer())?;
+        self.directory
+            .as_ref()?
+            .entries
+            .iter()
+            .find(|entry| &entry.path == selected && entry.kind != Kind::Other)
+    }
+
+    pub(super) fn open_rename(&mut self) {
+        if let Some(entry) = self.editable() {
+            self.action = Some(LocalAction::Rename {
+                name: entry.name.clone(),
+            });
+        }
+    }
+
+    pub(super) fn rename_text(&mut self, value: String) {
+        if let Some(LocalAction::Rename { name }) = self.action.as_mut() {
+            *name = value;
+        }
+    }
+
+    pub(super) fn open_delete(&mut self) {
+        if self.editable().is_some() {
+            self.action = Some(LocalAction::Delete);
+        }
+    }
+
+    pub(super) fn commit_action(&mut self) -> Task<Message> {
+        let Some((target, entry)) = self.target.clone().zip(self.editable().cloned()) else {
+            return Task::none();
+        };
+        let Some(action) = self.action.take() else {
+            return Task::none();
+        };
+        self.nonce = self.nonce.wrapping_add(1);
+        self.editing = true;
+        self.error = None;
+        self.notice = None;
+        let nonce = self.nonce;
+        let current = self.current();
+        Task::perform(
+            async move {
+                match action {
+                    LocalAction::Rename { name } => {
+                        sftp::rename(target, &current, &entry.name, &name)
+                            .await
+                            .map_err(|error| format!("远程重命名失败：{error}"))
+                    }
+                    LocalAction::Delete => sftp::delete(target, &current, &entry.name, entry.kind)
+                        .await
+                        .map_err(|error| format!("远程删除失败：{error}")),
+                }
+            },
+            move |result| Message::RemoteActionDone(nonce, result),
+        )
+    }
+
+    pub(super) fn action_done(&mut self, nonce: u64, result: Result<(), String>) -> Task<Message> {
+        if nonce != self.nonce {
+            return Task::none();
+        }
+        self.editing = false;
+        match result {
+            Ok(()) => self.load(self.current(), Move::Refresh),
+            Err(error) => {
+                self.error = Some(error);
+                Task::none()
+            }
+        }
+    }
+
+    pub(super) fn test_done(&mut self, nonce: u64, result: Result<String, String>) {
+        if nonce == self.test_nonce {
+            self.testing = false;
+            self.test_notice = Some(result);
         }
     }
     fn selected_file(&self) -> Option<&RemoteEntry> {
@@ -415,5 +667,51 @@ impl Pane {
                 false
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn directory(path: &str, entries: Vec<RemoteEntry>) -> Result<Directory, String> {
+        Ok(Directory {
+            path: path.into(),
+            entries,
+            limited: false,
+            skipped: 0,
+        })
+    }
+
+    #[test]
+    fn remote_history_moves_only_after_a_successful_current_listing() {
+        let mut pane = Pane::default();
+        pane.loaded(0, Move::Refresh, directory("/home/tester", vec![]));
+        assert_eq!(pane.home.as_deref(), Some("/home/tester"));
+        assert_eq!(pane.resolve("~/folders"), "/home/tester/folders");
+        pane.loaded(0, Move::New, directory("/home/tester/folders", vec![]));
+        pane.loaded(1, Move::New, directory("/stale", vec![]));
+        pane.loaded(0, Move::Back, Err("fixture".into()));
+        assert_eq!(pane.current(), "/home/tester/folders");
+        assert_eq!(pane.back, ["/home/tester"]);
+        assert!(pane.forward.is_empty());
+        pane.loaded(0, Move::Back, directory("/home/tester", vec![]));
+        assert!(pane.back.is_empty());
+        assert_eq!(pane.forward, ["/home/tester/folders"]);
+        pane.loaded(0, Move::Forward, directory("/home/tester/folders", vec![]));
+        assert_eq!(pane.back, ["/home/tester"]);
+        assert!(pane.forward.is_empty());
+    }
+
+    #[test]
+    fn remote_test_cannot_modify_listing_and_stale_probe_is_ignored() {
+        let mut pane = Pane::default();
+        pane.loaded(0, Move::Refresh, directory("/home/tester", vec![]));
+        pane.test_done(0, Ok("fixture".into()));
+        assert_eq!(pane.current(), "/home/tester");
+        assert!(pane.test_notice.is_some());
+        pane.reset();
+        pane.test_done(0, Ok("stale".into()));
+        assert!(pane.test_notice.is_none());
     }
 }

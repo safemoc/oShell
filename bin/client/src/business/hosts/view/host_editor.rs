@@ -380,7 +380,7 @@ impl Library {
             .into();
         }
 
-        let method = ui_pick_list(Auth::ALL, Some(draft.auth), |auth| {
+        let method = ui_pick_list(Auth::EDITOR_CHOICES, Some(draft.auth), |auth| {
             Message(Event::SelectAuth(auth))
         });
         fields.push(field("方式", method));
@@ -459,7 +459,7 @@ impl Library {
                     "留空可在连接时输入密码。"
                 }
             }
-            Auth::Agent => "使用 ssh-agent 中已加载的密钥进行认证。",
+            Auth::Agent => "这是已保存的认证方式。切换后，不再提供此选项。",
             Auth::Default => "使用系统 OpenSSH 的默认认证配置。",
         };
         let mut hint = row![caption(description).width(Fill)]
@@ -494,10 +494,6 @@ fn ssh_endpoint(editor: &Editor) -> View<'_> {
             container(heading("SSH"))
                 .style(|theme| surface(theme, BORDER, 4))
                 .padding([3, 9]),
-            caption("RDP"),
-            caption("VNC"),
-            caption("Telnet"),
-            caption("串口"),
         ]
         .spacing(10)
         .align_y(iced::Center)
@@ -606,11 +602,11 @@ fn route<'a>(library: &'a Library, editor: &'a Editor) -> View<'a> {
         );
     } else if draft.jump_ids.len() < 6 && choices.is_empty() {
         nodes = nodes.push(caption(
-            "没有其他可选跳板。先在主机库添加使用密钥或 SSH Agent 的直连主机。",
+            "没有其他可选跳板。先在主机库添加使用密钥认证的直连主机。",
         ));
     }
     nodes = nodes.push(caption(
-        "跳板须预先验证主机指纹（可先直连核对），只用已有密钥或 SSH Agent；失败不会改为直连。",
+        "跳板须预先验证主机指纹（可先直连核对），只用已配置的密钥；失败不会改为直连。",
     ));
     container(nodes).width(Fill).max_width(620).into()
 }

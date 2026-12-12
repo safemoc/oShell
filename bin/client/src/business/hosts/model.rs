@@ -36,12 +36,8 @@ impl Status {
 }
 
 impl Auth {
-    pub(super) const ALL: [Self; 4] = [
-        Self::Default,
-        Self::Password,
-        Self::Agent,
-        Self::IdentityFile,
-    ];
+    pub(super) const EDITOR_CHOICES: [Self; 3] =
+        [Self::Default, Self::Password, Self::IdentityFile];
 }
 
 impl fmt::Display for Auth {
@@ -363,4 +359,12 @@ mod tests {
         assert!(draft.import_command().is_err());
         assert_eq!(draft.endpoint().unwrap(), endpoint);
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn editor_hides_agent_without_changing_legacy_auth_values() {
+    assert_eq!(Auth::from_db(2), Auth::Agent);
+    assert!(!Auth::EDITOR_CHOICES.contains(&Auth::Agent));
 }

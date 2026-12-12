@@ -64,6 +64,7 @@ struct Desktop {
     page: Page,
     navigation: Animation<bool>,
     navigation_frame: Instant,
+    footer_pulse: Option<(Instant, f32)>,
     maximized: bool,
 }
 
@@ -111,6 +112,7 @@ enum Message {
     Escape,
     ToggleNavigation,
     AnimationFrame(Instant),
+    FooterPulse(Instant),
     ToggleTheme,
 }
 
@@ -134,6 +136,7 @@ impl Desktop {
             page: Page::Hosts,
             navigation: style::sidebar_animation(),
             navigation_frame: Instant::now(),
+            footer_pulse: None,
             maximized: false,
         }
     }
@@ -180,6 +183,18 @@ impl Desktop {
                 }
             }
             Message::Files(files::Message::Connect) => return self.connect_files(),
+            Message::Files(files::Message::Test) => {
+                let endpoint = self.files.remote_host().and_then(|host| {
+                    self.hosts
+                        .mcp_target(host)
+                        .map(|(end, hops)| (end.clone(), !hops.is_empty()))
+                });
+                let refresh = self.refresh_file_connection();
+                return Task::batch([
+                    refresh,
+                    self.files.test_remote(endpoint).map(Message::Files),
+                ]);
+            }
             Message::Files(message) => {
                 if matches!(
                     message,
@@ -188,6 +203,10 @@ impl Desktop {
                         | files::Message::RemoteSubmit
                         | files::Message::RemoteGo(_)
                         | files::Message::RemoteUp
+                        | files::Message::RemoteBack
+                        | files::Message::RemoteForward
+                        | files::Message::RemoteHome
+                        | files::Message::RemoteConfirmAction
                         | files::Message::RemoteRefresh
                 ) && self.files.remote_progress()
                 {
@@ -280,6 +299,13 @@ impl Desktop {
                 self.navigation_frame = self.navigation_frame.max(at);
                 self.hosts.advance_animations(at);
                 self.terminals.advance_monitor_animation(at);
+            }
+            Message::FooterPulse(at) => {
+                let (start, _) = self.footer_pulse.get_or_insert((at, 0.0));
+                self.footer_pulse = Some((
+                    *start,
+                    at.saturating_duration_since(*start).as_secs_f32(),
+                ));
             }
             Message::ToggleTheme => {
                 self.update_settings(settings::Message::Appearance(
@@ -473,6 +499,10 @@ impl Desktop {
                 _ => None,
             }));
         }
+        if self.hosts.counts().0 > 0 {
+            subscriptions
+                .push(iced::time::every(Duration::from_millis(64)).map(Message::FooterPulse));
+        }
         if self.navigation.is_animating(self.navigation_frame)
             || (self.page == Page::Hosts && self.hosts.animations_running())
             || (self.page.terminal().is_some() && self.terminals.monitor_animating())
@@ -528,7 +558,12 @@ impl Desktop {
         let mut layout = column![chrome::titlebar(self.page)]
             .width(Fill)
             .height(Fill);
-        let footer = chrome::footer(self.hosts.counts(), self.terminals.count(), light);
+        let footer = chrome::footer(
+            self.hosts.counts(),
+            self.terminals.count(),
+            light,
+            self.footer_pulse.map_or(0.0, |(_, elapsed)| elapsed),
+        );
 
         if let Some(error) = self.terminals.error_view() {
             layout = layout.push(error.map(Message::Terminal));

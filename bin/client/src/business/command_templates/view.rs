@@ -65,7 +65,7 @@ fn sidebar(state: &Commands, narrow: bool) -> Element<'_, Message> {
         row![
             caption("分组").size(style::type_size(style::Type::Small)),
             Space::new().width(Fill),
-            icon_button(Icon::Plus, "新建分组", Message::Group, SIDEBAR_ICON_BLUE)
+            icon_button(Icon::Plus, "新建分组", Message::Group, MUTED)
         ]
         .align_y(Center)
         .padding([0, 8])
