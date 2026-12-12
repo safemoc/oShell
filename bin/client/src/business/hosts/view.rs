@@ -1622,7 +1622,6 @@ fn host_actions_menu(can_refresh: bool) -> View<'static> {
             can_refresh.then_some(Event::RefreshHostStatus),
         ),
         (Icon::Cloud, "云同步设置", Some(Event::OpenSyncSettings)),
-        (Icon::Shield, "开启隐私模式", Some(Event::Noop)),
         (
             Icon::Tag,
             "管理分组与标签",
