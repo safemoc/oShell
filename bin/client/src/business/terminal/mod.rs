@@ -866,7 +866,7 @@ impl Terminals {
         }
         if self.monitor_visibility.value() && active.is_some() && self.ssh_prompt.is_none() {
             subscriptions
-                .push(iced::time::every(Duration::from_secs(2)).map(|_| Message::RefreshMonitor));
+                .push(iced::time::every(monitor::SAMPLE_INTERVAL).map(|_| Message::RefreshMonitor));
         }
         Subscription::batch(subscriptions)
     }

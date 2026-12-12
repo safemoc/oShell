@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use iced::{
@@ -18,7 +18,8 @@ use crate::{
 };
 
 pub(super) const PANEL_WIDTH: f32 = 304.0;
-const HISTORY_POINTS: usize = 150;
+pub(super) const SAMPLE_INTERVAL: Duration = Duration::from_secs(3);
+const HISTORY_POINTS: usize = (5 * 60 / SAMPLE_INTERVAL.as_secs()) as usize;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Tab {
