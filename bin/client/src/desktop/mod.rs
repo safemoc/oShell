@@ -17,7 +17,7 @@ use crate::{
         hosts::{self, Library},
         mcp, notes, plugins,
         settings::{self, Settings},
-        sql, tasks,
+        sql,
         terminal::{self, Navigation, Terminals},
     },
     config, style,
@@ -77,7 +77,6 @@ enum Page {
     Sql,
     Ai,
     Plugins,
-    Tasks,
     Settings,
 }
 
@@ -562,7 +561,6 @@ impl Desktop {
             Page::Sql => self.sql.view().map(Message::Sql),
             Page::Ai => self.ai_workspace(),
             Page::Plugins => plugins::view(),
-            Page::Tasks => tasks::view(),
         };
         let body = column![page].width(Fill).height(Fill);
         let shell = chrome::window_frame(

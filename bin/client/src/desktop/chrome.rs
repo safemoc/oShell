@@ -254,7 +254,6 @@ pub(super) fn navigation(
         (Icon::Chevron, "展开侧边栏")
     };
     let bottom = column![
-        page_button(Icon::Tasks, "运行任务", Page::Tasks),
         page_button(Icon::Settings, "设置", Page::Settings),
         navigation_button(
             toggle_icon,
