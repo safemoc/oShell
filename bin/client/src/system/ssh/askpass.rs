@@ -12,7 +12,10 @@ use std::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::system::credentials::{Secret, Source};
+use crate::system::{
+    credentials::{Secret, Source},
+    logging::{self, Event},
+};
 
 const HELPER: &str = "OSHELL_SSH_ASKPASS_SOCKET";
 const TOKEN: &str = "OSHELL_SSH_ASKPASS_TOKEN";
@@ -25,22 +28,81 @@ pub(super) struct Bridge {
     _keep_alive: mpsc::Sender<()>,
 }
 
+#[derive(Debug, Clone)]
 pub(crate) struct Prompt {
     pub(crate) kind: PromptKind,
     pub(crate) reply: mpsc::Sender<Secret>,
 }
 
+#[derive(Debug, Clone)]
 pub(crate) enum PromptKind {
     HostKey {
         algorithm: String,
         fingerprint: String,
         server: String,
     },
-    Input(String),
+    Input {
+        text: String,
+        password: bool,
+    },
+}
+
+struct PasswordAttempt {
+    id: Uuid,
+    source: Source,
+    sent: bool,
+}
+
+impl PasswordAttempt {
+    fn next(&mut self) -> Result<(Secret, Event), &'static str> {
+        let source = std::mem::take(&mut self.source);
+        let saved = matches!(source, Source::Saved(_));
+        match source.resolve() {
+            Ok(Some(secret)) if secret.valid() && !secret.expose().is_empty() => {
+                let event = if saved {
+                    Event::SshSavedPasswordSent
+                } else {
+                    Event::SshEnteredPasswordSent
+                };
+                return Ok((secret, event));
+            }
+            Err(keyring::Error::NoEntry) => {
+                logging::record_ssh(Event::SshSavedPasswordMissing, self.id);
+            }
+            _ if saved => {
+                logging::record_ssh(Event::SshSavedPasswordUnreadable, self.id);
+            }
+            _ => {}
+        }
+        let event = if self.sent {
+            Event::SshPasswordRetry
+        } else {
+            Event::SshPasswordPrompt
+        };
+        logging::record_ssh(event, self.id);
+        Err(if self.sent {
+            "上一次密码未通过认证，请重新输入。"
+        } else if saved {
+            "无法读取已保存的密码，请重新输入。"
+        } else {
+            "请输入该主机的 SSH 密码。"
+        })
+    }
+
+    fn deliver(&mut self, stream: TcpStream, value: &Secret, event: Event) -> io::Result<()> {
+        let result = answer(stream, value);
+        if result.is_ok() {
+            self.sent = true;
+            logging::record_ssh(event, self.id);
+        } else {
+            logging::record_ssh(Event::SshAskpassReplyFailed, self.id);
+        }
+        result
+    }
 }
 
 impl Bridge {
-    pub(super) fn start(trace: PathBuf, source: Source) -> io::Result<Self> {
+    pub(super) fn start(trace: PathBuf, source: Source, attempt: Uuid) -> io::Result<Self> {
         let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
@@ -51,7 +113,11 @@ impl Bridge {
         thread::Builder::new()
             .name("oshell-askpass".into())
             .spawn(move || {
-                let mut source = source;
+                let mut password = PasswordAttempt {
+                    id: attempt,
+                    source,
+                    sent: false,
+                };
                 loop {
                     match stop.recv_timeout(Duration::from_millis(40)) {
                         Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -59,8 +125,14 @@ impl Bridge {
                     }
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            let _ =
-                                handle(stream, &worker_token, &trace, &mut source, &prompts, &stop);
+                            let _ = handle(
+                                stream,
+                                &worker_token,
+                                &trace,
+                                &mut password,
+                                &prompts,
+                                &stop,
+                            );
                         }
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                         Err(_) => break,
@@ -130,7 +202,7 @@ fn handle(
     mut connection: TcpStream,
     token: &str,
     trace: &Path,
-    source: &mut Source,
+    password: &mut PasswordAttempt,
     prompts: &mpsc::Sender<Prompt>,
     stop: &mpsc::Receiver<()>,
 ) -> io::Result<()> {
@@ -155,12 +227,7 @@ fn handle(
         .lines()
         .rev()
         .find_map(|line| line.strip_prefix("debug1: Next authentication method: "));
-    if method == Some("password")
-        && text.ends_with("'s password:")
-        && let Some(password) = std::mem::take(source).resolve().filter(Secret::valid)
-    {
-        return answer(connection, &password);
-    }
+    let is_password = method == Some("password") && text.ends_with("'s password:");
     let kind = if let Some(trust) = host_key(text) {
         // OpenSSH completes host verification before starting user authentication.
         if method.is_some() {
@@ -169,13 +236,23 @@ fn handle(
         trust
     } else if hint == "confirm" || text.contains("Are you sure you want to continue connecting") {
         return Ok(());
+    } else if is_password {
+        match password.next() {
+            Ok((secret, event)) => return password.deliver(connection, &secret, event),
+            Err(reason) => PromptKind::Input {
+                text: reason.to_owned(),
+                password: true,
+            },
+        }
     } else {
-        PromptKind::Input(
-            text.chars()
+        PromptKind::Input {
+            text: text
+                .chars()
                 .filter(|c| !c.is_control() || *c == '\n')
                 .take(360)
                 .collect(),
-        )
+            password: false,
+        }
     };
     let (reply, decision) = mpsc::channel();
     if prompts.send(Prompt { kind, reply }).is_err() {
@@ -183,6 +260,9 @@ fn handle(
     }
     loop {
         match decision.recv_timeout(Duration::from_millis(200)) {
+            Ok(value) if is_password => {
+                return password.deliver(connection, &value, Event::SshEnteredPasswordSent);
+            }
             Ok(value) => return answer(connection, &value),
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             Err(mpsc::RecvTimeoutError::Timeout)
@@ -238,6 +318,21 @@ fn host_key(prompt: &str) -> Option<PromptKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rejected_password_is_not_sent_again() {
+        let mut password = PasswordAttempt {
+            id: Uuid::nil(),
+            source: Source::Supplied(Secret::new("local test password".into())),
+            sent: false,
+        };
+        assert!(password.next().is_ok());
+        password.sent = true;
+        assert!(matches!(
+            password.next(),
+            Err("上一次密码未通过认证，请重新输入。")
+        ));
+    }
 
     #[test]
     fn only_offers_trust_for_a_fingerprinted_first_connection() {

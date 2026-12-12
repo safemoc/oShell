@@ -8,6 +8,7 @@ pub(crate) mod plugins;
 pub(crate) mod search;
 pub(crate) mod settings;
 pub(crate) mod sql;
+mod ssh_prompt;
 pub(crate) mod sync;
 pub(crate) mod tasks;
 pub(crate) mod terminal;

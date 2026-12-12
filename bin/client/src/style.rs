@@ -1,13 +1,16 @@
 pub(crate) mod control;
 pub(crate) mod panel;
 
+use std::borrow::Borrow;
+
 use iced::{
-    Border, Color, Element, Font, Theme,
+    Border, Color, Element, Fill, Font, Length, Pixels, Shadow, Theme, Vector,
     animation::{Animation, Easing},
     color, font,
+    overlay::menu,
     theme::Palette,
     time::Duration,
-    widget::{button, container, svg, text, text_editor, text_input},
+    widget::{button, container, pick_list, svg, text, text_editor, text_input},
 };
 
 use crate::config;
@@ -261,6 +264,74 @@ pub(crate) fn ui_input<'a, Message: Clone>(
     text_input(placeholder, value)
         .font(config::typography().font())
         .line_height(line_height())
+}
+
+pub(crate) fn ui_pick_list<'a, T, Options, Message>(
+    options: Options,
+    selected: Option<T>,
+    on_select: impl Fn(T) -> Message + 'a,
+) -> pick_list::PickList<'a, T, Options, T, Message>
+where
+    T: ToString + PartialEq + Clone + 'a,
+    Options: Borrow<[T]> + 'a,
+    Message: Clone,
+{
+    let menu_height = if options.borrow().len() > 6 {
+        Length::Fixed(218.0)
+    } else {
+        Length::Shrink
+    };
+    pick_list(options, selected, on_select)
+        .width(Fill)
+        .menu_height(menu_height)
+        .padding([6, 9])
+        .font(config::typography().font())
+        .text_size(type_size(Type::Body))
+        .text_line_height(line_height())
+        .text_shaping(text::Shaping::Advanced)
+        .handle(pick_list::Handle::Arrow {
+            size: Some(Pixels(12.0)),
+        })
+        .style(picker_field)
+        .menu_style(picker_menu)
+}
+
+fn picker_field(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
+    let (background, border, handle) = match status {
+        pick_list::Status::Active => (PANEL, BORDER, MUTED),
+        pick_list::Status::Hovered => (FIELD, BORDER, TEXT),
+        pick_list::Status::Opened { .. } => (FIELD, ACCENT, ACCENT),
+    };
+    pick_list::Style {
+        text_color: TEXT.resolve(theme),
+        placeholder_color: MUTED.resolve(theme),
+        handle_color: handle.resolve(theme),
+        background: background.resolve(theme).into(),
+        border: Border {
+            color: border.resolve(theme),
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+    }
+}
+
+fn picker_menu(theme: &Theme) -> menu::Style {
+    menu::Style {
+        background: PANEL.resolve(theme).into(),
+        border: Border {
+            color: BORDER.resolve(theme),
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        text_color: TEXT.resolve(theme),
+        selected_text_color: TEXT.resolve(theme),
+        selected_background: ACCENT_SURFACE.resolve(theme).into(),
+        shadow: Shadow {
+            color: Color::BLACK.scale_alpha(if is_light(theme) { 0.13 } else { 0.32 }),
+            offset: Vector::new(0.0, 4.0),
+            blur_radius: 12.0,
+        },
+    }
 }
 
 pub(crate) fn heading<'a>(value: impl text::IntoFragment<'a>) -> text::Text<'a> {
@@ -522,6 +593,20 @@ pub(crate) fn icon<'a, M: 'a>(kind: Icon, color: impl Into<UiColor>, size: u32) 
 #[cfg(test)]
 mod appearance_tests {
     use super::*;
+
+    #[test]
+    fn picker_uses_rounded_themed_surfaces() {
+        for theme in [Theme::Dark, Theme::Light] {
+            let base = picker_field(&theme, pick_list::Status::Active);
+            let opened = picker_field(&theme, pick_list::Status::Opened { is_hovered: false });
+            let menu = picker_menu(&theme);
+            assert_eq!(base.border.radius, 8.0.into());
+            assert_eq!(menu.border.radius, base.border.radius);
+            assert_eq!(base.background, menu.background);
+            assert_ne!(base.border.color, opened.border.color);
+            assert_ne!(menu.background, menu.selected_background);
+        }
+    }
 
     #[test]
     fn custom_accents_are_readable_and_keep_theme_roles() {

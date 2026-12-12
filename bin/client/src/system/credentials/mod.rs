@@ -36,15 +36,13 @@ pub(crate) enum Source {
 }
 
 impl Source {
-    pub(crate) fn resolve(self) -> Option<Secret> {
+    pub(crate) fn resolve(self) -> keyring::Result<Option<Secret>> {
         match self {
-            Self::Prompt => None,
-            Self::Saved(id) => keyring::Entry::new(SERVICE, &id)
-                .ok()?
+            Self::Prompt => Ok(None),
+            Self::Saved(id) => keyring::Entry::new(SERVICE, &id)?
                 .get_password()
-                .ok()
-                .map(Secret::new),
-            Self::Supplied(password) => Some(password),
+                .map(|password| Some(Secret::new(password))),
+            Self::Supplied(password) => Ok(Some(password)),
         }
     }
 }
