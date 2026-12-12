@@ -17,6 +17,7 @@ use crate::{
     system::terminal::metrics::{Cpu, Sample, Target, collect},
 };
 
+pub(super) const PANEL_WIDTH: f32 = 304.0;
 const HISTORY_POINTS: usize = 150;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -356,7 +357,7 @@ impl Monitor {
             container(body).padding(10).into(),
             LARGE_PANEL,
         ))
-        .width(304)
+        .width(PANEL_WIDTH)
         .height(Fill)
         .into()
     }
