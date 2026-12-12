@@ -11,7 +11,7 @@ use crate::config;
 use super::{
     Message, Page,
     style::{
-        ACCENT, ACCENT_SURFACE, BORDER, CANVAS, CLOSE_HOVER, FIELD, GOLD, Icon, MUTED, SIDEBAR,
+        ACCENT, ACCENT_SURFACE, BORDER, CANVAS, CLOSE_HOVER, FIELD, GOLD, Icon, MUTED, RED, SIDEBAR,
         SUCCESS, caption, card, heading, icon, is_light, quiet, surface,
     },
 };
@@ -405,19 +405,24 @@ pub(super) fn footer(
     light: bool,
 ) -> Element<'static, Message> {
     let (total, online) = hosts;
+    let status = match (total, online) {
+        (0, _) => MUTED,
+        (_, 0) => RED,
+        _ => SUCCESS,
+    };
     container(
         row![
             container(Space::new())
                 .width(6)
                 .height(6)
-                .style(|theme| surface(theme, SUCCESS, 4)),
-            caption(format!("本地主机库 · {total} 台主机 · {online} 台在线")),
+                .style(move |theme| surface(theme, status, 4)),
+            caption(format!("{total} 台主机 · {online} 台在线")),
             container(Space::new())
                 .width(1)
                 .height(12)
                 .style(|theme| surface(theme, BORDER, 0)),
             icon(Icon::Terminal, MUTED, 14),
-            caption(format!("{sessions} 个会话")),
+            caption(format!("{sessions} 个活动会话")),
             Space::new().width(Fill),
             theme_button(light),
         ]
