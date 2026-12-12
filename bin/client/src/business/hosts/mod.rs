@@ -78,10 +78,17 @@ impl Collection {
         }
     }
 
+    fn order(self, hosts: &mut [&Host]) {
+        if self == Self::Recent {
+            hosts.sort_by_key(|host| std::cmp::Reverse(host.last_used_order));
+        }
+    }
+
     fn includes(self, host: &Host) -> bool {
         match self {
             Self::All => true,
-            Self::Favorites | Self::Recent => false,
+            Self::Favorites => host.favorite,
+            Self::Recent => host.last_used_order.is_some(),
             Self::Offline => host.status == Status::Offline,
         }
     }
@@ -298,6 +305,8 @@ enum Event {
     OpenHostDetailActions(i64),
     CopyHostAddress(i64),
     CopyHostInfo(i64),
+    ToggleFavorite(i64),
+    ToggleCheckedFavorites,
     OpenCategoryManager(Category),
     SetCategoryManagerTab(Category),
     SearchCategories(String),
@@ -750,6 +759,19 @@ impl Library {
                     self.set_details_open(false);
                 }
             }
+            Event::ToggleFavorite(id) => {
+                self.dialog = None;
+                if let Some(host) = self.host(id) {
+                    self.set_favorite(&[id], !host.favorite);
+                }
+            }
+            Event::ToggleCheckedFavorites => {
+                let ids = self.checked_hosts.iter().copied().collect::<Vec<_>>();
+                let favorite = !ids
+                    .iter()
+                    .all(|id| self.host(*id).is_some_and(|host| host.favorite));
+                self.set_favorite(&ids, favorite);
+            }
             Event::ClearHostSelection => self.clear_host_selection(),
             Event::SaveCategory => self.save_category(),
             Event::SaveHost => return Effect::Ui(self.save_host()),
@@ -894,7 +916,16 @@ impl Library {
             ConnectionResult::Cancelled => (None, String::new()),
         };
         if let (Some(status), Some((id, attempt))) = (status, request.target.saved) {
-            self.record_host_status(id, attempt, status);
+            if status == Status::Online && !request.test {
+                if let Some(store) = &self.store {
+                    match store.record_ssh_login(id, attempt) {
+                        Ok(()) => self.reload(),
+                        Err(error) => self.error = Some(format!("无法保存最近使用记录。{error}")),
+                    }
+                }
+            } else {
+                self.record_host_status(id, attempt, status);
+            }
         }
         if let Some(token) = request.target.draft
             && let Some(Dialog::Host(editor)) = &mut self.dialog
@@ -907,6 +938,16 @@ impl Library {
 
     fn host(&self, id: i64) -> Option<&Host> {
         self.inventory.hosts.iter().find(|host| host.id == id)
+    }
+
+    fn set_favorite(&mut self, ids: &[i64], favorite: bool) {
+        let Some(store) = self.store.as_mut().filter(|_| !ids.is_empty()) else {
+            return;
+        };
+        match store.set_favorite(ids, favorite) {
+            Ok(()) => self.reload(),
+            Err(error) => self.error = Some(format!("无法保存主机收藏。{error}")),
+        }
     }
 
     fn apply_host_tags(&mut self) {
@@ -1025,6 +1066,21 @@ impl Library {
                 Ok(inventory) => {
                     self.inventory = inventory;
                     self.error = None;
+                    if self.workspace_page == WorkspacePage::Hosts {
+                        self.checked_hosts.retain(|id| {
+                            self.inventory
+                                .hosts
+                                .iter()
+                                .any(|host| host.id == *id && self.collection.includes(host))
+                        });
+                        if self.selected_host.is_some_and(|id| {
+                            !self.host(id)
+                                .is_some_and(|host| self.collection.includes(host))
+                        }) {
+                            self.selected_host = None;
+                            self.set_details_open(false);
+                        }
+                    }
                 }
                 Err(error) => self.error = Some(format!("无法读取主机库。{error}")),
             }

@@ -140,9 +140,13 @@ impl Library {
             Some(Dialog::CategoryManager(manager)) => {
                 layout.push(self.category_manager(manager)).into()
             }
-            Some(Dialog::HostContext(id, position)) => {
-                layout.push(host_context(*id, *position)).into()
-            }
+            Some(Dialog::HostContext(id, position)) => layout
+                .push(host_context(
+                    *id,
+                    *position,
+                    self.host(*id).is_some_and(|host| host.favorite),
+                ))
+                .into(),
             Some(Dialog::HostDetailActions(id, position)) => layout
                 .push(host_detail_actions(
                     *id,
@@ -189,15 +193,11 @@ impl Library {
         let compact = width < 150.0;
         let showing_hosts = self.workspace_page == WorkspacePage::Hosts;
         let all = &self.inventory.hosts;
-        let offline = all
-            .iter()
-            .filter(|host| Collection::Offline.includes(host))
-            .count();
-        let collection_row = |glyph, collection: Collection, count| {
+        let collection_row = |glyph, collection: Collection| {
             Self::navigation_row(
                 glyph,
                 collection.title(),
-                Some(count),
+                Some(all.iter().filter(|host| collection.includes(host)).count()),
                 showing_hosts && self.collection == collection,
                 Event::SelectCollection(collection),
                 compact,
@@ -205,10 +205,10 @@ impl Library {
         };
         let library = column![
             container(section_heading("主机库")).padding([5, 10]),
-            collection_row(Icon::Server, Collection::All, all.len()),
-            collection_row(Icon::Star, Collection::Favorites, 0),
-            collection_row(Icon::Clock, Collection::Recent, 0),
-            collection_row(Icon::Offline, Collection::Offline, offline),
+            collection_row(Icon::Server, Collection::All),
+            collection_row(Icon::Star, Collection::Favorites),
+            collection_row(Icon::Clock, Collection::Recent),
+            collection_row(Icon::Offline, Collection::Offline),
         ]
         .spacing(3);
         let mut groups =
@@ -366,7 +366,7 @@ impl Library {
     }
 
     fn workspace(&self, width: f32) -> View<'_> {
-        let scoped = self
+        let mut scoped = self
             .inventory
             .hosts
             .iter()
@@ -377,6 +377,7 @@ impl Library {
                 Scope::Tag(tag) => host.tags.contains(tag),
             })
             .collect::<Vec<_>>();
+        self.collection.order(&mut scoped);
         let filter = self.search.trim().to_lowercase();
         let visible = scoped
             .iter()
@@ -506,7 +507,8 @@ impl Library {
                     !self.checked_hosts.is_empty(),
                 ));
             }
-            if matches!(&self.scope, Scope::Group(group) if visible.iter().all(|host| host.group.id == group.id))
+            if self.collection == Collection::Recent
+                || matches!(&self.scope, Scope::Group(group) if visible.iter().all(|host| host.group.id == group.id))
             {
                 body = body.push(self.host_results(visible));
             } else {
@@ -534,8 +536,12 @@ impl Library {
             let progress = self
                 .batch_bar_entry
                 .interpolate(0.0, 1.0, self.animation_frame);
+            let all_favorite = self
+                .checked_hosts
+                .iter()
+                .all(|id| self.host(*id).is_some_and(|host| host.favorite));
             workspace = workspace.push(slide_in::view(
-                host_selection_bar(checked_count, ids, all_checked),
+                host_selection_bar(checked_count, ids, all_checked, all_favorite),
                 progress,
             ));
         }
@@ -1241,22 +1247,32 @@ fn host_list_row(host: &Host, alternate: bool, active: bool, checked: bool) -> V
     .into()
 }
 
-fn host_selection_bar(count: usize, ids: Vec<i64>, all_selected: bool) -> View<'static> {
+fn host_selection_bar(
+    count: usize,
+    ids: Vec<i64>,
+    all_selected: bool,
+    all_favorite: bool,
+) -> View<'static> {
     let mut actions = row![container(heading(format!("已选择 {count} 台"))).padding([3, 5]),]
         .align_y(iced::Center)
         .spacing(4);
-    for (glyph, label, color) in [
-        (Icon::Terminal, "连接", TEXT),
-        (Icon::Star, "收藏", TEXT),
-        (Icon::Folder, "移动到…", TEXT),
-        (Icon::Tag, "添加标签…", TEXT),
-        (Icon::Trash, "删除", RED),
+    for (glyph, label, color, action) in [
+        (Icon::Terminal, "连接", TEXT, Event::Noop),
+        (
+            Icon::Star,
+            favorite_action(all_favorite),
+            TEXT,
+            Event::ToggleCheckedFavorites,
+        ),
+        (Icon::Folder, "移动到…", TEXT, Event::Noop),
+        (Icon::Tag, "添加标签…", TEXT, Event::Noop),
+        (Icon::Trash, "删除", RED, Event::Noop),
     ] {
         actions = actions.push(
             button(labeled(glyph, label, color))
                 .padding([4, 5])
                 .style(quiet)
-                .on_press(Message(Event::Noop)),
+                .on_press(Message(action)),
         );
     }
     let actions = actions
@@ -1302,6 +1318,12 @@ fn host_card(host: &Host, active: bool, checked: bool) -> View<'_> {
                     .padding(9)
                     .style(|theme| surface(theme, FIELD, 9)),
                 Space::new().width(Fill),
+                control_icon(
+                    Icon::Star,
+                    favorite_action(host.favorite),
+                    Event::ToggleFavorite(id),
+                    host.favorite,
+                ),
                 control_icon(Icon::Sliders, "编辑主机", Event::OpenHost(Some(id)), false),
                 Space::new().width(CHECKBOX_SIZE),
             ]
@@ -1417,6 +1439,9 @@ impl canvas::Program<Message> for ContextInput {
                     keyboard::Key::Character(key) if key.eq_ignore_ascii_case("e") => {
                         Event::OpenHost(Some(id))
                     }
+                    keyboard::Key::Character(key) if key.eq_ignore_ascii_case("f") => {
+                        Event::ToggleFavorite(id)
+                    }
                     _ => return None,
                 };
                 Some(canvas::Action::publish(Message(action)).and_capture())
@@ -1437,12 +1462,12 @@ impl canvas::Program<Message> for ContextInput {
     }
 }
 
-fn host_context(id: i64, position: Point) -> View<'static> {
+fn host_context(id: i64, position: Point, favorite: bool) -> View<'static> {
     host_popup(
         Point::new(position.x + 4.0, position.y + 4.0),
         CONTEXT_MENU_WIDTH as f32,
         CONTEXT_MENU_MAX_HEIGHT as f32,
-        move |width, height| host_context_menu(id, width, height),
+        move |width, height| host_context_menu(id, favorite, width, height),
     )
 }
 
@@ -1506,14 +1531,23 @@ fn host_detail_actions(id: i64, position: Point, can_probe: bool) -> View<'stati
     )
 }
 
-fn host_context_menu(id: i64, width: f32, height: f32) -> View<'static> {
+fn favorite_action(favorite: bool) -> &'static str {
+    if favorite { "取消收藏" } else { "收藏主机" }
+}
+
+fn host_context_menu(id: i64, favorite: bool, width: f32, height: f32) -> View<'static> {
     let items = [
         (Icon::Terminal, "打开终端", "Enter", Event::Connect(id)),
         (Icon::Split, "在新标签分屏打开", "", Event::CloseDialog),
         (Icon::Folder, "打开 SFTP 文件", "", Event::CloseDialog),
         (Icon::Info, "查看详情", "", Event::OpenHostDetails(id)),
         (Icon::Pencil, "编辑", "E", Event::OpenHost(Some(id))),
-        (Icon::Star, "收藏主机", "F", Event::CloseDialog),
+        (
+            Icon::Star,
+            favorite_action(favorite),
+            "F",
+            Event::ToggleFavorite(id),
+        ),
         (Icon::Clipboard, "复制 SSH 命令", "", Event::CloseDialog),
         (Icon::Copy, "复制主机信息", "", Event::CloseDialog),
         (Icon::CopyPlus, "复制为新主机", "", Event::CloseDialog),
