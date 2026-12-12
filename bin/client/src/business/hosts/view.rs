@@ -36,6 +36,7 @@ const HEADER_TOP: u32 = 24;
 const ACTION_TOP: u32 = 6;
 const ACTION_HEIGHT: u32 = 38;
 const HOST_SELECTION: Color = color!(0x24588d);
+const FAVORITE_BLUE: UiColor = UiColor::new(color!(0x82b7ff), color!(0x285ca8));
 const CHECKBOX_SIZE: u32 = 16;
 const CONTEXT_MENU_WIDTH: u32 = 224;
 const CONTEXT_MENU_MAX_HEIGHT: u32 = 350;
@@ -1657,7 +1658,14 @@ fn control_icon(glyph: Icon, label: &'static str, action: Event, active: bool) -
 }
 
 fn icon_button(glyph: Icon, action: Event, active: bool) -> button::Button<'static, Message> {
-    button(icon(glyph, if active { TEXT } else { MUTED }, 15))
+    let tint = if matches!(glyph, Icon::StarFilled) {
+        FAVORITE_BLUE
+    } else if active {
+        TEXT
+    } else {
+        MUTED
+    };
+    button(icon(glyph, tint, 15))
         .padding([5, 7])
         .style(if active { selected } else { quiet })
         .on_press(Message(action))
