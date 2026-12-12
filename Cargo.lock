@@ -3434,6 +3434,7 @@ dependencies = [
  "opaque-ke",
  "reqwest",
  "rusqlite",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha2",
@@ -3448,6 +3449,7 @@ dependencies = [
  "tray-icon",
  "unicode-script",
  "uuid",
+ "windows-sys 0.61.2",
  "winresource",
  "zeroize",
 ]
