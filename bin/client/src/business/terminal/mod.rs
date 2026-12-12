@@ -90,6 +90,7 @@ pub(crate) enum Message {
     CancelSshPrompt,
     ToggleMonitor,
     RefreshMonitor,
+    ResetMonitorHistory,
     SelectMonitorTab(monitor::Tab),
     SortMonitorProcesses(monitor::ProcessSort),
     MonitorSample {
@@ -558,6 +559,7 @@ impl Terminals {
                     return (Navigation::Stay, self.refresh_monitor(active));
                 }
                 // Stop sampling now; retain the last image through the closing slide.
+                self.monitor.discard_pending();
                 Navigation::Stay
             }
             Message::SelectMonitorTab(tab) => {
@@ -572,6 +574,12 @@ impl Terminals {
                 return (Navigation::Stay, self.refresh_monitor(active));
             }
             Message::RefreshMonitor => Navigation::Stay,
+            Message::ResetMonitorHistory => {
+                if self.monitor_visibility.value() {
+                    self.monitor.reset(active);
+                }
+                Navigation::Stay
+            }
             Message::MonitorSample {
                 id,
                 request,
@@ -579,8 +587,8 @@ impl Terminals {
             } => {
                 if self.monitor_visibility.value() {
                     self.monitor.sync(active);
-                    self.monitor.receive(id, request, result);
                 }
+                self.monitor.receive(id, request, result);
                 Navigation::Stay
             }
             Message::DismissTerminalError => {
