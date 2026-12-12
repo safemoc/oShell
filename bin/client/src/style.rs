@@ -456,6 +456,7 @@ pub(crate) enum Icon {
     Server,
     Tag,
     Star,
+    StarFilled,
     Clock,
     Offline,
     More,
@@ -509,7 +510,7 @@ pub(crate) fn icon<'a, M: 'a>(kind: Icon, color: impl Into<UiColor>, size: u32) 
         Icon::Check => "m5 12 4 4L19 6",
         Icon::Server => "M4 3h16v7H4zM4 14h16v7H4zM8 7h.01M8 18h.01M13 7h4M13 18h4",
         Icon::Tag => "M3 4h8l10 10-7 7L3 10zM7.5 8h.01",
-        Icon::Star => "m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-2.9-5.6 2.9 1.1-6.2L3 9.6l6.2-.9z",
+        Icon::Star | Icon::StarFilled => "m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-2.9-5.6 2.9 1.1-6.2L3 9.6l6.2-.9z",
         Icon::Clock => "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0zM12 7v5l3 2",
         Icon::Offline => "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0zM6 18 18 6",
         Icon::More => "M5 12h.1M12 12h.1M19 12h.1",
@@ -576,6 +577,10 @@ pub(crate) fn icon<'a, M: 'a>(kind: Icon, color: impl Into<UiColor>, size: u32) 
     let markup = if matches!(kind, Icon::Plus) {
         // A filled cross avoids subpixel loss of one arm at small icon sizes.
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="white" d="M10.5 4h3v6.5H20v3h-6.5V20h-3v-6.5H4v-3h6.5z"/></svg>"#.to_owned()
+    } else if matches!(kind, Icon::StarFilled) {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="white" d="{path}"/></svg>"#
+        )
     } else {
         format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{path}{rays}" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"#

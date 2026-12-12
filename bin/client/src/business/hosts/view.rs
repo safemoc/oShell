@@ -1260,7 +1260,7 @@ fn host_selection_bar(
     for (glyph, label, color, action) in [
         (Icon::Terminal, "连接", TEXT, Event::Noop),
         (
-            Icon::Star,
+            favorite_icon(all_favorite),
             favorite_action(all_favorite),
             TEXT,
             Event::ToggleCheckedFavorites,
@@ -1320,10 +1320,10 @@ fn host_card(host: &Host, active: bool, checked: bool) -> View<'_> {
                     .style(|theme| surface(theme, FIELD, 9)),
                 Space::new().width(Fill),
                 control_icon(
-                    Icon::Star,
+                    favorite_icon(host.favorite),
                     favorite_action(host.favorite),
                     Event::ToggleFavorite(id),
-                    host.favorite,
+                    false,
                 ),
                 control_icon(Icon::Sliders, "编辑主机", Event::OpenHost(Some(id)), false),
                 Space::new().width(CHECKBOX_SIZE),
@@ -1532,6 +1532,10 @@ fn host_detail_actions(id: i64, position: Point, can_probe: bool) -> View<'stati
     )
 }
 
+fn favorite_icon(favorite: bool) -> Icon {
+    if favorite { Icon::StarFilled } else { Icon::Star }
+}
+
 fn favorite_action(favorite: bool) -> &'static str {
     if favorite { "取消收藏" } else { "收藏主机" }
 }
@@ -1544,7 +1548,7 @@ fn host_context_menu(id: i64, favorite: bool, width: f32, height: f32) -> View<'
         (Icon::Info, "查看详情", "", Event::OpenHostDetails(id)),
         (Icon::Pencil, "编辑", "E", Event::OpenHost(Some(id))),
         (
-            Icon::Star,
+            favorite_icon(favorite),
             favorite_action(favorite),
             "F",
             Event::ToggleFavorite(id),
