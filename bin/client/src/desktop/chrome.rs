@@ -95,7 +95,12 @@ pub(super) fn titlebar(page: Page) -> Element<'static, Message> {
         image(LOGO.clone())
             .width(TITLEBAR_LOGO_SIZE)
             .height(TITLEBAR_LOGO_SIZE),
-        heading("oShell"),
+        // Center the visible lettering, not just the font's line box.
+        container(heading("oShell")).padding(iced::Padding {
+            top: 4.0,
+            left: 4.0,
+            ..iced::Padding::ZERO
+        }),
     ]
     .align_y(iced::Center)
     .spacing(4);
