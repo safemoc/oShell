@@ -1,10 +1,20 @@
 pub(crate) mod credentials;
+#[cfg(target_os = "linux")]
+pub(crate) mod debian;
 pub(crate) mod database;
 pub(crate) mod logging;
 pub(crate) mod ssh;
 pub(crate) mod storage;
 pub(crate) mod terminal;
 pub(crate) mod transfer;
+
+fn temporary_directory() -> std::path::PathBuf {
+    #[cfg(target_os = "linux")]
+    if let Some(directory) = debian::TEMP_DIRECTORY.get() {
+        return directory.clone();
+    }
+    std::env::temp_dir()
+}
 
 pub(crate) struct StorageProfile {
     pub(crate) directory: &'static str,

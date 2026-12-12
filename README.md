@@ -36,6 +36,8 @@ Windows · macOS · Debian / Ubuntu
 | macOS | `.dmg` |
 | Debian / Ubuntu | `.deb` |
 
+在 Debian / Ubuntu 中，应用菜单显示 `oShell`，APT 包名为 `o-shell`。关闭所有 oShell 窗口后运行 `sudo apt remove o-shell`，会删除正式版的本地数据和钥匙串凭据。卸载提示钥匙串不可用时，请登录提示中的用户、解锁钥匙串，然后重试。
+
 > 连接 SSH 需要系统提供 OpenSSH 客户端。监控项目会因系统和连接方式而异；Windows 版目前不提供远程 SFTP 传输。
 
 ## 第一次使用
@@ -59,6 +61,8 @@ Windows · macOS · Debian / Ubuntu
 
 自定义了 `XDG_DATA_HOME` 或 `XDG_CONFIG_HOME` 时，对应目录会跟随这些设置。各平台都按 Rust 的 `debug_assertions` 区分环境，保存的 SSH 密码和 AI API Key 也分开存放。手动选择的 SSH 私钥和外部数据库仍指向原文件或服务。
 
+新版 Debian / Ubuntu 安装包会在卸载时清理正式版的主机库、SQL 数据、设置、日志、临时文件、SSH 凭据和 AI API Key。安装后启动的程序会登记自定义 XDG 数据路径。正常升级会保留数据。
+
 如果你有自建服务器，目前可以在**设置 → 云同步**验证连接，短语不会保存在客户端。**这版还不能把主机配置上传到服务器，或在另一台电脑上恢复。**
 
 ## 反馈问题
@@ -79,15 +83,13 @@ cargo build --release --locked -p oShell
 cargo install cargo-packager --locked
 ```
 
-在同一目录执行对应的命令（分别在各自的系统上打包）：
+在要打包的系统上，从项目根目录执行同一条命令。Windows 可以直接使用 PowerShell 或 CMD。
 
-| 系统 | 打包命令 |
-| --- | --- |
-| Debian / Ubuntu | `cargo packager --release --packages oShell --formats deb` |
-| macOS | `cargo packager --release --packages oShell --formats dmg` |
-| Windows | `cargo packager --release --packages oShell --formats nsis` |
+```text
+cargo run --locked -p oshell-packaging
+```
 
-生成的安装包在 `dist/`。源码构建不会自动发布到 GitHub Releases。
+该命令会编译 release 版，并在 `dist/` 中生成当前系统的安装包。Windows 生成 NSIS `.exe`，macOS 生成 `.dmg`，Debian / Ubuntu 使用 `dpkg-deb` 生成 `.deb`。源码构建不会自动发布到 GitHub Releases。
 
 ## 在自己的服务器部署同步服务
 

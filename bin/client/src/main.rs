@@ -13,6 +13,14 @@ fn main() -> iced::Result {
             Err(_) => std::process::exit(1),
         };
     }
+    #[cfg(target_os = "linux")]
+    let _debian_installation = match system::debian::start() {
+        Ok(guard) => guard,
+        Err(error) => {
+            eprintln!("oShell: {error}");
+            std::process::exit(1);
+        }
+    };
     use system::logging::{self, Event};
     let _logs = logging::start();
     logging::record(Event::Started);

@@ -24,6 +24,9 @@ use crate::{
 };
 use chrome::WindowAction;
 
+// Keep this aligned with the installed oShell.desktop entry across Cargo renames.
+const APP_NAME: &str = "oShell";
+
 fn app_icon(bytes: &[u8]) -> image::RgbaImage {
     image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
         .expect("valid bundled oShell icon")
@@ -34,7 +37,7 @@ pub(crate) fn run() -> iced::Result {
     let font = config::typography();
     fonts::configure(font.cjk_family());
     iced::application(Desktop::new, Desktop::update, Desktop::view)
-        .title("oShell")
+        .title(APP_NAME)
         .settings(iced::Settings {
             default_font: font.font(),
             default_text_size: Pixels(font.size),

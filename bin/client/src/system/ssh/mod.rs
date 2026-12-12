@@ -88,12 +88,17 @@ impl SshSession {
         let attempt = Uuid::new_v4();
         let trace = Builder::new()
             .prefix("oshell-ssh-")
-            .tempfile()?
+            .tempfile_in(super::temporary_directory())?
             .into_temp_path();
         let bridge = Bridge::start(trace.to_path_buf(), endpoint, credential, attempt)?;
         let environment = bridge.environment()?;
         let control = (cfg!(unix) && interactive)
-            .then(|| Builder::new().prefix("os-mux-").tempdir().ok())
+            .then(|| {
+                Builder::new()
+                    .prefix("os-mux-")
+                    .tempdir_in(super::temporary_directory())
+                    .ok()
+            })
             .flatten()
             .filter(|dir| dir.path().join("s").as_os_str().len() <= 75);
         if !hops.is_empty() && !validate_jump_destination(endpoint) {
@@ -374,7 +379,9 @@ fn jump_profile(hops: &[Endpoint]) -> io::Result<Option<(TempPath, String)>> {
     if hops.is_empty() {
         return Ok(None);
     }
-    let mut config = Builder::new().prefix("oshell-jump-").tempfile()?;
+    let mut config = Builder::new()
+        .prefix("oshell-jump-")
+        .tempfile_in(super::temporary_directory())?;
     let mut aliases = Vec::new();
     for (i, endpoint) in hops.iter().enumerate() {
         if i >= 6 || !validate_hop(endpoint) {
