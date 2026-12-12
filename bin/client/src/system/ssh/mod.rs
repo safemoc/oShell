@@ -1,14 +1,22 @@
 mod askpass;
 
 use std::{
+    collections::HashMap,
     fs,
     io::{self, Write},
+    process::Stdio,
+    time::Duration,
 };
 
 use iced_term::Terminal;
 use tempfile::{Builder, TempDir, TempPath};
+use uuid::Uuid;
 
-use super::{credentials::Source, terminal};
+use super::{
+    credentials::Source,
+    logging::{self, Event},
+    terminal,
+};
 use askpass::Bridge;
 pub(crate) use askpass::{Prompt, PromptKind, helper};
 
@@ -42,6 +50,7 @@ pub(crate) struct Endpoint {
     pub(crate) key_path: String,
 }
 
+#[derive(Debug, Clone)]
 pub(crate) enum ConnectionResult {
     Connected,
     Failed(String),
@@ -49,6 +58,7 @@ pub(crate) enum ConnectionResult {
 }
 
 pub(crate) struct SshSession {
+    attempt: Uuid,
     trace: TempPath,
     control: Option<TempDir>,
     _jump_config: Option<TempPath>,
@@ -61,15 +71,28 @@ impl SshSession {
         id: u64,
         endpoint: &Endpoint,
         hops: &[Endpoint],
-        test: bool,
         credential: Source,
     ) -> io::Result<(Terminal, Self)> {
+        let (args, environment, ssh) = Self::prepare(endpoint, hops, credential, true)?;
+        let terminal = terminal::open(id, "ssh".into(), args, environment)
+            .inspect_err(|_| logging::record_ssh(Event::SshFailed, ssh.attempt))?;
+        Ok((terminal, ssh))
+    }
+
+    fn prepare(
+        endpoint: &Endpoint,
+        hops: &[Endpoint],
+        credential: Source,
+        interactive: bool,
+    ) -> io::Result<(Vec<String>, HashMap<String, String>, Self)> {
+        let attempt = Uuid::new_v4();
         let trace = Builder::new()
             .prefix("oshell-ssh-")
             .tempfile()?
             .into_temp_path();
-        let bridge = Bridge::start(trace.to_path_buf(), endpoint, credential)?;
-        let control = (cfg!(unix) && !test)
+        let bridge = Bridge::start(trace.to_path_buf(), endpoint, credential, attempt)?;
+        let environment = bridge.environment()?;
+        let control = (cfg!(unix) && interactive)
             .then(|| Builder::new().prefix("os-mux-").tempdir().ok())
             .flatten()
             .filter(|dir| dir.path().join("s").as_os_str().len() <= 75);
@@ -124,6 +147,10 @@ impl SshSession {
             Auth::Password => args.extend([
                 "-o".into(),
                 "PreferredAuthentications=password,keyboard-interactive".into(),
+                "-o".into(),
+                "PasswordAuthentication=yes".into(),
+                "-o".into(),
+                "KbdInteractiveAuthentication=yes".into(),
             ]),
             Auth::Agent => args.extend([
                 "-o".into(),
@@ -142,18 +169,33 @@ impl SshSession {
                 endpoint.key_path.clone(),
             ]),
         }
-        args.extend([
-            if test { "-T" } else { "-t" }.into(),
-            "--".into(),
-            endpoint.address.clone(),
-        ]);
-        if test {
-            args.push("exit".into());
+        if interactive {
+            args.push("-t".into());
+        } else {
+            args.extend([
+                "-NT".into(),
+                "-o".into(),
+                "ClearAllForwardings=yes".into(),
+                "-o".into(),
+                "PermitLocalCommand=no".into(),
+                "-o".into(),
+                "ForkAfterAuthentication=no".into(),
+            ]);
         }
-        let terminal = terminal::open(id, "ssh".into(), args, bridge.environment()?)?;
+        args.extend(["--".into(), endpoint.address.clone()]);
+        logging::record_ssh(
+            if interactive {
+                Event::SshTerminalStarted
+            } else {
+                Event::SshTestStarted
+            },
+            attempt,
+        );
         Ok((
-            terminal,
+            args,
+            environment,
             Self {
+                attempt,
                 trace,
                 control,
                 _jump_config: jump.map(|(path, _)| path),
@@ -179,8 +221,10 @@ impl SshSession {
         let log = String::from_utf8_lossy(&log);
         let authenticated = log.lines().any(authenticated_line);
         let result = if authenticated {
+            logging::record_ssh(Event::SshConnected, self.attempt);
             ConnectionResult::Connected
         } else if cancelled {
+            logging::record_ssh(Event::SshCancelled, self.attempt);
             ConnectionResult::Cancelled
         } else if ended {
             let detail: String = log
@@ -192,13 +236,32 @@ impl SshSession {
                 .filter(|c| !c.is_control())
                 .take(220)
                 .collect();
-            let error = if log.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
-                "SSH 主机指纹发生变化。请先核对服务器的新指纹。".to_owned()
+            let (event, error) = if log.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
+                (
+                    Event::SshHostKeyFailed,
+                    "SSH 主机指纹发生变化。请先核对服务器的新指纹。".to_owned(),
+                )
+            } else if detail.contains("Host key verification failed") {
+                (
+                    Event::SshHostKeyFailed,
+                    format!("SSH 主机指纹校验未通过。{detail}"),
+                )
+            } else if detail.contains("Permission denied (") {
+                (
+                    Event::SshAuthDenied,
+                    format!(
+                        "SSH 认证未通过。请核对主机的用户名和认证方式，或在编辑主机中更新凭据。{detail}"
+                    ),
+                )
             } else if detail.is_empty() {
-                "SSH 连接失败。请检查系统 OpenSSH 和连接配置。".to_owned()
+                (
+                    Event::SshFailed,
+                    "SSH 连接失败。请检查系统 OpenSSH 和连接配置。".to_owned(),
+                )
             } else {
-                format!("SSH 连接失败。{detail}")
+                (Event::SshFailed, format!("SSH 连接失败。{detail}"))
             };
+            logging::record_ssh(event, self.attempt);
             ConnectionResult::Failed(error)
         } else {
             return None;
@@ -206,6 +269,71 @@ impl SshSession {
         self.pending = false;
         self.bridge = None;
         Some(result)
+    }
+}
+
+pub(crate) struct ConnectionTest {
+    child: tokio::process::Child,
+    ssh: SshSession,
+    deadline: tokio::time::Instant,
+}
+
+pub(crate) enum TestUpdate {
+    Prompt(Prompt),
+    Finished(ConnectionResult),
+}
+
+impl ConnectionTest {
+    pub(crate) fn open(
+        endpoint: &Endpoint,
+        hops: &[Endpoint],
+        credential: Source,
+    ) -> io::Result<Self> {
+        let (args, environment, ssh) = SshSession::prepare(endpoint, hops, credential, false)?;
+        let mut command = tokio::process::Command::new("ssh");
+        command
+            .args(args)
+            .envs(environment)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        let child = command
+            .spawn()
+            .inspect_err(|_| logging::record_ssh(Event::SshFailed, ssh.attempt))?;
+        Ok(Self {
+            child,
+            ssh,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(60),
+        })
+    }
+
+    pub(crate) async fn next(&mut self) -> TestUpdate {
+        loop {
+            let ended = match self.child.try_wait() {
+                Ok(status) => status.is_some(),
+                Err(error) => {
+                    logging::record_ssh(Event::SshFailed, self.ssh.attempt);
+                    return TestUpdate::Finished(ConnectionResult::Failed(format!(
+                        "无法读取 SSH 测试结果。{error}"
+                    )));
+                }
+            };
+            if let Some(result) = self.ssh.observe(ended, false) {
+                return TestUpdate::Finished(result);
+            }
+            if tokio::time::Instant::now() >= self.deadline {
+                logging::record_ssh(Event::SshTestTimedOut, self.ssh.attempt);
+                return TestUpdate::Finished(ConnectionResult::Failed("SSH 连接测试超时。".into()));
+            }
+            if let Some(prompt) = self.ssh.next_prompt() {
+                self.deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+                return TestUpdate::Prompt(prompt);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }
 

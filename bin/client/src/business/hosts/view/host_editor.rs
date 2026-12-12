@@ -1,21 +1,22 @@
 use iced::{
     Fill, Length, Padding, Theme, color,
     widget::{
-        Space, button, checkbox, column, container, opaque, pick_list, responsive, row, scrollable,
+        Space, button, checkbox, column, container, opaque, responsive, row, scrollable,
         stack, text, text_input,
     },
 };
 
 use super::{
-    super::{Editor, EditorTab, Event, Field, HOST_EDITOR_SCROLL, Library, Message},
-    View, divider, status_color,
+    super::{Editor, EditorTab, Event, Field, HOST_EDITOR_SCROLL, Library, Message, TEST_INPUT_ID},
+    View, divider,
+    test_animation::TestIndicator,
 };
 use crate::{
     config,
     style::{
         ACCENT, BORDER, Icon, LARGE_PANEL, MUTED, PANEL, RED, SCRIM, TEXT, UiColor, caption, card,
-        heading, icon, input, line_height, primary, quiet, secondary, section_heading, selected,
-        surface, ui_input, ui_text,
+        heading, icon, input, primary, quiet, secondary, section_heading, selected, surface,
+        ui_input, ui_pick_list, ui_text,
     },
     system::{credentials::Secret, ssh::Auth},
 };
@@ -35,9 +36,9 @@ impl Library {
         } else {
             "编辑主机"
         };
-        let enabled = editor.pending.is_none() && !editor.saving;
+        let enabled = editor.test.is_none() && !editor.saving;
 
-        responsive(move |size| {
+        let dialog = responsive(move |size| {
             let width = (size.width - 2.0 * WINDOW_MARGIN).min(MAX_WIDTH);
             let tabs = row![
                 tab("连接信息", EditorTab::Connection, editor.tab),
@@ -84,37 +85,35 @@ impl Library {
             .height(Fill);
 
             let mut footer = column![divider()];
-            if let Some(error) = &editor.error {
+            let result = editor.current_test_result();
+            let indicator = TestIndicator::new(editor, result, self.animation_frame);
+            let connecting = indicator.connecting();
+            let test_error = result
+                .filter(|_| !connecting)
+                .and_then(|result| result.error.as_deref());
+            if let Some(error) = editor.error.as_deref().or(test_error) {
                 footer = footer.push(
                     container(caption(error).style(RED.text_style()))
                         .padding(Padding::ZERO.top(8).left(INSET).right(INSET)),
                 );
-            } else if let Some((endpoint, status, detail)) = &editor.result
-                && draft.endpoint().is_ok_and(|current| current == *endpoint)
-            {
-                footer = footer.push(
-                    container(caption(detail).style(status_color(*status).text_style()))
-                        .padding(Padding::ZERO.top(8).left(INSET).right(INSET)),
-                );
             }
+            let typography = config::typography();
+            let test_label = ui_text(indicator.label())
+                .width((typography.size * 4.5).ceil())
+                .height((typography.size * typography.line_height).ceil())
+                .align_y(iced::Center)
+                .wrapping(text::Wrapping::None);
             footer = footer.push(
                 container(
                     row![
                         button(
-                            row![
-                                icon(Icon::Activity, TEXT, 14),
-                                ui_text(if editor.pending.is_some() {
-                                    "测试中…"
-                                } else {
-                                    "测试连接"
-                                }),
-                            ]
-                            .spacing(6)
-                            .align_y(iced::Center),
+                            row![indicator.view(), test_label]
+                                .spacing(6)
+                                .align_y(iced::Center),
                         )
                         .style(secondary)
                         .padding([6, 12])
-                        .on_press_maybe(enabled.then_some(Message(Event::Test))),
+                        .on_press_maybe((enabled && !connecting).then_some(Message(Event::Test))),
                         Space::new().width(Fill),
                         button(ui_text("取消"))
                             .style(quiet)
@@ -151,8 +150,24 @@ impl Library {
                     .center(Fill)
                     .style(|theme| surface(theme, SCRIM, 0)),
             )
-        })
-        .into()
+        });
+        if let Some(test) = &editor.test
+            && let Some(prompt) = &test.prompt
+        {
+            stack![
+                dialog,
+                prompt.view(
+                    &test.endpoint.address,
+                    TEST_INPUT_ID,
+                    |input| Message(Event::EditTestPrompt(input)),
+                    Message(Event::ConfirmTestPrompt),
+                    Message(Event::CancelTestPrompt),
+                )
+            ]
+            .into()
+        } else {
+            dialog.into()
+        }
     }
 
     fn host_connection<'a>(&'a self, editor: &'a Editor, compact: bool) -> View<'a> {
@@ -244,14 +259,9 @@ impl Library {
             .iter()
             .find(|choice| choice.group.id == draft.group.id)
             .cloned();
-        let groups = pick_list(groups, group, |choice| {
+        let groups = ui_pick_list(groups, group, |choice| {
             Message(Event::SelectGroup(choice.group))
-        })
-        .width(Fill)
-        .text_line_height(line_height())
-        .text_shaping(text::Shaping::Advanced)
-        .padding([6, 9])
-        .style(editor_pick_list);
+        });
 
         let mut tag_entry = row![
             entry(Field::NewTag, "添加标签", &draft.new_tag).on_submit(Message(Event::AddTag)),
@@ -346,14 +356,9 @@ impl Library {
             .iter()
             .find(|choice| choice.id == draft.library_credential_id)
             .cloned();
-        let picker = pick_list(choices, current, |choice| {
+        let picker = ui_pick_list(choices, current, |choice| {
             Message(Event::SelectHostCredential(choice.id))
-        })
-        .width(Fill)
-        .text_line_height(line_height())
-        .text_shaping(text::Shaping::Advanced)
-        .padding([6, 9])
-        .style(editor_pick_list);
+        });
         let mut fields = vec![field("凭证来源", picker)];
         if draft.library_credential_id.is_some() {
             fields.push(field("方式", ui_text(draft.auth.to_string())));
@@ -375,14 +380,9 @@ impl Library {
             .into();
         }
 
-        let method = pick_list(Auth::ALL, Some(draft.auth), |auth| {
+        let method = ui_pick_list(Auth::ALL, Some(draft.auth), |auth| {
             Message(Event::SelectAuth(auth))
-        })
-        .width(Fill)
-        .text_line_height(line_height())
-        .text_shaping(text::Shaping::Advanced)
-        .padding([6, 9])
-        .style(editor_pick_list);
+        });
         fields.push(field("方式", method));
         let mut clear_password = None;
         let description = match draft.auth {
@@ -542,7 +542,7 @@ impl std::fmt::Display for HopChoice {
 
 fn route<'a>(library: &'a Library, editor: &'a Editor) -> View<'a> {
     let draft = &editor.draft;
-    let active = editor.pending.is_none() && !editor.saving;
+    let active = editor.test.is_none() && !editor.saving;
     let mut nodes = column![
         heading("连接链路"),
         caption("本机 → 按顺序连接下列跳板 → 目标主机")
@@ -601,11 +601,8 @@ fn route<'a>(library: &'a Library, editor: &'a Editor) -> View<'a> {
         .collect();
     if active && draft.jump_ids.len() < 6 && !choices.is_empty() {
         nodes = nodes.push(
-            pick_list(choices, None::<HopChoice>, |h| Message(Event::AddHop(h.id)))
-                .placeholder("添加跳板主机")
-                .width(Fill)
-                .padding([6, 9])
-                .style(editor_pick_list),
+            ui_pick_list(choices, None, |h: HopChoice| Message(Event::AddHop(h.id)))
+                .placeholder("添加跳板主机"),
         );
     } else if draft.jump_ids.len() < 6 && choices.is_empty() {
         nodes = nodes.push(caption(
@@ -680,15 +677,5 @@ fn editor_input(theme: &Theme, status: text_input::Status) -> text_input::Style 
     if !matches!(status, text_input::Status::Focused { .. }) {
         style.border.width = 0.0;
     }
-    style
-}
-
-fn editor_pick_list(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
-    let mut style = pick_list::default(theme, status);
-    style.background = EDITOR_FIELD.resolve(theme).into();
-    style.text_color = TEXT.resolve(theme);
-    style.handle_color = MUTED.resolve(theme);
-    style.border.radius = 6.0.into();
-    style.border.width = 0.0;
     style
 }

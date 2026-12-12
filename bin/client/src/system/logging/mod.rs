@@ -68,7 +68,20 @@ event_catalog! {
     FontWriteFailed => Warn, "config", "font_write_failed";
     LocalTerminalOpened => Debug, "terminal", "local_opened";
     LocalTerminalFailed => Warn, "terminal", "local_open_failed";
+    SshTerminalStarted => Info, "ssh", "terminal_started";
+    SshTestStarted => Info, "ssh", "test_started";
+    SshSavedPasswordSent => Info, "ssh", "saved_password_sent";
+    SshEnteredPasswordSent => Info, "ssh", "entered_password_sent";
+    SshSavedPasswordMissing => Warn, "ssh", "saved_password_missing";
+    SshSavedPasswordUnreadable => Warn, "ssh", "saved_password_unreadable";
+    SshPasswordPrompt => Info, "ssh", "password_prompt";
+    SshPasswordRetry => Warn, "ssh", "password_retry";
+    SshAskpassReplyFailed => Warn, "ssh", "askpass_reply_failed";
     SshConnected => Info, "ssh", "connected";
+    SshAuthDenied => Warn, "ssh", "authentication_denied";
+    SshHostKeyFailed => Warn, "ssh", "host_key_verification_failed";
+    SshTestTimedOut => Warn, "ssh", "test_timed_out";
+    SshCancelled => Info, "ssh", "cancelled";
     SshFailed => Warn, "ssh", "connection_failed";
     DbConnected => Info, "sql", "connected";
     DbConnectFailed => Warn, "sql", "connection_failed";
@@ -85,6 +98,7 @@ struct Entry {
     timestamp_ms: u64,
     event: Event,
     dropped: Option<usize>,
+    attempt: Option<Uuid>,
 }
 
 impl Entry {
@@ -97,6 +111,7 @@ impl Entry {
                 .min(u64::MAX as u128) as u64,
             event,
             dropped: None,
+            attempt: None,
         }
     }
 
@@ -110,6 +125,8 @@ impl Entry {
             event: &'a str,
             #[serde(skip_serializing_if = "Option::is_none")]
             dropped: Option<usize>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            attempt: Option<String>,
         }
         let (level, target, event) = self.event.fields();
         let mut line = serde_json::to_vec(&Line {
@@ -119,6 +136,7 @@ impl Entry {
             target,
             event,
             dropped: self.dropped,
+            attempt: self.attempt.map(|id| id.to_string()),
         })
         .expect("fixed diagnostic fields serialize");
         line.push(b'\n');
@@ -127,12 +145,23 @@ impl Entry {
 }
 
 pub(crate) fn record(event: Event) {
+    enqueue(event, None);
+}
+
+pub(super) fn record_ssh(event: Event, attempt: Uuid) {
+    enqueue(event, Some(attempt));
+}
+
+fn enqueue(event: Event, attempt: Option<Uuid>) {
     if let Ok(state) = SENDER.lock()
         && let Some((level, tx)) = state.as_ref()
         && event.fields().0 >= *level
-        && let Err(TrySendError::Full(_)) = tx.try_send(Entry::new(event))
     {
-        DROPPED.fetch_add(1, Ordering::Relaxed);
+        let mut entry = Entry::new(event);
+        entry.attempt = attempt;
+        if let Err(TrySendError::Full(_)) = tx.try_send(entry) {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -324,6 +353,13 @@ mod tests {
         assert_eq!(value["level"], "warn");
         assert_eq!(value.as_object().unwrap().len(), 5);
         assert_eq!(line.last(), Some(&b'\n'));
+        let mut entry = Entry::new(Event::SshSavedPasswordUnreadable);
+        entry.attempt = Some(Uuid::nil());
+        let value: serde_json::Value = serde_json::from_slice(&entry.line(Uuid::nil())).unwrap();
+        assert_eq!(value["target"], "ssh");
+        assert_eq!(value["event"], "saved_password_unreadable");
+        assert_eq!(value["attempt"], Uuid::nil().to_string());
+        assert_eq!(value.as_object().unwrap().len(), 6);
     }
 
     #[test]

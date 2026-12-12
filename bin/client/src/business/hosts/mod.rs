@@ -7,19 +7,22 @@ use std::collections::HashSet;
 use iced::{
     Element, Point, Task,
     animation::{Animation, Easing},
-    futures::{StreamExt, stream},
+    futures::{SinkExt, StreamExt, stream},
+    task,
     time::{Duration, Instant},
     widget,
 };
 use model::{Draft, host_address, valid_key_path, valid_name, valid_username};
 
+use super::ssh_prompt;
 use crate::style::sidebar_animation;
 use crate::system::{
     credentials::{self, Secret, Source},
-    ssh::{Auth, ConnectionResult, Endpoint, validate_hop, validate_jump_destination},
-    storage::hosts::{
-        CredentialRecord, Group, Host, Inventory, SavedCredential, Status, StatusProbe, Store,
+    ssh::{
+        Auth, ConnectionResult, ConnectionTest, Endpoint, Prompt, TestUpdate, validate_hop,
+        validate_jump_destination,
     },
+    storage::hosts::{CredentialRecord, Group, Host, Inventory, SavedCredential, Status, StatusProbe, Store},
 };
 use uuid::Uuid;
 
@@ -102,7 +105,6 @@ enum Scope {
     Tag(String),
 }
 
-#[derive(Debug, Clone)]
 enum Dialog {
     Host(Box<Editor>),
     Credential(CredentialDraft),
@@ -208,18 +210,44 @@ enum CredentialEdit {
     KeyPath(String),
 }
 
-#[derive(Debug, Clone)]
 struct Editor {
     draft: Draft,
     tab: EditorTab,
     tags_expanded: bool,
     error: Option<String>,
-    pending: Option<u64>,
+    test: Option<EditorTest>,
     saving: bool,
-    result: Option<(Endpoint, Status, String)>,
+    result: Option<TestResult>,
+}
+
+struct EditorTest {
+    token: u64,
+    endpoint: Endpoint,
+    saved: Option<(i64, i64)>,
+    started: Instant,
+    prompt: Option<ssh_prompt::Pending>,
+    corrected_password: Option<Secret>,
+    _task: task::Handle,
+}
+
+struct TestResult {
+    endpoint: Endpoint,
+    status: Status,
+    error: Option<String>,
+    started: Instant,
+    finished: Instant,
 }
 
 const HOST_EDITOR_SCROLL: &str = "host-editor-scroll";
+const TEST_INPUT_ID: &str = "host-test-ssh-input";
+const TEST_WAVE_MIN: Duration = Duration::from_millis(540);
+const TEST_RESULT_DURATION: Duration = Duration::from_millis(520);
+
+impl TestResult {
+    fn animation_start(&self) -> Instant {
+        self.finished.max(self.started + TEST_WAVE_MIN)
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum EditorTab {
@@ -341,6 +369,11 @@ enum Event {
     EditPassword(Secret),
     ClearPassword,
     Test,
+    TestPrompt(u64, Prompt),
+    EditTestPrompt(Secret),
+    ConfirmTestPrompt,
+    CancelTestPrompt,
+    TestFinished(u64, ConnectionResult),
     Connect(i64),
 }
 
@@ -348,20 +381,14 @@ pub(crate) struct Request {
     pub(crate) endpoint: Endpoint,
     pub(crate) hops: Vec<Endpoint>,
     pub(crate) title: String,
-    pub(crate) test: bool,
     pub(crate) credential: Source,
-    target: Target,
+    saved: (i64, i64),
 }
 
 impl Request {
-    pub(crate) fn saved_host(&self) -> Option<i64> {
-        self.target.saved.map(|(host, _)| host)
+    pub(crate) fn saved_host(&self) -> i64 {
+        self.saved.0
     }
-}
-
-struct Target {
-    saved: Option<(i64, i64)>,
-    draft: Option<u64>,
 }
 
 pub(crate) enum Effect {
@@ -796,7 +823,7 @@ impl Library {
                 let choice =
                     id.and_then(|id| self.inventory.credentials.iter().find(|c| c.id == id));
                 if let Some(Dialog::Host(editor)) = &mut self.dialog
-                    && editor.pending.is_none()
+                    && editor.test.is_none() && !editor.saving
                     && (id.is_none() || choice.is_some())
                 {
                     editor.draft.select_credential(choice);
@@ -812,14 +839,56 @@ impl Library {
                     return Effect::Connect(request);
                 }
             }
-            Event::Test => {
-                if let Some(request) = self.test_request() {
-                    return Effect::Connect(Box::new(request));
+            Event::Test => return Effect::Ui(self.start_test()),
+            Event::TestPrompt(token, prompt) => {
+                if let Some(test) = self.editor_test()
+                    && test.token == token
+                {
+                    let prompt = ssh_prompt::Pending::new(prompt);
+                    let requires_input = prompt.requires_input();
+                    test.prompt = Some(prompt);
+                    if requires_input {
+                        return Effect::Ui(widget::operation::focus(widget::Id::new(
+                            TEST_INPUT_ID,
+                        )));
+                    }
                 }
             }
+            Event::EditTestPrompt(input) => {
+                if let Some(prompt) = self.editor_test().and_then(|test| test.prompt.as_mut()) {
+                    prompt.edit(input);
+                }
+            }
+            Event::ConfirmTestPrompt => {
+                if let Some(Dialog::Host(editor)) = &mut self.dialog
+                    && let Some(test) = &mut editor.test
+                    && test
+                        .prompt
+                        .as_ref()
+                        .is_some_and(ssh_prompt::Pending::can_confirm)
+                    && let Some(prompt) = test.prompt.take()
+                {
+                    let correction = if test.endpoint.auth == Auth::Password
+                        && !editor.draft.password.expose().is_empty()
+                    {
+                        prompt.password().cloned()
+                    } else {
+                        None
+                    };
+                    if prompt.confirm()
+                        && let Some(password) = correction
+                    {
+                        test.corrected_password = Some(password);
+                    }
+                }
+            }
+            Event::CancelTestPrompt => {
+                self.cancel_test_prompt();
+            }
+            Event::TestFinished(token, result) => self.finish_test(token, result),
             event => {
                 if let Some(Dialog::Host(editor)) = &mut self.dialog
-                    && editor.pending.is_none()
+                    && editor.test.is_none()
                 {
                     editor.update(event);
                 }
@@ -829,6 +898,9 @@ impl Library {
     }
 
     pub(crate) fn dismiss(&mut self) {
+        if self.cancel_test_prompt() {
+            return;
+        }
         match &self.dialog {
             Some(Dialog::Host(editor)) if editor.saving => {}
             Some(Dialog::Credential(draft)) if draft.saving => {}
@@ -881,6 +953,9 @@ impl Library {
         self.details_visibility.is_animating(self.animation_frame)
             || (!self.checked_hosts.is_empty()
                 && self.batch_bar_entry.is_animating(self.animation_frame))
+            || matches!(&self.dialog, Some(Dialog::Host(editor)) if
+                editor.test.is_some() || editor.current_test_result().is_some_and(|result|
+                    self.animation_frame < result.animation_start() + TEST_RESULT_DURATION))
     }
 
     pub(crate) fn advance_animations(&mut self, at: Instant) {
@@ -904,19 +979,22 @@ impl Library {
     }
 
     pub(crate) fn record(&mut self, request: &Request, result: ConnectionResult) {
-        use crate::system::logging::{self, Event};
-        match &result {
-            ConnectionResult::Connected => logging::record(Event::SshConnected),
-            ConnectionResult::Failed(_) => logging::record(Event::SshFailed),
-            ConnectionResult::Cancelled => {}
-        }
-        let (status, detail) = match result {
-            ConnectionResult::Connected => (Some(Status::Online), "SSH 连接成功。".to_owned()),
-            ConnectionResult::Failed(error) => (Some(Status::Offline), error),
-            ConnectionResult::Cancelled => (None, String::new()),
+        self.record_connection(Some(request.saved), result, true);
+    }
+
+    fn record_connection(
+        &mut self,
+        saved: Option<(i64, i64)>,
+        result: ConnectionResult,
+        record_recent: bool,
+    ) -> Option<(Status, Option<String>)> {
+        let (status, error) = match result {
+            ConnectionResult::Connected => (Status::Online, None),
+            ConnectionResult::Failed(error) => (Status::Offline, Some(error)),
+            ConnectionResult::Cancelled => return None,
         };
-        if let (Some(status), Some((id, attempt))) = (status, request.target.saved) {
-            if status == Status::Online && !request.test {
+        if let Some((id, attempt)) = saved {
+            if status == Status::Online && record_recent {
                 if let Some(store) = &self.store {
                     match store.record_ssh_login(id, attempt) {
                         Ok(()) => self.reload(),
@@ -927,13 +1005,7 @@ impl Library {
                 self.record_host_status(id, attempt, status);
             }
         }
-        if let Some(token) = request.target.draft
-            && let Some(Dialog::Host(editor)) = &mut self.dialog
-            && editor.pending == Some(token)
-        {
-            editor.pending = None;
-            editor.result = status.map(|status| (request.endpoint.clone(), status, detail));
-        }
+        Some((status, error))
     }
 
     fn host(&self, id: i64) -> Option<&Host> {
@@ -1000,7 +1072,7 @@ impl Library {
             tab: EditorTab::default(),
             tags_expanded: false,
             error: None,
-            pending: None,
+            test: None,
             saving: false,
             result: None,
         })));
@@ -1107,14 +1179,71 @@ impl Library {
         }
     }
 
-    fn test_request(&mut self) -> Option<Request> {
-        let Some(Dialog::Host(editor)) = &mut self.dialog else {
-            return None;
-        };
-        if editor.pending.is_some() {
-            return None;
+    fn editor_test(&mut self) -> Option<&mut EditorTest> {
+        match &mut self.dialog {
+            Some(Dialog::Host(editor)) => editor.test.as_mut(),
+            _ => None,
         }
-        let endpoint = editor.endpoint()?;
+    }
+
+    fn cancel_test_prompt(&mut self) -> bool {
+        if let Some(Dialog::Host(editor)) = &mut self.dialog
+            && editor
+                .test
+                .as_ref()
+                .is_some_and(|test| test.prompt.is_some())
+        {
+            editor.test = None;
+            return true;
+        }
+        false
+    }
+
+    fn finish_test(&mut self, token: u64, result: ConnectionResult) {
+        let Some(Dialog::Host(editor)) = &mut self.dialog else {
+            return;
+        };
+        let Some(test) = editor.test.take_if(|test| test.token == token) else {
+            return;
+        };
+        let finished = Instant::now();
+        let outcome = self.record_connection(test.saved, result, false);
+        if let Some(Dialog::Host(editor)) = &mut self.dialog {
+            if matches!(outcome, Some((Status::Online, _)))
+                && let Some(password) = test.corrected_password
+            {
+                // A corrected password belongs to this form, not every host
+                // that references the shared library entry.
+                editor.draft.select_credential(None);
+                editor.draft.password = password;
+            }
+            editor.result = outcome.map(|(status, error)| TestResult {
+                endpoint: test.endpoint,
+                status,
+                error,
+                started: test.started,
+                finished,
+            });
+        }
+        self.animation_frame = finished;
+    }
+
+    fn library_secret(&self, id: Option<i64>) -> Option<String> {
+        self.inventory.credentials.iter().find(|record| Some(record.id) == id)?
+            .secret_id.clone()
+    }
+
+    fn start_test(&mut self) -> Task<Message> {
+        let Some(Dialog::Host(editor)) = &mut self.dialog else {
+            return Task::none();
+        };
+        if editor.test.is_some() {
+            return Task::none();
+        }
+        editor.result = None;
+        let Some(endpoint) = editor.endpoint() else {
+            return Task::none();
+        };
         let hops = match resolve_hops(
             &self.inventory,
             editor.draft.id,
@@ -1124,28 +1253,19 @@ impl Library {
             Ok(hops) => hops,
             Err(reason) => {
                 editor.error = Some(reason.into());
-                return None;
+                return Task::none();
             }
         };
         self.next_test += 1;
         let token = self.next_test;
-        editor.pending = Some(token);
-        editor.result = None;
         let id = editor.draft.id;
         let library_id = editor.draft.library_credential_id;
         let supplied = (matches!(endpoint.auth, Auth::Password | Auth::IdentityFile)
             && !editor.draft.password.expose().is_empty())
         .then(|| editor.draft.password.clone());
         let reuse = supplied.is_none() && (!editor.draft.clear_password || library_id.is_some());
-        let library_secret = library_id.and_then(|id| {
-            self.inventory
-                .credentials
-                .iter()
-                .find(|c| c.id == id)?
-                .secret_id
-                .clone()
-        });
         let editor_hops = editor.draft.jump_ids.clone();
+        let library_secret = self.library_secret(library_id);
         let matching = id.and_then(|id| self.host(id)).filter(|host| {
             host.endpoint == endpoint
                 && host.jump_ids == editor_hops
@@ -1163,17 +1283,46 @@ impl Library {
                 .or(saved_credential)
                 .map_or(Source::Prompt, Source::Saved)
         };
-        Some(Request {
-            title: format!("测试 · {}", endpoint.address),
-            endpoint,
-            hops,
-            test: true,
-            credential,
-            target: Target {
+        let tested = endpoint.clone();
+        let (task, handle) = Task::run(
+            iced::stream::channel(1, async move |mut updates| {
+                let result = match ConnectionTest::open(&endpoint, &hops, credential) {
+                    Ok(mut test) => loop {
+                        match test.next().await {
+                            TestUpdate::Prompt(prompt) => {
+                                if updates
+                                    .send(Event::TestPrompt(token, prompt))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            TestUpdate::Finished(result) => break result,
+                        }
+                    },
+                    Err(error) => {
+                        ConnectionResult::Failed(format!("无法启动系统 OpenSSH。{error}"))
+                    }
+                };
+                let _ = updates.send(Event::TestFinished(token, result)).await;
+            }),
+            Message,
+        )
+        .abortable();
+        self.animation_frame = Instant::now();
+        if let Some(Dialog::Host(editor)) = &mut self.dialog {
+            editor.test = Some(EditorTest {
+                token,
+                endpoint: tested,
                 saved,
-                draft: Some(token),
-            },
-        })
+                started: self.animation_frame,
+                prompt: None,
+                corrected_password: None,
+                _task: handle.abort_on_drop(),
+            });
+        }
+        task
     }
 
     fn save_category(&mut self) {
@@ -1265,9 +1414,7 @@ impl Library {
         let (Some(_), Some(Dialog::Host(editor))) = (&self.store, &mut self.dialog) else {
             return Task::none();
         };
-        if editor.pending.is_some()
-            || (!editor.draft.new_tag.trim().is_empty() && !editor.add_tag())
-        {
+        if editor.test.is_some() || (!editor.draft.new_tag.trim().is_empty() && !editor.add_tag()) {
             return Task::none();
         }
         let Some(endpoint) = editor.endpoint() else {
@@ -1286,11 +1433,7 @@ impl Library {
             editor.error = Some(reason.to_owned());
             return Task::none();
         }
-        let status = editor
-            .result
-            .as_ref()
-            .filter(|(tested, ..)| tested == &endpoint)
-            .map(|(_, status, _)| *status);
+        let status = editor.current_test_result().map(|result| result.status);
         let draft = editor.draft.clone();
         editor.saving = true;
         Task::perform(
@@ -1359,12 +1502,8 @@ impl Library {
             endpoint: host.endpoint,
             hops,
             title: host.name,
-            test: false,
             credential: host.credential_id.map_or(Source::Prompt, Source::Saved),
-            target: Target {
-                saved: Some(saved),
-                draft: None,
-            },
+            saved,
         }))
     }
 
@@ -1521,6 +1660,14 @@ fn resolve_hops(
 }
 
 impl Editor {
+    fn current_test_result(&self) -> Option<&TestResult> {
+        self.result.as_ref().filter(|result| {
+            self.draft
+                .endpoint()
+                .is_ok_and(|endpoint| endpoint == result.endpoint)
+        })
+    }
+
     fn endpoint(&mut self) -> Option<Endpoint> {
         match self.draft.endpoint() {
             Ok(endpoint) => {
@@ -1657,11 +1804,112 @@ mod store_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{Auth, CredentialRecord, Draft, Field, Source, commit_host_to, credentials};
+    use super::{Auth, CredentialRecord, Draft, Source, commit_host_to, credentials};
     use super::{
-        Collection, CredentialEdit, CredentialKind, Dialog, Event, Group, Library, Message, Scope,
-        Secret, Store, WorkspacePage, commit_credential,
+        Collection, ConnectionResult, CredentialEdit, CredentialKind, Dialog, Effect, Event, Field,
+        Group, Library, Message, Scope, Secret, Status, Store, WorkspacePage, commit_credential,
     };
+
+    #[test]
+    fn connection_test_stays_in_the_editor_and_ignores_a_cancelled_attempt() -> rusqlite::Result<()>
+    {
+        let mut library = Library::with_store(Ok(Store::in_memory()?));
+        let start_test = |library: &mut Library| {
+            library.update(Message(Event::OpenHost(None)));
+            library.update(Message(Event::EditField(
+                Field::Address,
+                "127.0.0.1".into(),
+            )));
+            assert!(matches!(
+                library.update(Message(Event::Test)),
+                Effect::Ui(_)
+            ));
+            library.editor_test().expect("running test").token
+        };
+        let cancelled = start_test(&mut library);
+        library.dismiss();
+        let current = start_test(&mut library);
+
+        library.update(Message(Event::TestFinished(
+            cancelled,
+            ConnectionResult::Connected,
+        )));
+        assert_eq!(library.editor_test().expect("current test").token, current);
+        library.update(Message(Event::TestFinished(
+            current,
+            ConnectionResult::Connected,
+        )));
+        let Some(Dialog::Host(editor)) = &library.dialog else {
+            panic!("test should leave the host editor open");
+        };
+        assert!(editor.test.is_none());
+        assert_eq!(
+            editor.current_test_result().map(|result| result.status),
+            Some(Status::Online)
+        );
+        assert!(library.animations_running());
+
+        let current = start_test(&mut library);
+        library.update(Message(Event::TestFinished(
+            current,
+            ConnectionResult::Failed("Connection refused".into()),
+        )));
+        let Some(Dialog::Host(editor)) = &library.dialog else {
+            panic!("failed tests should also leave the host editor open");
+        };
+        let result = editor.current_test_result().expect("failed test result");
+        assert_eq!(result.status, Status::Offline);
+        assert_eq!(result.error.as_deref(), Some("Connection refused"));
+        let animation_end = result.animation_start() + super::TEST_RESULT_DURATION;
+        assert!(library.animations_running());
+        library.advance_animations(animation_end);
+        assert!(!library.animations_running());
+        Ok(())
+    }
+
+    #[test]
+    fn successful_password_retry_updates_the_draft_before_saving() -> rusqlite::Result<()> {
+        use crate::system::ssh::{Prompt, PromptKind};
+        use std::sync::mpsc;
+
+        let mut library = Library::with_store(Ok(Store::in_memory()?));
+        library.update(Message(Event::OpenHost(None)));
+        library.update(Message(Event::EditField(
+            Field::Address,
+            "127.0.0.1".into(),
+        )));
+        library.update(Message(Event::EditPassword(Secret::new("initial".into()))));
+
+        for (result, expected) in [
+            (ConnectionResult::Failed("Denied".into()), "initial"),
+            (ConnectionResult::Connected, "corrected"),
+        ] {
+            library.update(Message(Event::Test));
+            let token = library.editor_test().expect("running test").token;
+            let (reply, received) = mpsc::channel();
+            library.update(Message(Event::TestPrompt(
+                token,
+                Prompt {
+                    kind: PromptKind::Input {
+                        text: String::new(),
+                        password: true,
+                    },
+                    reply,
+                },
+            )));
+            library.update(Message(Event::EditTestPrompt(Secret::new(
+                "corrected".into(),
+            ))));
+            library.update(Message(Event::ConfirmTestPrompt));
+            assert_eq!(received.try_recv().unwrap().expose(), "corrected");
+            library.update(Message(Event::TestFinished(token, result)));
+            let Some(Dialog::Host(editor)) = &library.dialog else {
+                panic!("the test should leave the host editor open");
+            };
+            assert_eq!(editor.draft.password.expose(), expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn current_sidebar_selection_returns_from_credentials_to_hosts() -> rusqlite::Result<()> {
@@ -1799,19 +2047,14 @@ mod tests {
             assert_eq!(editor.draft.key_path, "~/keys/demo");
             assert!(editor.draft.password.expose().is_empty());
         }
-        let request = library
-            .test_request()
-            .expect("test uses the chosen credential");
-        assert!(matches!(request.credential, Source::Saved(id) if id == "fake-reference"));
-        let Some(Dialog::Host(editor)) = &mut library.dialog else {
+        assert_eq!(library.library_secret(Some(id)).as_deref(), Some("fake-reference"));
+        library.update(Message(Event::EditField(Field::User, "different".into())));
+        let Some(Dialog::Host(editor)) = &library.dialog else {
             panic!("missing host editor");
         };
-        editor.pending = None;
-        library.update(Message(Event::EditField(Field::User, "different".into())));
-        let request = library
-            .test_request()
-            .expect("manual profile remains valid");
-        assert!(matches!(request.credential, Source::Prompt));
+        assert!(editor.draft.library_credential_id.is_none());
+        assert!(editor.draft.password.expose().is_empty());
+        assert!(library.library_secret(editor.draft.library_credential_id).is_none());
         Ok(())
     }
 
@@ -1875,7 +2118,7 @@ mod tests {
                 .unwrap();
             assert_eq!(other.credential_id.as_deref(), Some(reference.as_str()));
             assert_eq!(
-                Source::Saved(reference.clone()).resolve().unwrap().expose(),
+                Source::Saved(reference.clone()).resolve().unwrap().unwrap().expose(),
                 "synthetic-not-a-real-secret"
             );
             credentials::remove(&reference).unwrap();

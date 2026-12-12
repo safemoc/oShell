@@ -3,17 +3,16 @@ use crate::style::control::button;
 mod remote;
 use crate::{
     style::{
-        self, ACCENT, ACCENT_SURFACE, BORDER, CANVAS, FIELD, GOLD, HOSTS_PANEL, Icon, MUTED, PANEL,
-        RED, TEXT, caption, heading, icon, quiet, secondary, surface, ui_input, ui_text,
+        self, ACCENT, CANVAS, GOLD, HOSTS_PANEL, Icon, MUTED, PANEL, RED, TEXT, caption, heading,
+        icon, quiet, secondary, surface, ui_input, ui_pick_list, ui_text,
     },
     system::transfer::{self, Entry, Kind, Listing},
 };
 use iced::{
-    Border, Color, Element, Fill, Length, Shadow, Task, Theme, Vector,
-    overlay::menu,
+    Element, Fill, Task,
     widget::{
-        Space, button as native_button, column, container, mouse_area, pick_list, row, rule,
-        scrollable, sensor, text::Wrapping,
+        Space, button as native_button, column, container, mouse_area, row, rule, scrollable,
+        sensor, text::Wrapping,
     },
 };
 use std::{
@@ -576,63 +575,11 @@ fn host_picker(hosts: Vec<HostChoice>, selected: Option<i64>) -> Element<'static
     }
 
     let selected = hosts.iter().find(|host| Some(host.id) == selected).cloned();
-    let menu_height = if hosts.len() > 6 {
-        Length::Fixed(218.0)
-    } else {
-        Length::Shrink
-    };
-    pick_list(hosts, selected, Message::Pick)
+    ui_pick_list(hosts, selected, Message::Pick)
         .placeholder("选择 SSH 主机")
-        .width(Fill)
-        .menu_height(menu_height)
         .padding([8, 11])
         .text_size(12)
-        .text_line_height(style::line_height())
-        .text_shaping(iced::widget::text::Shaping::Advanced)
-        .handle(pick_list::Handle::Arrow {
-            size: Some(iced::Pixels(12.0)),
-        })
-        .style(host_picker_style)
-        .menu_style(host_menu_style)
         .into()
-}
-
-fn host_picker_style(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
-    let (background, line, handle) = match status {
-        pick_list::Status::Active => (PANEL, BORDER, MUTED),
-        pick_list::Status::Hovered => (FIELD, BORDER, TEXT),
-        pick_list::Status::Opened { .. } => (FIELD, ACCENT, ACCENT),
-    };
-    pick_list::Style {
-        text_color: TEXT.resolve(theme),
-        placeholder_color: MUTED.resolve(theme),
-        handle_color: handle.resolve(theme),
-        background: background.resolve(theme).into(),
-        border: Border {
-            color: line.resolve(theme),
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-    }
-}
-
-fn host_menu_style(theme: &Theme) -> menu::Style {
-    menu::Style {
-        background: PANEL.resolve(theme).into(),
-        border: Border {
-            color: BORDER.resolve(theme),
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        text_color: TEXT.resolve(theme),
-        selected_text_color: TEXT.resolve(theme),
-        selected_background: ACCENT_SURFACE.resolve(theme).into(),
-        shadow: Shadow {
-            color: Color::BLACK.scale_alpha(if style::is_light(theme) { 0.13 } else { 0.32 }),
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 12.0,
-        },
-    }
 }
 
 fn pane_card<'a>(pane: iced::widget::Column<'a, Message>, narrow: bool) -> Element<'a, Message> {
@@ -723,7 +670,7 @@ fn action(label: &'static str, message: Option<Message>) -> Element<'static, Mes
     .into()
 }
 
-fn action_style(theme: &Theme, status: native_button::Status) -> native_button::Style {
+fn action_style(theme: &iced::Theme, status: native_button::Status) -> native_button::Style {
     if status == native_button::Status::Disabled {
         native_button::Style {
             text_color: MUTED.resolve(theme).scale_alpha(0.6),
@@ -806,20 +753,6 @@ mod tests {
         assert_eq!(files.remote, Some(3));
         assert_eq!(files.path, home);
         assert_eq!(files.request, 0);
-    }
-
-    #[test]
-    fn file_picker_uses_rounded_themed_surfaces() {
-        for theme in [Theme::Dark, Theme::Light] {
-            let base = host_picker_style(&theme, pick_list::Status::Active);
-            let opened = host_picker_style(&theme, pick_list::Status::Opened { is_hovered: false });
-            let menu = host_menu_style(&theme);
-            assert_eq!(base.border.radius, 8.0.into());
-            assert_eq!(menu.border.radius, base.border.radius);
-            assert_eq!(base.background, menu.background);
-            assert_ne!(base.border.color, opened.border.color);
-            assert_ne!(menu.background, menu.selected_background);
-        }
     }
 
     #[test]

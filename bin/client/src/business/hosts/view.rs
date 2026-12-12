@@ -3,6 +3,7 @@ use std::fmt;
 mod host_editor;
 mod overlays;
 mod slide_in;
+mod test_animation;
 
 use iced::{
     Border, Color, Element, Fill, Length, Padding, Point, Rectangle, Renderer, Shadow, Shrink,

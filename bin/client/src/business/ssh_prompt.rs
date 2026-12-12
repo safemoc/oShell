@@ -3,7 +3,6 @@ use iced::{
     widget::{Space, button, column, container, opaque, row, text},
 };
 
-use super::Message;
 use crate::{
     style::{
         ACCENT, FIELD, PANEL, SCRIM, caption, card, heading, input, primary, quiet, surface,
@@ -15,17 +14,56 @@ use crate::{
     },
 };
 
-pub(super) const INPUT_ID: &str = "ssh-auth-prompt";
-
 pub(super) struct Pending {
-    pub(super) session: u64,
-    pub(super) host: String,
-    pub(super) prompt: Prompt,
-    pub(super) input: Secret,
+    prompt: Prompt,
+    input: Secret,
 }
 
 impl Pending {
-    pub(super) fn view(&self) -> Element<'_, Message> {
+    pub(super) fn new(prompt: Prompt) -> Self {
+        Self {
+            prompt,
+            input: Secret::default(),
+        }
+    }
+
+    pub(super) fn requires_input(&self) -> bool {
+        matches!(self.prompt.kind, PromptKind::Input { .. })
+    }
+
+    pub(super) fn edit(&mut self, input: Secret) {
+        self.input = input;
+    }
+
+    pub(super) fn can_confirm(&self) -> bool {
+        match self.prompt.kind {
+            PromptKind::HostKey { .. } => true,
+            PromptKind::Input { password, .. } => {
+                self.input.valid() && (!password || !self.input.expose().is_empty())
+            }
+        }
+    }
+
+    pub(super) fn password(&self) -> Option<&Secret> {
+        matches!(self.prompt.kind, PromptKind::Input { password: true, .. }).then_some(&self.input)
+    }
+
+    pub(super) fn confirm(self) -> bool {
+        let value = match self.prompt.kind {
+            PromptKind::HostKey { fingerprint, .. } => Secret::new(fingerprint),
+            PromptKind::Input { .. } => self.input,
+        };
+        self.prompt.reply.send(value).is_ok()
+    }
+
+    pub(super) fn view<'a, Message: Clone + 'a>(
+        &'a self,
+        host: &'a str,
+        input_id: &'static str,
+        edit: impl Fn(Secret) -> Message + 'a,
+        confirm: Message,
+        cancel: Message,
+    ) -> Element<'a, Message> {
         let (title, action, detail) = match &self.prompt.kind {
             PromptKind::HostKey {
                 algorithm,
@@ -52,19 +90,19 @@ impl Pending {
                 ]
                 .spacing(13),
             ),
-            PromptKind::Input(prompt) => (
+            PromptKind::Input { text: prompt, .. } => (
                 "SSH 认证",
                 "继续",
                 column![
-                    ui_text(self.host.as_str()).wrapping(text::Wrapping::WordOrGlyph),
+                    ui_text(host).wrapping(text::Wrapping::WordOrGlyph),
                     caption(prompt).wrapping(text::Wrapping::WordOrGlyph),
                     ui_input("输入密码或认证回答", self.input.expose())
-                        .id(INPUT_ID)
+                        .id(input_id)
                         .secure(true)
                         .padding(10)
                         .style(input)
-                        .on_input(|value| Message::EditSshInput(Secret::new(value)))
-                        .on_submit_maybe(self.input.valid().then_some(Message::ConfirmSshPrompt)),
+                        .on_input(move |value| edit(Secret::new(value)))
+                        .on_submit_maybe(self.can_confirm().then(|| confirm.clone())),
                 ]
                 .spacing(11),
             ),
@@ -74,11 +112,11 @@ impl Pending {
             button(ui_text("取消"))
                 .style(quiet)
                 .padding([8, 12])
-                .on_press(Message::CancelSshPrompt),
+                .on_press(cancel),
             button(ui_text(action))
                 .style(primary)
                 .padding([8, 13])
-                .on_press_maybe(self.input.valid().then_some(Message::ConfirmSshPrompt)),
+                .on_press_maybe(self.can_confirm().then_some(confirm)),
         ]
         .spacing(7);
         let panel = container(column![heading(title), detail, footer].spacing(17))
