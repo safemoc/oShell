@@ -158,7 +158,8 @@ fn listing(state: &Commands, narrow: bool) -> Element<'_, Message> {
             .spacing(4)
             .align_y(Center)
         )
-        .padding([5, 8])
+        .compact()
+        .padding([4, 8])
         .style(style::primary)
         .on_press(Message::New),
     ]
