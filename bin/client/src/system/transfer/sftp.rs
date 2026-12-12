@@ -80,6 +80,46 @@ pub(crate) async fn list(target: Target, path: String) -> io::Result<Directory> 
     .map_err(|_| failure("读取远程目录超时"))?
 }
 
+pub(crate) async fn check(target: Target) -> io::Result<()> {
+    timeout(Duration::from_secs(10), Client::connect(target))
+        .await
+        .map_err(|_| failure("SFTP 测试超时"))??;
+    Ok(())
+}
+
+fn editable_child(parent: &str, name: &str) -> io::Result<String> {
+    if !parent.starts_with('/') || name.contains(['\\', ':']) {
+        return Err(failure("请输入同一目录内的文件名"));
+    }
+    let path = child(parent, name).ok_or_else(|| failure("请输入同一目录内的文件名"))?;
+    validate_path(&path)?;
+    Ok(path)
+}
+
+pub(crate) async fn rename(target: Target, parent: &str, old: &str, new: &str) -> io::Result<()> {
+    let source = editable_child(parent, old)?;
+    let destination = editable_child(parent, new)?;
+    if source == destination {
+        return Ok(());
+    }
+    timeout(Duration::from_secs(25), async {
+        let mut client = Client::connect(target).await?;
+        client.rename_entry(&source, &destination).await
+    })
+    .await
+    .map_err(|_| failure("远程重命名超时"))?
+}
+
+pub(crate) async fn delete(target: Target, parent: &str, name: &str, kind: Kind) -> io::Result<()> {
+    let path = editable_child(parent, name)?;
+    timeout(Duration::from_secs(25), async {
+        let mut client = Client::connect(target).await?;
+        client.delete_entry(&path, kind).await
+    })
+    .await
+    .map_err(|_| failure("远程删除超时"))?
+}
+
 pub(crate) async fn upload(target: Target, source: PathBuf, dest: String) -> io::Result<u64> {
     validate_path(&dest)?;
     let md = fs::symlink_metadata(&source).await?;
@@ -343,6 +383,25 @@ impl Client {
         }
     }
 
+    async fn rename_entry(&mut self, source: &str, destination: &str) -> io::Result<()> {
+        self.assert_absent(destination).await?;
+        let mut args = path_arg(source);
+        encode_string(&mut args, destination.as_bytes());
+        // The standard SFTP v3 operation fails if the target exists. Do
+        // not use the posix-rename extension, which can replace it.
+        self.request(18, args).await?.check_status()
+    }
+
+    async fn delete_entry(&mut self, path: &str, expected: Kind) -> io::Result<()> {
+        let found = self.attrs(7, path_arg(path)).await?.kind; // LSTAT; never follow link.
+        let opcode = match (found, expected) {
+            (Kind::Folder, Kind::Folder) => 15, // RMDIR: empty directory only.
+            (Kind::File, Kind::File) | (Kind::Link, Kind::Link) => 13, // REMOVE: no recursion.
+            _ => return Err(failure("所选条目类型已改变或不支持删除，请刷新目录。")),
+        };
+        self.request(opcode, path_arg(path)).await?.check_status()
+    }
+
     async fn open(&mut self, path: &str, flags: u32, permissions: u32) -> io::Result<Vec<u8>> {
         let mut args = path_arg(path);
         args.extend_from_slice(&flags.to_be_bytes());
@@ -587,6 +646,9 @@ mod tests {
         assert!(child("/tmp", "../escape").is_none());
         assert!(child("/tmp", "x\nls").is_none());
         assert_eq!(child("/", "文 件.txt").as_deref(), Some("/文 件.txt"));
+        assert!(editable_child("/tmp", "sub/entry").is_err());
+        assert!(editable_child("/tmp", "sub\\entry").is_err());
+        assert!(editable_child("/tmp", "").is_err());
     }
 
     #[test]
@@ -617,6 +679,71 @@ mod tests {
             let reply = client.request(5, args).await.unwrap();
             assert_eq!(reply.expect(DATA).unwrap().string().unwrap(), b"hello");
             client.close(&handle).await.unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires packaged Linux OpenSSH sftp-server"]
+    fn remote_edit_refuses_overwrite_and_deletes_only_selected_entry() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        std::fs::write(root.join("source"), b"source").unwrap();
+        std::fs::write(root.join("occupied"), b"occupied").unwrap();
+        std::fs::create_dir(root.join("nonempty")).unwrap();
+        std::fs::write(root.join("nonempty/keep"), b"keep").unwrap();
+        std::fs::create_dir(root.join("empty")).unwrap();
+        std::os::unix::fs::symlink(root.join("nonempty"), root.join("link")).unwrap();
+        assert!(editable_child("/tmp", "../other").is_err());
+        assert!(editable_child("/tmp", "sub\\other").is_err());
+        assert!(editable_child(".", "name").is_err());
+        runtime().block_on(async {
+            let mut command = Command::new("/usr/lib/openssh/sftp-server");
+            command.current_dir(root);
+            let mut client = Client::start(command).await.unwrap();
+            let dir = client.list(".").await.unwrap().path;
+            let path = |name| editable_child(&dir, name).unwrap();
+            let source = path("source");
+            let occupied = path("occupied");
+            let destination = path("改 名");
+            assert_eq!(
+                client
+                    .rename_entry(&source, &occupied)
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::AlreadyExists
+            );
+            assert_eq!(std::fs::read(root.join("source")).unwrap(), b"source");
+            assert_eq!(std::fs::read(root.join("occupied")).unwrap(), b"occupied");
+            client.rename_entry(&source, &destination).await.unwrap();
+            assert!(!root.join("source").exists());
+            assert_eq!(std::fs::read(root.join("改 名")).unwrap(), b"source");
+            assert!(
+                client
+                    .delete_entry(&path("nonempty"), Kind::Folder)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                client
+                    .delete_entry(&path("link"), Kind::Folder)
+                    .await
+                    .is_err()
+            );
+            client
+                .delete_entry(&path("link"), Kind::Link)
+                .await
+                .unwrap();
+            assert!(std::fs::symlink_metadata(root.join("link")).is_err());
+            assert_eq!(std::fs::read(root.join("nonempty/keep")).unwrap(), b"keep");
+            client
+                .delete_entry(&path("empty"), Kind::Folder)
+                .await
+                .unwrap();
+            client.delete_entry(&destination, Kind::File).await.unwrap();
+            assert!(!root.join("empty").exists());
+            assert!(!root.join("改 名").exists());
         });
     }
 
