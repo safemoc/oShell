@@ -144,7 +144,7 @@ impl Files {
                 .find(|h| Some(h.id) == self.remote)
                 .map_or_else(|| "SSH 主机".into(), |host| host.name.clone());
             container(caption(label).wrapping(Wrapping::None))
-                .padding([4, 6])
+                .padding([6, 8])
                 .width(Fill)
                 .clip(true)
                 .style(|theme| surface(theme, PANEL, 8))
@@ -178,7 +178,7 @@ impl Files {
         };
         let controls = controls
             .push(container(choice).width(if header_wide {
-                iced::Length::Fixed(186.0)
+                iced::Length::Fixed(244.0)
             } else {
                 Fill
             }))

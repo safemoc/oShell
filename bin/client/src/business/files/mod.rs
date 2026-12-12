@@ -579,7 +579,7 @@ fn host_picker(hosts: Vec<HostChoice>, selected: Option<i64>) -> Element<'static
             .spacing(7),
         )
         .width(Fill)
-        .padding([4, 6])
+        .padding([6, 8])
         .style(|theme| surface(theme, PANEL, 8))
         .into();
     }
@@ -587,7 +587,7 @@ fn host_picker(hosts: Vec<HostChoice>, selected: Option<i64>) -> Element<'static
     let selected = hosts.iter().find(|host| Some(host.id) == selected).cloned();
     ui_pick_list(hosts, selected, Message::Pick)
         .placeholder("选择 SSH 主机")
-        .padding([4, 6])
+        .padding([6, 8])
         .text_size(12)
         .into()
 }
