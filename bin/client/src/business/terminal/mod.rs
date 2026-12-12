@@ -2,7 +2,6 @@ mod completion;
 mod completion_catalog;
 mod monitor;
 mod paste_prompt;
-mod ssh_prompt;
 
 use std::time::Duration;
 
@@ -22,13 +21,14 @@ use iced_term::{
 use super::{
     command_templates::Commands,
     hosts::{Library, Request},
+    ssh_prompt,
 };
 use crate::{
     config::{self, MultilinePaste},
     style::{self, Icon, MUTED, RED, SIDEBAR, TEXT, icon, quiet, selected, ui_text},
     system::{
         credentials::Secret,
-        ssh::{ConnectionResult, PromptKind, SshSession},
+        ssh::{ConnectionResult, SshSession},
         terminal::{
             BashPrompt, color_palette,
             metrics::{Sample, Target},
@@ -36,6 +36,14 @@ use crate::{
         },
     },
 };
+
+const SSH_INPUT_ID: &str = "ssh-auth-prompt";
+
+struct SessionPrompt {
+    session: u64,
+    host: String,
+    pending: ssh_prompt::Pending,
+}
 
 pub(crate) struct Terminals {
     sessions: Vec<Session>,
@@ -47,7 +55,7 @@ pub(crate) struct Terminals {
     path_scan_started: bool,
     monitor: monitor::Monitor,
     terminal_error: Option<String>,
-    ssh_prompt: Option<ssh_prompt::Pending>,
+    ssh_prompt: Option<SessionPrompt>,
     context_menu: Option<(u64, iced::Point, Size)>,
     paste_policy: MultilinePaste,
     paste_generation: u64,
@@ -532,7 +540,7 @@ impl Terminals {
             }
             Message::EditSshInput(input) => {
                 if let Some(prompt) = &mut self.ssh_prompt {
-                    prompt.input = input;
+                    prompt.pending.edit(input);
                 }
                 Navigation::Stay
             }
@@ -611,14 +619,10 @@ impl Terminals {
         if self
             .ssh_prompt
             .as_ref()
-            .is_some_and(|prompt| prompt.input.valid())
-            && let Some(pending) = self.ssh_prompt.take()
+            .is_some_and(|prompt| prompt.pending.can_confirm())
+            && let Some(prompt) = self.ssh_prompt.take()
         {
-            let value = match pending.prompt.kind {
-                PromptKind::HostKey { fingerprint, .. } => Secret::new(fingerprint),
-                PromptKind::Input(_) => pending.input,
-            };
-            let _ = pending.prompt.reply.send(value);
+            prompt.pending.confirm();
             return active.map_or(Navigation::Stay, Navigation::Select);
         }
         Navigation::Stay
@@ -639,13 +643,7 @@ impl Terminals {
         hosts: &mut Library,
     ) -> Navigation {
         let credential = std::mem::take(&mut request.credential);
-        match SshSession::open(
-            self.next_id,
-            &request.endpoint,
-            &request.hops,
-            request.test,
-            credential,
-        ) {
+        match SshSession::open(self.next_id, &request.endpoint, &request.hops, credential) {
             Ok((terminal, ssh)) => {
                 let id =
                     self.add_terminal(terminal, request.title.clone(), Some((request, ssh)), light);
@@ -654,9 +652,7 @@ impl Terminals {
             Err(error) => {
                 let error = format!("无法启动系统 OpenSSH。{error}");
                 hosts.record(&request, ConnectionResult::Failed(error.clone()));
-                if !request.test {
-                    self.terminal_error = Some(error);
-                }
+                self.terminal_error = Some(error);
                 Navigation::Stay
             }
         }
@@ -681,20 +677,20 @@ impl Terminals {
                 if self.ssh_prompt.is_none()
                     && let Some(prompt) = ssh.next_prompt()
                 {
-                    focus = matches!(prompt.kind, PromptKind::Input(_));
+                    let pending = ssh_prompt::Pending::new(prompt);
+                    focus = pending.requires_input();
                     self.pending_paste = None;
                     self.paste_generation = self.paste_generation.wrapping_add(1);
-                    self.ssh_prompt = Some(ssh_prompt::Pending {
+                    self.ssh_prompt = Some(SessionPrompt {
                         session: session.terminal.id,
                         host: request.endpoint.address.clone(),
-                        prompt,
-                        input: Secret::default(),
+                        pending,
                     });
                 }
             }
         }
         if focus {
-            iced::widget::operation::focus(iced::widget::Id::new(ssh_prompt::INPUT_ID))
+            iced::widget::operation::focus(iced::widget::Id::new(SSH_INPUT_ID))
         } else {
             Task::none()
         }
@@ -753,17 +749,14 @@ impl Terminals {
             self.last_selected = None;
         }
         let mut return_to_hosts = false;
-        if let Some((request, ssh)) = &mut ssh {
-            return_to_hosts = request.test;
-            if let Some(result) = ssh.observe(true, cancelled) {
-                if let ConnectionResult::Failed(error) = &result
-                    && !request.test
-                {
-                    self.terminal_error = Some(error.clone());
-                    return_to_hosts = true;
-                }
-                hosts.record(request, result);
+        if let Some((request, ssh)) = &mut ssh
+            && let Some(result) = ssh.observe(true, cancelled)
+        {
+            if let ConnectionResult::Failed(error) = &result {
+                self.terminal_error = Some(error.clone());
+                return_to_hosts = true;
             }
+            hosts.record(request, result);
         }
         drop(terminal);
         if active == Some(id) {
@@ -790,9 +783,8 @@ impl Terminals {
     ) -> Option<Target> {
         self.sessions.iter().rev().find_map(|session| {
             let (request, ssh) = session.ssh.as_ref()?;
-            if request.test
-                || ssh.pending
-                || request.saved_host() != Some(host)
+            if ssh.pending
+                || request.saved_host() != host
                 || &request.endpoint != endpoint
                 || request.hops != hops
             {
@@ -886,7 +878,14 @@ impl Terminals {
     }
 
     pub(crate) fn prompt_view(&self) -> Option<Element<'_, Message>> {
-        self.ssh_prompt.as_ref().map(ssh_prompt::Pending::view)
+        let prompt = self.ssh_prompt.as_ref()?;
+        Some(prompt.pending.view(
+            &prompt.host,
+            SSH_INPUT_ID,
+            Message::EditSshInput,
+            Message::ConfirmSshPrompt,
+            Message::CancelSshPrompt,
+        ))
     }
 
     pub(crate) fn view(&self, id: u64, commands: &Commands) -> Option<Element<'_, Message>> {

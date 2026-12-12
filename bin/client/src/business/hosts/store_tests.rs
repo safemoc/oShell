@@ -244,9 +244,8 @@ fn collections_follow_authenticated_sessions_and_favorite_actions() -> Result<()
     library.record(&stale, ConnectionResult::Connected);
     assert!(Collection::Offline.includes(library.host(first).unwrap()));
 
-    let mut connection_test = library.mcp_connect(test_only).unwrap();
-    connection_test.test = true;
-    library.record(&connection_test, ConnectionResult::Connected);
+    let connection_test = library.mcp_connect(test_only).unwrap();
+    library.record_connection(Some(connection_test.saved), ConnectionResult::Connected, false);
     let probes = library.store.as_ref().unwrap().start_status_refresh()?;
     let probe = probes.iter().find(|probe| probe.id == test_only).unwrap();
     library.update(Message(Event::HostStatusesRefreshed(vec![(
