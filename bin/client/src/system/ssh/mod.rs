@@ -68,7 +68,7 @@ impl SshSession {
             .prefix("oshell-ssh-")
             .tempfile()?
             .into_temp_path();
-        let bridge = Bridge::start(trace.to_path_buf(), credential)?;
+        let bridge = Bridge::start(trace.to_path_buf(), endpoint, credential)?;
         let control = (cfg!(unix) && !test)
             .then(|| Builder::new().prefix("os-mux-").tempdir().ok())
             .flatten()

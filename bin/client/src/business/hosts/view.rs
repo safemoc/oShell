@@ -901,9 +901,19 @@ fn credential_row(credential: &SavedCredential) -> View<'_> {
     let mut details = column![heading(&credential.name).wrapping(text::Wrapping::WordOrGlyph)]
         .spacing(3)
         .width(Fill);
+    if !credential.username.is_empty() {
+        details = details.push(caption(&credential.username).wrapping(text::Wrapping::WordOrGlyph));
+    }
     let (glyph, kind) = if let Some(path) = &credential.key_path {
         details = details.push(caption(path).wrapping(text::Wrapping::WordOrGlyph));
-        (Icon::Key, "SSH 私钥")
+        (
+            Icon::Key,
+            if credential.secret_id.is_some() {
+                "SSH 私钥 · 已存口令"
+            } else {
+                "SSH 私钥"
+            },
+        )
     } else {
         (Icon::Shield, "密码")
     };
@@ -941,28 +951,45 @@ fn credential_form(draft: &CredentialDraft) -> View<'_> {
         kind_button(CredentialKind::SshKey, "SSH 私钥"),
     ]
     .spacing(6);
-    let secret_field = match draft.kind {
-        CredentialKind::Password => field(
-            "密码",
-            ui_input("输入密码", draft.password.expose())
+    let entry = |label, placeholder, passphrase| {
+        let secret = if passphrase {
+            &draft.passphrase
+        } else {
+            &draft.password
+        };
+        field(
+            label,
+            ui_input(placeholder, secret.expose())
                 .secure(true)
                 .style(input)
                 .padding(8)
-                .on_input(|value| {
-                    Message(Event::EditCredential(CredentialEdit::Password(
-                        Secret::new(value),
-                    )))
+                .on_input(move |value| {
+                    let secret = Secret::new(value);
+                    Message(Event::EditCredential(if passphrase {
+                        CredentialEdit::Passphrase(secret)
+                    } else {
+                        CredentialEdit::Password(secret)
+                    }))
                 })
                 .on_submit(Message(Event::SaveCredential)),
-        ),
-        CredentialKind::SshKey => field(
-            "私钥文件路径",
-            ui_input("例如 ~/.ssh/id_ed25519", &draft.key_path)
-                .style(input)
-                .padding(8)
-                .on_input(|value| Message(Event::EditCredential(CredentialEdit::KeyPath(value))))
-                .on_submit(Message(Event::SaveCredential)),
-        ),
+        )
+    };
+    let secret_field = match draft.kind {
+        CredentialKind::Password => entry("密码", "输入密码", false),
+        CredentialKind::SshKey => column![
+            field(
+                "私钥文件路径",
+                ui_input("例如 ~/.ssh/id_ed25519", &draft.key_path)
+                    .style(input)
+                    .padding(8)
+                    .on_input(
+                        |value| Message(Event::EditCredential(CredentialEdit::KeyPath(value)))
+                    ),
+            ),
+            entry("私钥口令", "可选", true),
+        ]
+        .spacing(12)
+        .into(),
     };
     let body = column![
         field(
@@ -972,6 +999,13 @@ fn credential_form(draft: &CredentialDraft) -> View<'_> {
                 .style(input)
                 .padding(8)
                 .on_input(|value| Message(Event::EditCredential(CredentialEdit::Name(value))))
+        ),
+        field(
+            "用户名",
+            ui_input("留空则不替换主机用户名", &draft.username)
+                .style(input)
+                .padding(8)
+                .on_input(|value| Message(Event::EditCredential(CredentialEdit::Username(value))))
         ),
         field("凭证类型", kinds),
         secret_field,

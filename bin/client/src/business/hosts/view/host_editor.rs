@@ -1,8 +1,8 @@
 use iced::{
     Fill, Length, Padding, Theme, color,
     widget::{
-        Space, button, column, container, opaque, pick_list, responsive, row, scrollable, stack,
-        text, text_input,
+        Space, button, checkbox, column, container, opaque, pick_list, responsive, row, scrollable,
+        stack, text, text_input,
     },
 };
 
@@ -50,7 +50,7 @@ impl Library {
                 row![
                     column![
                         heading(title).size(config::typography().size + 3.0),
-                        caption("连接配置保存在本地数据库，密码交由系统凭据库保存。"),
+                        caption("连接配置保存在本地，密码和私钥口令由系统凭据库管理。"),
                     ]
                     .spacing(4)
                     .width(Fill),
@@ -322,6 +322,59 @@ impl Library {
 
     fn host_auth<'a>(&'a self, editor: &'a Editor) -> View<'a> {
         let draft = &editor.draft;
+        let mut choices = vec![CredentialChoice {
+            id: None,
+            label: "手动填写".to_owned(),
+        }];
+        choices.extend(self.inventory.credentials.iter().map(|credential| {
+            let kind = if credential.key_path.is_some() {
+                "SSH 私钥"
+            } else {
+                "密码"
+            };
+            let label = if credential.username.is_empty() {
+                format!("{} · {kind}", credential.name)
+            } else {
+                format!("{} · {} · {kind}", credential.name, credential.username)
+            };
+            CredentialChoice {
+                id: Some(credential.id),
+                label,
+            }
+        }));
+        let current = choices
+            .iter()
+            .find(|choice| choice.id == draft.library_credential_id)
+            .cloned();
+        let picker = pick_list(choices, current, |choice| {
+            Message(Event::SelectHostCredential(choice.id))
+        })
+        .width(Fill)
+        .text_line_height(line_height())
+        .text_shaping(text::Shaping::Advanced)
+        .padding([6, 9])
+        .style(editor_pick_list);
+        let mut fields = vec![field("凭证来源", picker)];
+        if draft.library_credential_id.is_some() {
+            fields.push(field("方式", ui_text(draft.auth.to_string())));
+            if draft.auth == Auth::IdentityFile {
+                fields.push(field(
+                    "私钥路径",
+                    caption(&draft.key_path).wrapping(text::Wrapping::WordOrGlyph),
+                ));
+            }
+            return column![
+                section("认证", fields),
+                container(caption(
+                    "连接时读取已选凭证；不会在表单中显示密码或私钥口令。"
+                ))
+                .padding([2, 12])
+            ]
+            .spacing(7)
+            .width(Fill)
+            .into();
+        }
+
         let method = pick_list(Auth::ALL, Some(draft.auth), |auth| {
             Message(Event::SelectAuth(auth))
         })
@@ -330,23 +383,37 @@ impl Library {
         .text_shaping(text::Shaping::Advanced)
         .padding([6, 9])
         .style(editor_pick_list);
-        let mut fields = vec![field("方式", method)];
+        fields.push(field("方式", method));
         let mut clear_password = None;
         let description = match draft.auth {
-            Auth::Password => {
+            Auth::Password | Auth::IdentityFile => {
+                let key = draft.auth == Auth::IdentityFile;
+                if key {
+                    fields.push(field(
+                        "私钥路径",
+                        entry(Field::KeyPath, "~/.ssh/id_ed25519", &draft.key_path),
+                    ));
+                }
                 let saved = draft.id.and_then(|id| self.host(id)).is_some_and(|host| {
-                    host.credential_id.is_some()
+                    host.library_credential_id.is_none()
+                        && host.credential_id.is_some()
                         && draft
                             .endpoint()
                             .is_ok_and(|endpoint| endpoint == host.endpoint)
                 });
                 let placeholder = if saved && !draft.clear_password {
-                    "留空保留已保存密码"
+                    if key {
+                        "留空保留已保存口令"
+                    } else {
+                        "留空保留已保存密码"
+                    }
+                } else if key {
+                    "可选，未加密的私钥可留空"
                 } else {
                     ""
                 };
                 fields.push(field(
-                    "密码",
+                    if key { "私钥口令" } else { "密码" },
                     ui_input(placeholder, draft.password.expose())
                         .id("host-password")
                         .secure(true)
@@ -357,7 +424,9 @@ impl Library {
                 if saved {
                     clear_password = Some(
                         button(ui_text(if draft.clear_password {
-                            "撤销移除密码"
+                            "撤销移除"
+                        } else if key {
+                            "移除已保存口令"
                         } else {
                             "移除已保存密码"
                         }))
@@ -366,18 +435,29 @@ impl Library {
                         .on_press(Message(Event::ClearPassword)),
                     );
                 }
-                if saved && !draft.clear_password {
+                fields.push(field(
+                    "复用",
+                    checkbox(draft.credential_name.is_some())
+                        .label("保存到凭证库")
+                        .on_toggle(|save| Message(Event::SaveToCredentialLibrary(save))),
+                ));
+                if let Some(name) = draft.credential_name.as_deref() {
+                    fields.push(field(
+                        "凭证名称",
+                        ui_input("如：公司服务器", name)
+                            .id("host-credential-name")
+                            .padding([6, 9])
+                            .style(editor_input)
+                            .on_input(|name| Message(Event::EditReusableCredentialName(name))),
+                    ));
+                }
+                if key {
+                    "只保存本地私钥路径与可选口令，不复制私钥文件。"
+                } else if saved && !draft.clear_password {
                     "已保存的密码由系统凭据库管理。"
                 } else {
                     "留空可在连接时输入密码。"
                 }
-            }
-            Auth::IdentityFile => {
-                fields.push(field(
-                    "私钥路径",
-                    entry(Field::KeyPath, "~/.ssh/id_ed25519", &draft.key_path),
-                ));
-                "使用指定的私钥文件进行认证。"
             }
             Auth::Agent => "使用 ssh-agent 中已加载的密钥进行认证。",
             Auth::Default => "使用系统 OpenSSH 的默认认证配置。",
@@ -392,6 +472,18 @@ impl Library {
             .spacing(7)
             .width(Fill)
             .into()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CredentialChoice {
+    id: Option<i64>,
+    label: String,
+}
+
+impl std::fmt::Display for CredentialChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
     }
 }
 

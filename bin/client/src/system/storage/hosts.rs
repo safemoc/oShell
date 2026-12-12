@@ -32,6 +32,7 @@ pub(crate) struct Host {
     pub(crate) tags: Vec<String>,
     pub(crate) status: Status,
     pub(crate) credential_id: Option<String>,
+    pub(crate) library_credential_id: Option<i64>,
 }
 
 pub(crate) struct StatusProbe {
@@ -70,8 +71,40 @@ pub(crate) struct Inventory {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SavedCredential {
+    pub(crate) id: i64,
     pub(crate) name: String,
+    pub(crate) username: String,
     pub(crate) key_path: Option<String>,
+    pub(crate) secret_id: Option<String>,
+}
+
+pub(crate) struct CredentialRecord<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) username: &'a str,
+    pub(crate) key_path: Option<&'a str>,
+    pub(crate) secret_id: Option<&'a str>,
+}
+
+impl CredentialRecord<'_> {
+    fn insert(&self, connection: &Connection) -> Result<i64> {
+        let (password, passphrase) = if self.key_path.is_none() {
+            (self.secret_id, None)
+        } else {
+            (None, self.secret_id)
+        };
+        connection.query_row(
+            "INSERT INTO credentials(name,username,password_id,key_path,passphrase_id)
+             VALUES (?1,?2,?3,?4,?5) RETURNING id",
+            params![
+                self.name,
+                self.username,
+                password,
+                self.key_path,
+                passphrase
+            ],
+            |row| row.get(0),
+        )
+    }
 }
 
 pub(crate) struct HostUpdate<'a> {
@@ -82,6 +115,8 @@ pub(crate) struct HostUpdate<'a> {
     pub(crate) jump_ids: &'a [i64],
     pub(crate) tags: &'a [String],
     pub(crate) clear_password: bool,
+    pub(crate) library_credential_id: Option<i64>,
+    pub(crate) new_library_credential: Option<CredentialRecord<'a>>,
 }
 
 pub(crate) struct Store(Connection);
@@ -163,6 +198,21 @@ impl Store {
                 "credential_id",
                 "ALTER TABLE hosts ADD COLUMN credential_id TEXT",
             ),
+            (
+                "credentials",
+                "username",
+                "ALTER TABLE credentials ADD COLUMN username TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "credentials",
+                "passphrase_id",
+                "ALTER TABLE credentials ADD COLUMN passphrase_id TEXT",
+            ),
+            (
+                "hosts",
+                "library_credential_id",
+                "ALTER TABLE hosts ADD COLUMN library_credential_id INTEGER REFERENCES credentials(id) ON DELETE RESTRICT",
+            ),
         ] {
             let exists: bool = transaction.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
@@ -195,18 +245,21 @@ impl Store {
             .query_map([], |row| row.get(0))?
             .collect::<Result<Vec<_>>>()?;
         let credentials = tx
-            .prepare("SELECT name, key_path FROM credentials ORDER BY id DESC")?
+            .prepare("SELECT id, name, username, key_path, COALESCE(password_id, passphrase_id) FROM credentials ORDER BY id DESC")?
             .query_map([], |row| {
                 Ok(SavedCredential {
-                    name: row.get(0)?,
-                    key_path: row.get(1)?,
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    username: row.get(2)?,
+                    key_path: row.get(3)?,
+                    secret_id: row.get(4)?,
                 })
             })?
             .collect::<Result<Vec<_>>>()?;
         let mut hosts: Vec<Host> = tx
             .prepare(
                 "SELECT h.id, h.name, h.address, h.port, h.username, g.id, g.name, h.notes, h.auth,
-                    h.key_path, h.status, h.credential_id, g.parent_id, g.color FROM hosts h LEFT JOIN host_groups g ON h.group_id = g.id
+                    h.key_path, h.status, h.credential_id, g.parent_id, g.color, h.library_credential_id FROM hosts h LEFT JOIN host_groups g ON h.group_id = g.id
              ORDER BY h.name COLLATE NOCASE, h.id",
             )?
             .query_map([], |row| {
@@ -235,6 +288,7 @@ impl Store {
                     },
                     status: Status::from_db(row.get(10)?),
                     credential_id: row.get(11)?,
+                    library_credential_id: row.get(14)?,
                 })
             })?
             .collect::<Result<_>>()?;
@@ -270,17 +324,8 @@ impl Store {
         })
     }
 
-    pub(crate) fn create_credential(
-        &self,
-        name: &str,
-        password_id: Option<&str>,
-        key_path: Option<&str>,
-    ) -> Result<()> {
-        self.0.execute(
-            "INSERT INTO credentials(name, password_id, key_path) VALUES (?1, ?2, ?3)",
-            params![name, password_id, key_path],
-        )?;
-        Ok(())
+    pub(crate) fn create_credential(&self, record: CredentialRecord<'_>) -> Result<i64> {
+        record.insert(&self.0)
     }
 
     pub(crate) fn create_group(
@@ -340,19 +385,40 @@ impl Store {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (old_credential, same_endpoint) = match draft.id {
-            Some(id) => tx.query_row(
-                "SELECT credential_id, address=?2 AND port=?3 AND username=?4 AND auth=?5 AND key_path=?6 FROM hosts WHERE id=?1",
-                params![id, endpoint.address, endpoint.port, endpoint.user, endpoint.auth as i64, endpoint.key_path],
-                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, bool>(1)?)),
-            )?,
-            None => (None, false),
+        let library_id = match draft.new_library_credential {
+            Some(ref record) => Some(record.insert(&tx)?),
+            None => draft.library_credential_id,
         };
-        let credential = new_credential.or_else(|| {
-            (same_endpoint && !draft.clear_password && endpoint.auth == Auth::Password)
+        let (old_credential, old_library_id, same_endpoint) = match draft.id {
+            Some(id) => tx.query_row(
+                "SELECT credential_id, library_credential_id, address=?2 AND port=?3 AND username=?4 AND auth=?5 AND key_path=?6 FROM hosts WHERE id=?1",
+                params![id, endpoint.address, endpoint.port, endpoint.user, endpoint.auth as i64, endpoint.key_path],
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<i64>>(1)?, row.get::<_, bool>(2)?)),
+            )?,
+            None => (None, None, false),
+        };
+        let shared_secret: Option<String> = match library_id {
+            Some(id) => tx.query_row(
+                "SELECT COALESCE(password_id, passphrase_id) FROM credentials
+                 WHERE id=?1 AND (username='' OR username=?2)
+                   AND ((?3=1 AND key_path IS NULL) OR (?3=3 AND key_path=?4))",
+                params![id, endpoint.user, endpoint.auth as i64, endpoint.key_path],
+                |row| row.get(0),
+            )?,
+            None => None,
+        };
+        let credential = if library_id.is_some() {
+            shared_secret.as_deref()
+        } else {
+            new_credential.or_else(|| {
+                (same_endpoint
+                    && old_library_id.is_none()
+                    && !draft.clear_password
+                    && matches!(endpoint.auth, Auth::Password | Auth::IdentityFile))
                 .then_some(old_credential.as_deref())
                 .flatten()
-        });
+            })
+        };
         let name = if draft.name.trim().is_empty() {
             &endpoint.address
         } else {
@@ -369,28 +435,29 @@ impl Store {
             endpoint.auth as i64,
             endpoint.key_path,
             status,
-            credential
+            credential,
+            library_id
         ];
         let id: i64 = match draft.id {
             Some(id) => {
                 let saved = tx.query_row(
                     "UPDATE hosts SET name=?1, address=?2, port=?3, username=?4, group_id=?5,
-                         notes=?6, auth=?7, key_path=?8, credential_id=?10,
-                         status=CASE WHEN address=?2 AND port=?3 AND username=?4 AND auth=?7 AND key_path=?8 AND credential_id IS ?10
+                         notes=?6, auth=?7, key_path=?8, credential_id=?10, library_credential_id=?12,
+                         status=CASE WHEN address=?2 AND port=?3 AND username=?4 AND auth=?7 AND key_path=?8 AND credential_id IS ?10 AND library_credential_id IS ?12
                                      THEN status ELSE ?9 END,
-                         attempt=CASE WHEN address=?2 AND port=?3 AND username=?4 AND auth=?7 AND key_path=?8 AND credential_id IS ?10
+                         attempt=CASE WHEN address=?2 AND port=?3 AND username=?4 AND auth=?7 AND key_path=?8 AND credential_id IS ?10 AND library_credential_id IS ?12
                                       THEN attempt ELSE attempt+1 END
                      WHERE id=?11 RETURNING id",
                     params![name, endpoint.address, endpoint.port, endpoint.user, draft.group_id,
-                        draft.notes.trim(), endpoint.auth as i64, endpoint.key_path, status, credential, id],
+                        draft.notes.trim(), endpoint.auth as i64, endpoint.key_path, status, credential, id, library_id],
                     |row| row.get(0),
                 )?;
                 tx.execute("DELETE FROM host_tags WHERE host_id=?1", [id])?;
                 saved
             }
             None => tx.query_row(
-                "INSERT INTO hosts(name,address,port,username,group_id,notes,auth,key_path,status,credential_id)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) RETURNING id",
+                "INSERT INTO hosts(name,address,port,username,group_id,notes,auth,key_path,status,credential_id,library_credential_id)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) RETURNING id",
                 fields,
                 |row| row.get(0),
             )?,
@@ -418,7 +485,7 @@ impl Store {
         for tag in draft.tags {
             attach_host_tag(&tx, id, tag)?;
         }
-        let removed = (old_credential.as_deref() != credential)
+        let removed = (old_library_id.is_none() && old_credential.as_deref() != credential)
             .then_some(old_credential)
             .flatten();
         tx.commit()?;
@@ -496,7 +563,7 @@ fn attach_host_tag(connection: &Connection, id: i64, tag: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Connection, SavedCredential, Store};
+    use super::{Connection, CredentialRecord, SavedCredential, Store};
 
     #[test]
     fn ordered_routes_persist_and_never_enter_direct_probes() -> rusqlite::Result<()> {
@@ -517,6 +584,8 @@ mod tests {
             jump_ids: jumps,
             tags: &[],
             clear_password: false,
+            library_credential_id: None,
+            new_library_credential: None,
         };
         store.save(update("first", &[]), &endpoint(2222), None, None)?;
         store.save(update("second", &[]), &endpoint(2223), None, None)?;
@@ -566,9 +635,28 @@ mod tests {
         drop(legacy);
 
         let store = Store::initialize(Connection::open(&path)?)?;
-        store.create_credential("服务器", Some("keyring-reference"), None)?;
-        store.create_credential("工作密钥", None, Some("~/.ssh/work key"))?;
-        assert!(store.create_credential("缺少引用", None, None).is_err());
+        store.create_credential(CredentialRecord {
+            name: "服务器",
+            username: "",
+            secret_id: Some("keyring-reference"),
+            key_path: None,
+        })?;
+        store.create_credential(CredentialRecord {
+            name: "工作密钥",
+            username: "",
+            secret_id: None,
+            key_path: Some("~/.ssh/work key"),
+        })?;
+        assert!(
+            store
+                .create_credential(CredentialRecord {
+                    name: "缺少引用",
+                    username: "",
+                    secret_id: None,
+                    key_path: None
+                })
+                .is_err()
+        );
         drop(store);
 
         let store = Store::initialize(Connection::open(&path)?)?;
@@ -578,14 +666,109 @@ mod tests {
             inventory.credentials,
             [
                 SavedCredential {
+                    id: 2,
+                    username: String::new(),
+                    secret_id: None,
                     name: "工作密钥".to_owned(),
                     key_path: Some("~/.ssh/work key".to_owned()),
                 },
                 SavedCredential {
+                    id: 1,
+                    username: String::new(),
+                    secret_id: Some("keyring-reference".into()),
                     name: "服务器".to_owned(),
                     key_path: None,
                 },
             ]
+        );
+        Ok(())
+    }
+    #[test]
+    fn library_refs_are_shared_and_insert_rolls_back_when_host_save_fails() -> rusqlite::Result<()>
+    {
+        use super::HostUpdate;
+        use crate::system::ssh::{Auth, Endpoint};
+        let mut store = Store::in_memory()?;
+        let endpoint = |host: &str| Endpoint {
+            address: host.into(),
+            port: 22,
+            user: "ops".into(),
+            auth: Auth::IdentityFile,
+            key_path: "/tmp/example.key".into(),
+        };
+        let update = |name| HostUpdate {
+            id: None,
+            name,
+            group_id: None,
+            notes: "",
+            jump_ids: &[],
+            tags: &[],
+            clear_password: false,
+            library_credential_id: None,
+            new_library_credential: None,
+        };
+        let record = || CredentialRecord {
+            name: "Demo key",
+            username: "ops",
+            key_path: Some("/tmp/example.key"),
+            secret_id: Some("fake-only-keyring-id"),
+        };
+        assert!(
+            store
+                .save(
+                    HostUpdate {
+                        id: Some(i64::MAX),
+                        new_library_credential: Some(record()),
+                        ..update("missing")
+                    },
+                    &endpoint("example.invalid"),
+                    None,
+                    None
+                )
+                .is_err()
+        );
+        assert!(store.read()?.credentials.is_empty());
+        store.save(
+            HostUpdate {
+                new_library_credential: Some(record()),
+                ..update("first")
+            },
+            &endpoint("first.example.invalid"),
+            None,
+            None,
+        )?;
+        let inventory = store.read()?;
+        let library_id = inventory.credentials[0].id;
+        store.save(
+            HostUpdate {
+                library_credential_id: Some(library_id),
+                ..update("second")
+            },
+            &endpoint("second.example.invalid"),
+            None,
+            None,
+        )?;
+        let host = &inventory.hosts[0];
+        let removed = store.save(
+            HostUpdate {
+                id: Some(host.id),
+                ..update("first")
+            },
+            &endpoint("first.example.invalid"),
+            None,
+            None,
+        )?;
+        assert!(
+            removed.is_none(),
+            "a shared keyring reference is not orphaned"
+        );
+        let inventory = store.read()?;
+        assert!(inventory.hosts[0].library_credential_id.is_none());
+        assert!(inventory.hosts[0].credential_id.is_none());
+        assert_eq!(inventory.hosts[1].library_credential_id, Some(library_id));
+        assert_eq!(
+            inventory.hosts[1].credential_id.as_deref(),
+            Some("fake-only-keyring-id")
         );
         Ok(())
     }
