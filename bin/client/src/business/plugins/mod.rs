@@ -50,7 +50,7 @@ impl Tools {
             Message::Output(_) => {}
             Message::Run(op) => {
                 let value = self.input.text();
-                self.result = Some(transform(op, value.strip_suffix('\n').unwrap_or(&value)));
+                self.result = Some(transform(op, &value));
                 self.output = self
                     .result
                     .as_ref()
