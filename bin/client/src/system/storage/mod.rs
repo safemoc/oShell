@@ -28,3 +28,5 @@ fn open(filename: &str) -> Result<Connection, Box<dyn std::error::Error>> {
     connection.busy_timeout(Duration::from_millis(250))?;
     Ok(connection)
 }
+
+pub(crate) mod workspace_state;

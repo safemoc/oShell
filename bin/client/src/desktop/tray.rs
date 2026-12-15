@@ -1,7 +1,6 @@
-use super::{Message, WindowAction, app_icon};
+use super::{APP_NAME, Message, WindowAction, app_icon};
 
 const ICON: &[u8] = include_bytes!("../../assets/icons/32.png");
-const NAME: &str = env!("CARGO_PKG_NAME");
 
 #[cfg(target_os = "linux")]
 struct Tray {
@@ -12,11 +11,11 @@ struct Tray {
 #[cfg(target_os = "linux")]
 impl ksni::Tray for Tray {
     fn id(&self) -> String {
-        NAME.into()
+        APP_NAME.into()
     }
 
     fn title(&self) -> String {
-        NAME.into()
+        APP_NAME.into()
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
@@ -30,7 +29,7 @@ impl ksni::Tray for Tray {
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         vec![
             ksni::menu::StandardItem {
-                label: format!("显示 {NAME}"),
+                label: format!("显示 {APP_NAME}"),
                 activate: Box::new(|tray: &mut Self| tray.activate(0, 0)),
                 ..Default::default()
             }
@@ -85,7 +84,7 @@ pub(super) fn start(tray: &mut Option<tray_icon::TrayIcon>) -> iced::Task<Messag
     }));
     *tray = TrayIconBuilder::new()
         .with_icon(icon)
-        .with_tooltip(NAME)
+        .with_tooltip(APP_NAME)
         .with_menu_on_left_click(false)
         .build()
         .ok();

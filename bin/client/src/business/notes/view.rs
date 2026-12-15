@@ -17,6 +17,11 @@ const HELP: &str = "记录服务器配置、部署步骤和服务备注。请勿
 pub(super) fn render(notes: &Notes) -> Element<'_, Message> {
     let visible = notes.visible();
     let (nav_width, list_width) = widths(notes.width);
+    let details = if let Some(message) = notes.storage_message {
+        column![container(caption(message)).padding([6, 12]), detail(notes)]
+    } else {
+        column![detail(notes)]
+    };
     let page = style::panel::workspace(row![
         style::panel::pane(
             container(nav(notes, nav_width < 120.0))
@@ -28,7 +33,7 @@ pub(super) fn render(notes: &Notes) -> Element<'_, Message> {
                 .width(list_width)
                 .height(Fill)
         ),
-        style::panel::pane(container(detail(notes)).width(Fill).height(Fill)),
+        style::panel::pane(container(details).width(Fill).height(Fill)),
     ]);
 
     sensor(page)
@@ -311,7 +316,7 @@ fn shorten(input: &str, limit: usize) -> String {
 
 fn detail(notes: &Notes) -> Element<'_, Message> {
     if let Some(draft) = &notes.draft {
-        return editor(draft);
+        return editor(notes, draft);
     }
     let Some(note) = notes.current() else {
         let empty = column![
@@ -409,7 +414,8 @@ fn detail(notes: &Notes) -> Element<'_, Message> {
     .into()
 }
 
-fn editor(draft: &Draft) -> Element<'_, Message> {
+fn editor<'a>(notes: &'a Notes, draft: &'a Draft) -> Element<'a, Message> {
+    let (choices, host) = notes.picker(draft);
     let mut body = column![
         row![
             heading(if draft.id.is_some() {
@@ -422,7 +428,12 @@ fn editor(draft: &Draft) -> Element<'_, Message> {
             round_icon(Icon::Close, "取消", Message::Cancel),
         ]
         .align_y(iced::Center),
-        caption("原型中的笔记仅保存在本次应用会话。").size(style::type_size(style::Type::Small)),
+        caption(
+            notes
+                .storage_message
+                .unwrap_or("笔记保存在本机。关联主机不会发起连接。")
+        )
+        .size(style::type_size(style::Type::Small)),
         ui_input("标题（必填）", &draft.title)
             .id(TITLE_ID)
             .padding(7)
@@ -432,10 +443,9 @@ fn editor(draft: &Draft) -> Element<'_, Message> {
             .padding(7)
             .on_input(Message::Tags)
             .style(style::input),
-        ui_input("主机名称备注（可选，不连接主机）", &draft.host)
-            .padding(7)
-            .on_input(Message::Host)
-            .style(style::input),
+        iced::widget::pick_list(choices, Some(host), Message::Host)
+            .width(Fill)
+            .padding(7),
         style::ui_editor(&draft.body)
             .placeholder("输入笔记正文")
             .on_action(Message::Body)

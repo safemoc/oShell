@@ -20,7 +20,7 @@ pub(crate) struct BashPrompt {
 }
 
 fn bash_prompt() -> io::Result<BashPrompt> {
-    let mut startup = tempfile::NamedTempFile::new()?;
+    let mut startup = tempfile::NamedTempFile::new_in(super::temporary_directory())?;
     let marker = format!("oshell-prompt-{}", uuid::Uuid::new_v4());
     writeln!(startup, "[[ ! -r ~/.bashrc ]] || source ~/.bashrc")?;
     writeln!(startup, "if (( BASH_VERSINFO[0] >= 5 )); then")?;

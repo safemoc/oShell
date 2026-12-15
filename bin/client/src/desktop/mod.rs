@@ -24,6 +24,9 @@ use crate::{
 };
 use chrome::WindowAction;
 
+// Keep this aligned with the installed oShell.desktop entry across Cargo renames.
+const APP_NAME: &str = "oShell";
+
 fn app_icon(bytes: &[u8]) -> image::RgbaImage {
     image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
         .expect("valid bundled oShell icon")
@@ -34,7 +37,7 @@ pub(crate) fn run() -> iced::Result {
     let font = config::typography();
     fonts::configure(font.cjk_family());
     iced::application(Desktop::new, Desktop::update, Desktop::view)
-        .title("oShell")
+        .title(APP_NAME)
         .settings(iced::Settings {
             default_font: font.font(),
             default_text_size: Pixels(font.size),
@@ -54,6 +57,7 @@ struct Desktop {
     files: files::Files,
     commands: command_templates::Commands,
     notes: notes::Notes,
+    tools: plugins::Tools,
     assistant: ai::Assistant,
     sql: sql::Workspace,
     mcp: mcp::Hub,
@@ -95,7 +99,9 @@ enum Message {
     Hosts(hosts::Message),
     Files(files::Message),
     Commands(command_templates::Message),
+    SendTemplate(u64, crate::system::credentials::Secret, bool, u8),
     Notes(notes::Message),
+    Tools(plugins::Message),
     Assistant(ai::Message),
     Sql(sql::Message),
     Mcp(mcp::Message),
@@ -124,8 +130,9 @@ impl Desktop {
             theme: style::theme(crate::config::appearance()),
             hosts: Library::new(),
             files: files::Files::default(),
-            commands: command_templates::Commands::default(),
-            notes: notes::Notes::default(),
+            commands: command_templates::Commands::new(),
+            notes: notes::Notes::new(),
+            tools: plugins::Tools::default(),
             assistant: ai::Assistant::default(),
             sql: sql::Workspace::default(),
             mcp: mcp::Hub::default(),
@@ -169,9 +176,19 @@ impl Desktop {
                 }
                 if self.page != page {
                     self.terminals.discard_paste();
+                    if self.page == Page::Files {
+                        self.files.cancel_independent();
+                    }
                 }
                 self.page = page;
                 self.mcp_panel = false;
+                if page == Page::Notes {
+                    self.notes.set_hosts(self.hosts.note_hosts());
+                }
+                if page == Page::CommandTemplates {
+                    self.commands
+                        .set_terminal_target(self.terminals.command_target());
+                }
                 if page == Page::Sql {
                     return self.sql.enter().map(Message::Sql);
                 }
@@ -216,9 +233,50 @@ impl Desktop {
                 return self.files.update(message).map(Message::Files);
             }
             Message::Commands(message) => {
+                if let Some((target, value, execute)) = self.commands.terminal_request(&message) {
+                    let (navigation, retries) = if let Some(id) = target {
+                        (Navigation::Select(id), 0)
+                    } else {
+                        (
+                            self.terminals
+                                .open_command_terminal(style::is_light(&self.theme)),
+                            20,
+                        )
+                    };
+                    let Navigation::Select(id) = navigation else {
+                        return Task::none();
+                    };
+                    let focus = self.navigate_terminal(Navigation::Select(id));
+                    if self.page.terminal() != Some(id) {
+                        self.terminals.template_unavailable();
+                        return focus;
+                    }
+                    return Task::batch([
+                        focus,
+                        send_template_after(
+                            id,
+                            crate::system::credentials::Secret::new(value),
+                            execute,
+                            retries,
+                        ),
+                    ]);
+                }
                 return self.commands.update(message).map(Message::Commands);
             }
+            Message::SendTemplate(id, value, execute, retries) => {
+                if self.page.terminal() != Some(id) {
+                    return Task::none();
+                }
+                if self.terminals.send_template(id, &value, execute) {
+                    return Task::none();
+                }
+                if retries > 0 {
+                    return send_template_after(id, value, execute, retries - 1);
+                }
+                self.terminals.template_unavailable();
+            }
             Message::Notes(message) => return self.notes.update(message).map(Message::Notes),
+            Message::Tools(message) => return self.tools.update(message).map(Message::Tools),
             Message::Assistant(message) => {
                 return self.assistant.update(message).map(Message::Assistant);
             }
@@ -226,6 +284,15 @@ impl Desktop {
             Message::Sql(message) => return self.sql.update(message).map(Message::Sql),
             Message::ResizeAi(width) => self.ai_work_area = width,
             Message::Settings(settings::Message::Sync(message)) => {
+                if matches!(
+                    &message,
+                    crate::business::sync::Message::Transferred(
+                        _,
+                        Ok(crate::business::sync::Transfer::Restored(..))
+                    )
+                ) {
+                    self.hosts.reload();
+                }
                 return self.settings.update_sync(message).map(Message::Settings);
             }
             Message::Settings(settings::Message::MultilinePaste(policy)) => {
@@ -281,6 +348,9 @@ impl Desktop {
             Message::Escape if self.terminals.has_prompt() => {
                 return self.update(Message::Terminal(terminal::Message::CancelSshPrompt));
             }
+            Message::Escape if self.page == Page::Files && self.files.has_independent() => {
+                self.files.cancel_independent()
+            }
             Message::Escape if self.page == Page::Hosts => self.hosts.dismiss(),
             Message::Escape if self.page == Page::CommandTemplates => self.commands.dismiss(),
             Message::Escape if self.page == Page::Notes => self.notes.dismiss(),
@@ -302,10 +372,8 @@ impl Desktop {
             }
             Message::FooterPulse(at) => {
                 let (start, _) = self.footer_pulse.get_or_insert((at, 0.0));
-                self.footer_pulse = Some((
-                    *start,
-                    at.saturating_duration_since(*start).as_secs_f32(),
-                ));
+                self.footer_pulse =
+                    Some((*start, at.saturating_duration_since(*start).as_secs_f32()));
             }
             Message::ToggleTheme => {
                 self.update_settings(settings::Message::Appearance(
@@ -333,7 +401,9 @@ impl Desktop {
         use crate::system::{terminal::metrics::Target, transfer::sftp};
         let (endpoint, hops) = self.hosts.mcp_target(host)?;
         match self.terminals.diagnostic_target(host, endpoint, &hops)? {
-            Target::Remote { socket, endpoint } => Some(sftp::Target { socket, endpoint }),
+            Target::Remote { socket, endpoint } => {
+                Some(sftp::Target::multiplexed(socket, endpoint))
+            }
             Target::Local => None,
         }
     }
@@ -342,8 +412,19 @@ impl Desktop {
         let Some(host) = self.files.remote_host() else {
             return Task::none();
         };
-        if !cfg!(unix) || self.files.remote_progress() || self.terminals.has_prompt() {
+        if !cfg!(any(unix, windows)) || self.files.remote_progress() || self.terminals.has_prompt()
+        {
             return Task::none();
+        }
+        if cfg!(windows) {
+            let Some((endpoint, hops, credential, title)) = self.hosts.sftp_details(host) else {
+                self.files.remote_error("主机不存在或跳板配置无效。");
+                return Task::none();
+            };
+            return self
+                .files
+                .connect_independent(endpoint, hops, credential, title)
+                .map(Message::Files);
         }
         if let Some(target) = self.file_target(host) {
             return self.files.attach_remote(target).map(Message::Files);
@@ -365,6 +446,13 @@ impl Desktop {
     fn refresh_file_connection(&mut self) -> Task<Message> {
         if !self.files.remote_progress() {
             return Task::none();
+        }
+        if cfg!(windows) {
+            let route = self
+                .files
+                .remote_host()
+                .and_then(|id| self.hosts.mcp_target(id));
+            self.files.validate_independent_route(route);
         }
         let target = self
             .files
@@ -597,7 +685,7 @@ impl Desktop {
             Page::Notes => self.notes.view().map(Message::Notes),
             Page::Sql => self.sql.view().map(Message::Sql),
             Page::Ai => self.ai_workspace(),
-            Page::Plugins => plugins::view(),
+            Page::Plugins => self.tools.view().map(Message::Tools),
         };
         let body = column![page].width(Fill).height(Fill);
         let shell = chrome::window_frame(
@@ -627,4 +715,19 @@ impl Desktop {
         };
         chrome::window_surface(shell, self.maximized)
     }
+}
+
+fn send_template_after(
+    id: u64,
+    value: crate::system::credentials::Secret,
+    execute: bool,
+    retries: u8,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::time::sleep(Duration::from_millis(75)).await;
+            value
+        },
+        move |value| Message::SendTemplate(id, value, execute, retries),
+    )
 }

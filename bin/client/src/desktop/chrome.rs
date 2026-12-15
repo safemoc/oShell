@@ -9,7 +9,7 @@ use iced::{
 use crate::config;
 
 use super::{
-    Message, Page,
+    APP_NAME, Message, Page,
     style::{
         ACCENT, ACCENT_SURFACE, BORDER, CANVAS, CLOSE_HOVER, FIELD, GOLD, Icon, MUTED, RED, SIDEBAR,
         SUCCESS, caption, card, heading, icon, is_light, quiet, surface,
@@ -30,7 +30,7 @@ pub(super) fn window_settings() -> window::Settings {
         // Match the oShell.desktop basename on Wayland and the WM_CLASS on X11.
         #[cfg(target_os = "linux")]
         platform_specific: window::settings::PlatformSpecific {
-            application_id: env!("CARGO_PKG_NAME").into(),
+            application_id: APP_NAME.into(),
             ..Default::default()
         },
         ..Default::default()
@@ -96,7 +96,7 @@ pub(super) fn titlebar(page: Page) -> Element<'static, Message> {
             .width(TITLEBAR_LOGO_SIZE)
             .height(TITLEBAR_LOGO_SIZE),
         // Center the visible lettering, not just the font's line box.
-        container(heading("oShell")).padding(iced::Padding {
+        container(heading(APP_NAME)).padding(iced::Padding {
             top: 4.0,
             left: 4.0,
             ..iced::Padding::ZERO

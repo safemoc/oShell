@@ -1,10 +1,27 @@
 pub(crate) mod credentials;
 pub(crate) mod database;
+#[cfg(target_os = "linux")]
+pub(crate) mod debian;
 pub(crate) mod logging;
 pub(crate) mod ssh;
 pub(crate) mod storage;
 pub(crate) mod terminal;
 pub(crate) mod transfer;
+#[cfg(any(windows,target_os = "macos",test))]
+pub(crate) mod uninstall;
+
+fn temporary_directory() -> std::path::PathBuf {
+    #[cfg(target_os = "linux")]
+    if let Some(directory) = debian::TEMP_DIRECTORY.get() {
+        return directory.clone();
+    }
+    #[cfg(any(windows,target_os = "macos"))]
+    if let Ok(data) = storage::data_dir() {
+        let directory = data.join("tmp");
+        if std::fs::create_dir_all(&directory).is_ok() { return directory; }
+    }
+    std::env::temp_dir()
+}
 
 pub(crate) struct StorageProfile {
     pub(crate) directory: &'static str,

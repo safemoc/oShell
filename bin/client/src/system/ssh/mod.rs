@@ -88,12 +88,17 @@ impl SshSession {
         let attempt = Uuid::new_v4();
         let trace = Builder::new()
             .prefix("oshell-ssh-")
-            .tempfile()?
+            .tempfile_in(super::temporary_directory())?
             .into_temp_path();
         let bridge = Bridge::start(trace.to_path_buf(), endpoint, credential, attempt)?;
         let environment = bridge.environment()?;
         let control = (cfg!(unix) && interactive)
-            .then(|| Builder::new().prefix("os-mux-").tempdir().ok())
+            .then(|| {
+                Builder::new()
+                    .prefix("os-mux-")
+                    .tempdir_in(super::temporary_directory())
+                    .ok()
+            })
             .flatten()
             .filter(|dir| dir.path().join("s").as_os_str().len() <= 75);
         if !hops.is_empty() && !validate_jump_destination(endpoint) {
@@ -207,6 +212,22 @@ impl SshSession {
 
     pub(crate) fn monitor_socket(&self) -> Option<std::path::PathBuf> {
         self.control.as_ref().map(|dir| dir.path().join("s"))
+    }
+
+    pub(crate) fn sftp_command(
+        endpoint: &Endpoint, hops: &[Endpoint], credential: Source,
+    ) -> io::Result<(tokio::process::Command, Self)> {
+        let (mut args, environment, session) = Self::prepare(endpoint, hops, credential, false)?;
+        let mode = args.iter().position(|arg| arg == "-NT").ok_or_else(|| io::Error::other("missing SSH mode"))?;
+        args[mode] = "-T".into();
+        let end = args.len().checked_sub(2).ok_or_else(|| io::Error::other("missing SSH host"))?;
+        args.insert(end, "-s".into());
+        args.push("sftp".into());
+        let mut command = tokio::process::Command::new("ssh");
+        command.args(args).envs(environment);
+        #[cfg(windows)]
+        command.creation_flags(0x08000000);
+        Ok((command, session))
     }
 
     pub(crate) fn next_prompt(&self) -> Option<Prompt> {
@@ -374,7 +395,9 @@ fn jump_profile(hops: &[Endpoint]) -> io::Result<Option<(TempPath, String)>> {
     if hops.is_empty() {
         return Ok(None);
     }
-    let mut config = Builder::new().prefix("oshell-jump-").tempfile()?;
+    let mut config = Builder::new()
+        .prefix("oshell-jump-")
+        .tempfile_in(super::temporary_directory())?;
     let mut aliases = Vec::new();
     for (i, endpoint) in hops.iter().enumerate() {
         if i >= 6 || !validate_hop(endpoint) {

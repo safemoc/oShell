@@ -22,7 +22,9 @@ use crate::system::{
         Auth, ConnectionResult, ConnectionTest, Endpoint, Prompt, TestUpdate, validate_hop,
         validate_jump_destination,
     },
-    storage::hosts::{CredentialRecord, Group, Host, Inventory, SavedCredential, Status, StatusProbe, Store},
+    storage::hosts::{
+        CredentialRecord, Group, Host, Inventory, SavedCredential, Status, StatusProbe, Store,
+    },
 };
 use uuid::Uuid;
 
@@ -823,7 +825,8 @@ impl Library {
                 let choice =
                     id.and_then(|id| self.inventory.credentials.iter().find(|c| c.id == id));
                 if let Some(Dialog::Host(editor)) = &mut self.dialog
-                    && editor.test.is_none() && !editor.saving
+                    && editor.test.is_none()
+                    && !editor.saving
                     && (id.is_none() || choice.is_some())
                 {
                     editor.draft.select_credential(choice);
@@ -1132,7 +1135,7 @@ impl Library {
         })
     }
 
-    fn reload(&mut self) {
+    pub(crate) fn reload(&mut self) {
         if let Some(store) = &self.store {
             match store.read() {
                 Ok(inventory) => {
@@ -1146,7 +1149,8 @@ impl Library {
                                 .any(|host| host.id == *id && self.collection.includes(host))
                         });
                         if self.selected_host.is_some_and(|id| {
-                            !self.host(id)
+                            !self
+                                .host(id)
                                 .is_some_and(|host| self.collection.includes(host))
                         }) {
                             self.selected_host = None;
@@ -1229,8 +1233,12 @@ impl Library {
     }
 
     fn library_secret(&self, id: Option<i64>) -> Option<String> {
-        self.inventory.credentials.iter().find(|record| Some(record.id) == id)?
-            .secret_id.clone()
+        self.inventory
+            .credentials
+            .iter()
+            .find(|record| Some(record.id) == id)?
+            .secret_id
+            .clone()
     }
 
     fn start_test(&mut self) -> Task<Message> {
@@ -1505,6 +1513,17 @@ impl Library {
             credential: host.credential_id.map_or(Source::Prompt, Source::Saved),
             saved,
         }))
+    }
+
+    pub(crate) fn sftp_details(&self, id: i64) -> Option<(Endpoint, Vec<Endpoint>, Source, String)> {
+        let host = self.host(id)?;
+        let hops = resolve_hops(&self.inventory, Some(id), &host.endpoint, &host.jump_ids).ok()?;
+        let credential = host.credential_id.clone().map_or(Source::Prompt, Source::Saved);
+        Some((host.endpoint.clone(), hops, credential, host.name.clone()))
+    }
+
+    pub(crate) fn note_hosts(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.inventory.hosts.iter().map(|host| (host.stable_id.as_str(), host.name.as_str()))
     }
 
     pub(crate) fn file_hosts(&self) -> impl Iterator<Item = (i64, &str)> {
@@ -2047,14 +2066,21 @@ mod tests {
             assert_eq!(editor.draft.key_path, "~/keys/demo");
             assert!(editor.draft.password.expose().is_empty());
         }
-        assert_eq!(library.library_secret(Some(id)).as_deref(), Some("fake-reference"));
+        assert_eq!(
+            library.library_secret(Some(id)).as_deref(),
+            Some("fake-reference")
+        );
         library.update(Message(Event::EditField(Field::User, "different".into())));
         let Some(Dialog::Host(editor)) = &library.dialog else {
             panic!("missing host editor");
         };
         assert!(editor.draft.library_credential_id.is_none());
         assert!(editor.draft.password.expose().is_empty());
-        assert!(library.library_secret(editor.draft.library_credential_id).is_none());
+        assert!(
+            library
+                .library_secret(editor.draft.library_credential_id)
+                .is_none()
+        );
         Ok(())
     }
 
@@ -2118,7 +2144,11 @@ mod tests {
                 .unwrap();
             assert_eq!(other.credential_id.as_deref(), Some(reference.as_str()));
             assert_eq!(
-                Source::Saved(reference.clone()).resolve().unwrap().unwrap().expose(),
+                Source::Saved(reference.clone())
+                    .resolve()
+                    .unwrap()
+                    .unwrap()
+                    .expose(),
                 "synthetic-not-a-real-secret"
             );
             credentials::remove(&reference).unwrap();

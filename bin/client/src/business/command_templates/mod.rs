@@ -1,4 +1,4 @@
-//! 命令库原型。交互状态只驻留当前进程，不接终端或存储。
+//! 命令库：模板、个人片段、分组与参数预览。
 mod templates;
 mod view;
 
@@ -7,6 +7,10 @@ use iced::{
     widget::{operation, text_editor},
 };
 
+use crate::system::storage::workspace_state::{Result as StoreResult, Store};
+use serde::{Deserialize, Serialize};
+
+const STORAGE_KEY: &str = "commands.v1";
 const QUERY_ID: &str = "commands.query";
 const APT_CATEGORY: usize = 5;
 const CATEGORIES: [&str; 6] = [
@@ -18,6 +22,7 @@ const CATEGORIES: [&str; 6] = [
     "APT 软件包",
 ];
 
+#[derive(Clone, Serialize, Deserialize)]
 struct Snippet {
     id: usize,
     name: String,
@@ -68,6 +73,7 @@ pub(crate) enum Message {
     Target(bool),
     Copy,
     TerminalAction(bool),
+    ConfirmRun,
 }
 
 struct Draft {
@@ -78,7 +84,16 @@ struct Draft {
     command: text_editor::Content,
 }
 
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    groups: Vec<String>,
+    snippets: Vec<Snippet>,
+    builtin_favorites: Vec<(String, String)>,
+}
+
 pub(crate) struct Commands {
+    store: Option<Store>,
+    store_failed: bool,
     snippets: Vec<Snippet>,
     groups: Vec<String>,
     filter: Filter,
@@ -90,7 +105,9 @@ pub(crate) struct Commands {
     group_name: Option<String>,
     variables: Vec<(String, String)>,
     sort: bool,
-    demo_local: bool,
+    use_new_local: bool,
+    current_terminal: Option<(u64, String)>,
+    armed: bool,
     notice: Option<&'static str>,
     width: f32,
 }
@@ -98,6 +115,8 @@ pub(crate) struct Commands {
 impl Default for Commands {
     fn default() -> Self {
         Self {
+            store: None,
+            store_failed: false,
             snippets: templates::seed(),
             groups: vec!["默认".into()],
             filter: Filter::Templates,
@@ -109,7 +128,9 @@ impl Default for Commands {
             group_name: None,
             variables: vec![],
             sort: false,
-            demo_local: false,
+            use_new_local: true,
+            current_terminal: None,
+            armed: false,
             notice: None,
             width: 1200.0,
         }
@@ -117,11 +138,71 @@ impl Default for Commands {
 }
 
 impl Commands {
+    pub(crate) fn new() -> Self {
+        Store::open()
+            .and_then(Self::with_store)
+            .unwrap_or_else(|_| Self {
+                store_failed: true,
+                ..Self::default()
+            })
+    }
+
+    fn with_store(store: Store) -> StoreResult<Self> {
+        let mut state = Self::default();
+        if let Some(saved) = store.load::<Saved>(STORAGE_KEY)? {
+            if saved.groups.is_empty()
+                || saved
+                    .snippets
+                    .iter()
+                    .any(|s| s.category >= saved.groups.len())
+            {
+                return Err("invalid command groups".into());
+            }
+            state.groups = saved.groups;
+            for snippet in &mut state.snippets {
+                snippet.favorite = saved
+                    .builtin_favorites
+                    .iter()
+                    .any(|(name, cmd)| *name == snippet.name && *cmd == snippet.command);
+            }
+            for mut snippet in saved.snippets {
+                snippet.id = state.snippets.len();
+                snippet.builtin = false;
+                state.snippets.push(snippet);
+            }
+        }
+        state.store = Some(store);
+        Ok(state)
+    }
+
+    fn persist(&mut self) {
+        let Some(store) = &self.store else { return };
+        let saved = Saved {
+            groups: self.groups.clone(),
+            snippets: self
+                .snippets
+                .iter()
+                .filter(|s| !s.builtin)
+                .cloned()
+                .collect(),
+            builtin_favorites: self
+                .snippets
+                .iter()
+                .filter(|s| s.builtin && s.favorite)
+                .map(|s| (s.name.clone(), s.command.clone()))
+                .collect(),
+        };
+        if store.save(STORAGE_KEY, &saved).is_err() {
+            self.notice = Some("保存失败，修改仅保留在本次会话");
+        }
+    }
+
     pub(crate) fn focus_search(&self) -> Task<Message> {
         operation::focus(QUERY_ID)
     }
 
     pub(crate) fn dismiss(&mut self) {
+        self.armed = false;
         if self.menu.take().is_none() {
             if self.group_name.take().is_none() {
                 self.draft = None;
@@ -274,7 +355,49 @@ impl Commands {
             && self.variables.iter().all(|(_, v)| !v.trim().is_empty())
     }
 
+    pub(crate) fn set_terminal_target(&mut self, target: Option<(u64, String)>) {
+        self.current_terminal = target;
+        if self.current_terminal.is_none() {
+            self.use_new_local = true;
+        }
+        self.armed = false;
+    }
+
+    pub(crate) fn terminal_request(
+        &mut self,
+        msg: &Message,
+    ) -> Option<(Option<u64>, String, bool)> {
+        let execute = match msg {
+            Message::TerminalAction(false) => false,
+            Message::ConfirmRun if self.armed => true,
+            _ => return None,
+        };
+        self.armed = false;
+        self.notice = None;
+        self.menu = None;
+        if !self.ready() {
+            return None;
+        }
+        let Some(value) = self.current().map(|s| self.preview(&s.command)) else {
+            return None;
+        };
+        if !is_single_line(&value) {
+            self.notice = Some("请复制多行或包含控制字符的命令，再到终端确认");
+            return None;
+        }
+        let id = if self.use_new_local {
+            None
+        } else {
+            Some(self.current_terminal.as_ref()?.0)
+        };
+        self.mark_recent();
+        Some((id, value, execute))
+    }
+
     pub(crate) fn update(&mut self, msg: Message) -> Task<Message> {
+        if !matches!(msg, Message::Resize(_) | Message::ConfirmRun) {
+            self.armed = false;
+        }
         if !matches!(msg, Message::Resize(_)) {
             self.notice = None;
         }
@@ -310,6 +433,7 @@ impl Commands {
                     } else {
                         "已取消收藏"
                     });
+                    self.persist();
                 }
                 self.refresh_selection();
             }
@@ -386,6 +510,12 @@ impl Commands {
                         self.group_name = None;
                         self.query.clear();
                         self.refresh_selection();
+                        self.notice = Some(if self.store.is_some() {
+                            "已保存分组"
+                        } else {
+                            "分组仅保留在本次会话"
+                        });
+                        self.persist();
                     }
                 } else if self.draft.as_ref().is_some_and(|d| {
                     !d.name.trim().is_empty() && !d.command.text().trim().is_empty()
@@ -410,7 +540,12 @@ impl Commands {
                     self.filter = Filter::Group(d.group);
                     self.query.clear();
                     self.select(Some(id));
-                    self.notice = Some("已保存到本次会话");
+                    self.notice = Some(if self.store.is_some() {
+                        "已保存片段"
+                    } else {
+                        "片段仅保留在本次会话"
+                    });
+                    self.persist();
                 } else {
                     self.notice = Some("请输入名称和命令");
                 }
@@ -421,7 +556,7 @@ impl Commands {
                     *old = value;
                 }
             }
-            Message::Target(local) => self.demo_local = local,
+            Message::Target(local) => self.use_new_local = local || self.current_terminal.is_none(),
             Message::Copy if self.ready() => {
                 let preview = self
                     .current()
@@ -431,14 +566,8 @@ impl Commands {
                 self.notice = Some("已复制完整命令");
                 return iced::clipboard::write(preview);
             }
-            Message::TerminalAction(execute) if self.ready() => {
-                self.notice = Some(if execute {
-                    "原型：不会执行命令"
-                } else {
-                    "原型：不会写入终端"
-                });
-            }
-            Message::Copy | Message::TerminalAction(_) => {}
+            Message::TerminalAction(true) if self.ready() => self.armed = true,
+            Message::Copy | Message::TerminalAction(_) | Message::ConfirmRun => {}
         }
         Task::none()
     }
@@ -446,6 +575,10 @@ impl Commands {
     pub(crate) fn view(&self) -> Element<'_, Message> {
         view::render(self)
     }
+}
+
+fn is_single_line(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= 8192 && !value.chars().any(char::is_control)
 }
 
 fn variable_names(command: &str) -> Vec<&str> {
@@ -468,6 +601,47 @@ fn variable_names(command: &str) -> Vec<&str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_printable_single_line_commands_can_be_sent() {
+        for denied in ["", "echo one\necho two", "echo x\r", "echo a\u{1b}"] {
+            assert!(!super::is_single_line(denied));
+        }
+        assert!(super::is_single_line("echo 你好"));
+    }
+
+    #[test]
+    fn local_snapshot_round_trips_groups_snippets_and_favorites() {
+        use super::{Commands, Message, Snippet, Store};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.sqlite3");
+        {
+            let mut c = Commands::with_store(Store::test_at(&path).unwrap()).unwrap();
+            let _ = c.update(Message::Group);
+            let _ = c.update(Message::GroupName("部署".into()));
+            let _ = c.update(Message::Save);
+            c.snippets[0].favorite = true;
+            c.snippets.push(Snippet {
+                id: c.snippets.len(),
+                name: "示例".into(),
+                command: "echo hello".into(),
+                description: "演练".into(),
+                category: 1,
+                builtin: false,
+                favorite: true,
+            });
+            c.persist();
+        }
+        let c = Commands::with_store(Store::test_at(&path).unwrap()).unwrap();
+        assert_eq!(c.groups[1], "部署");
+        assert!(c.snippets[0].favorite);
+        let n = c.snippets.last().unwrap();
+        assert!(n.favorite && !n.builtin);
+        assert_eq!(
+            (n.name.as_str(), n.command.as_str(), n.category),
+            ("示例", "echo hello", 1)
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -544,7 +718,7 @@ mod tests {
         let cmd = &state.current().unwrap().command;
         assert!(state.preview(cmd).contains("/var/log"));
         apply(&mut state, Message::TerminalAction(true));
-        assert_eq!(state.notice, Some("原型：不会执行命令"));
+        assert!(state.armed);
         assert!(state.recent.is_empty());
         assert_eq!(variable_names("{{a}} {{b}} {{a}}"), ["a", "b"]);
     }

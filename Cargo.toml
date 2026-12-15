@@ -1,5 +1,5 @@
 [workspace]
-members = ["bin/client", "bin/server"]
+members = ["bin/client", "bin/client/packaging", "bin/server"]
 default-members = ["bin/client"]
 resolver = "3"
 

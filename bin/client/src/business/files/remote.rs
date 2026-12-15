@@ -7,8 +7,21 @@ use super::{
 };
 use crate::system::ssh::Endpoint;
 use crate::system::transfer::sftp::{self, Directory, Entry as RemoteEntry, Target};
+use crate::{
+    business::ssh_prompt,
+    system::{credentials::Secret, ssh::Prompt},
+};
+use futures_util::SinkExt;
 use iced::widget::{column, row};
 use std::time::Duration;
+
+const INDEPENDENT_INPUT: &str = "sftp-auth-input";
+pub(super) struct Authentication {
+    nonce: u64,
+    title: String,
+    prompt: Option<ssh_prompt::Pending>,
+    _task: iced::task::Handle,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Direction {
@@ -43,11 +56,12 @@ impl Files {
         self.remote
     }
     pub(crate) fn remote_progress(&self) -> bool {
-        self.sftp.pending.is_some() || self.sftp.target.is_some()
+        self.sftp.pending.is_some() || self.sftp.target.is_some() || self.independent.is_some()
     }
     pub(crate) fn test_remote(&mut self, endpoint: Option<(Endpoint, bool)>) -> Task<Message> {
         if self.sftp.testing
             || self.sftp.pending.is_some()
+            || self.independent.is_some()
             || self.sftp.transferring
             || self.sftp.editing
         {
@@ -92,6 +106,100 @@ impl Files {
         )
     }
 
+    pub(crate) fn connect_independent(
+        &mut self,
+        endpoint: Endpoint,
+        hops: Vec<Endpoint>,
+        credential: crate::system::credentials::Source,
+        title: String,
+    ) -> Task<Message> {
+        self.sftp.reset();
+        self.independent_nonce = self.independent_nonce.wrapping_add(1);
+        let nonce = self.independent_nonce;
+        let (task, handle) = Task::run(
+            iced::stream::channel(8, async move |mut updates| {
+                let result = sftp::open_independent(endpoint, hops, credential, |prompt| {
+                    updates
+                        .try_send(Message::IndependentPrompt(nonce, prompt))
+                        .is_ok()
+                })
+                .await
+                .map_err(|e| e.to_string());
+                let _ = updates.send(Message::IndependentReady(nonce, result)).await;
+            }),
+            std::convert::identity,
+        )
+        .abortable();
+        self.independent = Some(Authentication {
+            nonce,
+            title,
+            prompt: None,
+            _task: handle.abort_on_drop(),
+        });
+        task
+    }
+
+    pub(crate) fn cancel_independent(&mut self) {
+        self.independent = None;
+    }
+    pub(crate) fn has_independent(&self) -> bool {
+        self.independent.is_some()
+    }
+    pub(super) fn independent_prompt(&mut self, nonce: u64, prompt: Prompt) -> Task<Message> {
+        let Some(state) = self.independent.as_mut().filter(|a| a.nonce == nonce) else {
+            return Task::none();
+        };
+        let pending = ssh_prompt::Pending::new(prompt);
+        let focus = pending.requires_input();
+        state.prompt = Some(pending);
+        if focus {
+            iced::widget::operation::focus(INDEPENDENT_INPUT)
+        } else {
+            Task::none()
+        }
+    }
+    pub(super) fn independent_ready(
+        &mut self,
+        nonce: u64,
+        result: Result<Target, String>,
+    ) -> Task<Message> {
+        if !self.independent.as_ref().is_some_and(|a| a.nonce == nonce) {
+            return Task::none();
+        }
+        self.independent = None;
+        match result {
+            Ok(target) => self.attach_remote(target),
+            Err(reason) => {
+                self.sftp.reset();
+                self.sftp.error = Some(format!("SFTP 连接失败：{reason}"));
+                Task::none()
+            }
+        }
+    }
+    pub(super) fn edit_independent(&mut self, answer: Secret) {
+        if let Some(prompt) = self.independent.as_mut().and_then(|a| a.prompt.as_mut()) {
+            prompt.edit(answer);
+        }
+    }
+    pub(super) fn confirm_independent(&mut self) {
+        if let Some(state) = &mut self.independent
+            && state.prompt.as_ref().is_some_and(|p| p.can_confirm())
+            && let Some(prompt) = state.prompt.take()
+        {
+            prompt.confirm();
+        }
+    }
+    pub(super) fn independent_overlay(&self) -> Option<Element<'_, Message>> {
+        let state = self.independent.as_ref()?;
+        Some(state.prompt.as_ref()?.view(
+            &state.title,
+            INDEPENDENT_INPUT,
+            Message::IndependentAnswer,
+            Message::ConfirmIndependent,
+            Message::CancelIndependent,
+        ))
+    }
+
     pub(crate) fn remote_session(&self) -> Option<u64> {
         self.sftp.pending
     }
@@ -109,8 +217,19 @@ impl Files {
         self.sftp.target = Some(target);
         self.sftp.load(".".into(), Move::Refresh)
     }
+    pub(crate) fn validate_independent_route(&mut self, route: Option<(&Endpoint, Vec<Endpoint>)>) {
+        if self.sftp.target.as_ref().is_some_and(|t| {
+            t.independent()
+                && !route.is_some_and(|(endpoint, hops)| t.matches_route(endpoint, &hops))
+        }) {
+            self.remote_error("主机地址或跳板路线已更改，请重新连接 SFTP。");
+        }
+    }
     pub(crate) fn check_remote(&mut self, target: Option<Target>, alive: bool) -> Task<Message> {
         if let Some(old) = &self.sftp.target {
+            if old.independent() {
+                return Task::none();
+            }
             if !old.socket.exists()
                 || target
                     .as_ref()
@@ -137,7 +256,10 @@ impl Files {
     ) -> Element<'_, Message> {
         let has_host = hosts.iter().any(|h| Some(h.id) == self.remote);
         let connected = self.sftp.target.is_some();
-        let busy = self.sftp.transferring || self.sftp.editing || self.sftp.pending.is_some();
+        let busy = self.sftp.transferring
+            || self.sftp.editing
+            || self.sftp.pending.is_some()
+            || self.independent.is_some();
         let choice = if busy {
             let label = hosts
                 .iter()
@@ -152,14 +274,17 @@ impl Files {
         } else {
             host_picker(hosts, self.remote)
         };
-        let connect = if self.sftp.pending.is_some() {
+        let connect = if self.independent.is_some() {
+            compact_action("取消连接", Some(Message::CancelIndependent))
+        } else if self.sftp.pending.is_some() {
             compact_action("连接中", None)
         } else if connected {
             compact_action("断开", (!busy).then_some(Message::Disconnect))
         } else {
             compact_action(
                 "连接",
-                (has_host && cfg!(unix) && !self.sftp.testing).then_some(Message::Connect),
+                (has_host && cfg!(any(unix, windows)) && !self.sftp.testing)
+                    .then_some(Message::Connect),
             )
         };
         let test = compact_action(
@@ -168,7 +293,8 @@ impl Files {
             } else {
                 "测试"
             },
-            (has_host && cfg!(unix) && !busy && !self.sftp.testing).then_some(Message::Test),
+            (has_host && cfg!(any(unix, windows)) && !busy && !self.sftp.testing)
+                .then_some(Message::Test),
         );
         let header_wide = self.width >= 900.0;
         let controls = if header_wide {
@@ -269,9 +395,7 @@ impl Files {
                 .push(scrollable(entries).height(Fill).width(Fill))
                 .push(test_footer(count, self.sftp.test_notice.as_ref()));
         } else {
-            let hint = if !cfg!(unix) {
-                "当前系统尚不支持复用 OpenSSH 通道。"
-            } else if connected {
+            let hint = if connected {
                 "读取远程目录中；失败可点击刷新。"
             } else {
                 "选择主机后连接。认证与主机指纹验证与终端共享。"
