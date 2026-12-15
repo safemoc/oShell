@@ -43,10 +43,11 @@ secret-service = "4.0"
 tray-icon = { version = "0.21", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "=3.7.0"
 rustix = { version = "1.1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Security_Credentials", "Win32_Foundation"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
@@ -64,3 +65,6 @@ resources = [
     { src = "assets/fonts/OFL.txt", target = "licenses/JetBrainsMono-OFL.txt" },
     { src = "assets/fonts/NotoSansCJK-OFL.txt", target = "licenses/NotoSansCJK-OFL.txt" },
 ]
+
+[package.metadata.packager.nsis]
+template = "packaging/windows/installer.nsi"

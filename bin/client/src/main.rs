@@ -21,6 +21,14 @@ fn main() -> iced::Result {
             std::process::exit(1);
         }
     };
+    #[cfg(any(windows,target_os = "macos"))]
+    let _uninstall_guard = match system::uninstall::start() {
+        Ok(guard) => guard,
+        Err(error) => {
+            eprintln!("oShell: {error}");
+            std::process::exit(1);
+        }
+    };
     use system::logging::{self, Event};
     let _logs = logging::start();
     logging::record(Event::Started);

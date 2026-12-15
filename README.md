@@ -91,6 +91,14 @@ cargo run --locked -p oshell-packaging
 
 该命令会编译 release 版，并在 `dist/` 中生成当前系统的安装包。Windows 生成 NSIS `.exe`，macOS 生成 `.dmg`，Debian / Ubuntu 使用 `dpkg-deb` 生成 `.deb`。源码构建不会自动发布到 GitHub Releases。
 
+## 完整卸载
+
+- **Debian / Ubuntu**：使用系统包管理器卸载正式安装包。升级时直接安装新包，不要先卸载。
+- **Windows**：使用新版安装包安装后，可从「设置 → 应用 → 已安装的应用」卸载。正常卸载清理当前用户的 Release 配置、数据库、日志和凭据；同系列安装器的升级流程会保留数据。
+- **macOS**：退出 oShell，然后在终端运行 `"/Applications/oShell.app/Contents/MacOS/oShell" --uninstall`。若安装在个人 Applications 目录，把开头改为 `~/Applications`（不要把 `~` 放进引号）。仅将应用拖到废纸篓不会清理数据或钥匙串。
+
+完整卸载不会删除 Debug 数据或用户自选的外部私钥。Windows 和 macOS 的原生安装、升级及重装验证仍待完成。
+
 ## 在自己的服务器部署同步服务
 
 > **当前能力：** 在「设置 → 云同步」手动备份和恢复主机、分组、标签和跳板关系。备份在客户端加密；恢复只新增，不覆盖已有主机。凭据、私钥路径、主机备注、笔记和其他设置不在快照中。
