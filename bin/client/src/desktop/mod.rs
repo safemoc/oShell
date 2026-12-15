@@ -129,7 +129,7 @@ impl Desktop {
             theme: style::theme(crate::config::appearance()),
             hosts: Library::new(),
             files: files::Files::default(),
-            commands: command_templates::Commands::default(),
+            commands: command_templates::Commands::new(),
             notes: notes::Notes::default(),
             tools: plugins::Tools::default(),
             assistant: ai::Assistant::default(),

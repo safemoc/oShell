@@ -456,7 +456,10 @@ fn detail(state: &Commands, narrow: bool) -> Element<'_, Message> {
             .padding([54, 0]),
         );
     }
-    if let Some(notice) = state.notice {
+    if let Some(notice) = state.notice.or(state
+        .store_failed
+        .then_some("本地存储不可用，本次修改不会保存"))
+    {
         content = content.push(caption(notice).size(style::type_size(style::Type::Body)));
     }
     container(scrollable(content).height(Fill))
