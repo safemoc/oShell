@@ -57,6 +57,7 @@ struct Desktop {
     files: files::Files,
     commands: command_templates::Commands,
     notes: notes::Notes,
+    tools: plugins::Tools,
     assistant: ai::Assistant,
     sql: sql::Workspace,
     mcp: mcp::Hub,
@@ -99,6 +100,7 @@ enum Message {
     Files(files::Message),
     Commands(command_templates::Message),
     Notes(notes::Message),
+    Tools(plugins::Message),
     Assistant(ai::Message),
     Sql(sql::Message),
     Mcp(mcp::Message),
@@ -129,6 +131,7 @@ impl Desktop {
             files: files::Files::default(),
             commands: command_templates::Commands::default(),
             notes: notes::Notes::default(),
+            tools: plugins::Tools::default(),
             assistant: ai::Assistant::default(),
             sql: sql::Workspace::default(),
             mcp: mcp::Hub::default(),
@@ -222,6 +225,7 @@ impl Desktop {
                 return self.commands.update(message).map(Message::Commands);
             }
             Message::Notes(message) => return self.notes.update(message).map(Message::Notes),
+            Message::Tools(message) => return self.tools.update(message).map(Message::Tools),
             Message::Assistant(message) => {
                 return self.assistant.update(message).map(Message::Assistant);
             }
@@ -305,10 +309,8 @@ impl Desktop {
             }
             Message::FooterPulse(at) => {
                 let (start, _) = self.footer_pulse.get_or_insert((at, 0.0));
-                self.footer_pulse = Some((
-                    *start,
-                    at.saturating_duration_since(*start).as_secs_f32(),
-                ));
+                self.footer_pulse =
+                    Some((*start, at.saturating_duration_since(*start).as_secs_f32()));
             }
             Message::ToggleTheme => {
                 self.update_settings(settings::Message::Appearance(
@@ -600,7 +602,7 @@ impl Desktop {
             Page::Notes => self.notes.view().map(Message::Notes),
             Page::Sql => self.sql.view().map(Message::Sql),
             Page::Ai => self.ai_workspace(),
-            Page::Plugins => plugins::view(),
+            Page::Plugins => self.tools.view().map(Message::Tools),
         };
         let body = column![page].width(Fill).height(Fill);
         let shell = chrome::window_frame(
