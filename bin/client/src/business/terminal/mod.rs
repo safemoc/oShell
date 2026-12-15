@@ -78,7 +78,10 @@ pub(crate) enum Message {
     OpenWorkspace,
     Open,
     Select(u64),
-    MoveTab { id: u64, before: Option<u64> },
+    MoveTab {
+        id: u64,
+        before: Option<u64>,
+    },
     Close(u64),
     TerminalEvent(Event),
     InsertCompletion(u64, Option<String>),
@@ -161,6 +164,34 @@ impl Terminals {
 
     pub(crate) fn paste_prompt_view(&self) -> Option<Element<'_, Message>> {
         self.pending_paste.as_ref().map(paste_prompt::Pending::view)
+    }
+
+    pub(crate) fn command_target(&self) -> Option<(u64, String)> {
+        let id = self.last_selected?;
+        self.sessions.iter().find(|s| s.terminal.id == id && s.ssh.is_none() && s.prompt_hook.is_some())
+            .map(|s| (id, s.title.clone()))
+    }
+
+    pub(crate) fn open_command_terminal(&mut self, light: bool) -> Navigation {
+        self.open_local(light)
+    }
+
+    pub(crate) fn send_template(&mut self, id: u64, value: &Secret, execute: bool) -> bool {
+        if self.ssh_prompt.is_some() || self.pending_paste.is_some() { return false; }
+        let Some(session) = self.sessions.iter_mut().find(|s| s.terminal.id == id) else { return false };
+        if session.ssh.is_some() || session.prompt_hook.is_none()
+            || session.line.entered() != Some("") || session.terminal.completion_anchor("").is_none()
+        { return false; }
+        let mut input = session.terminal.clipboard_input(value.expose());
+        if input.is_empty() { return false; }
+        if execute { input.push(b'\r'); }
+        session.line.reset();
+        session.terminal.handle(Command::ProxyToBackend(BackendCommand::Write(input)));
+        true
+    }
+
+    pub(crate) fn template_unavailable(&mut self) {
+        self.terminal_error = Some("终端不在可写入的空白本地 Bash 提示符；命令没有发送。可以复制后手动使用。".into());
     }
 
     fn paste_text(&mut self, id: u64, text: Secret) {
@@ -825,7 +856,8 @@ impl Terminals {
     }
 
     pub(crate) fn refresh_monitor(&mut self, active: Option<u64>) -> Task<Message> {
-        let active = active.filter(|_| self.monitor_visibility.value() && self.ssh_prompt.is_none());
+        let active =
+            active.filter(|_| self.monitor_visibility.value() && self.ssh_prompt.is_none());
         self.monitor.sync(active);
         let Some(id) = active else {
             return Task::none();
@@ -1003,7 +1035,12 @@ impl Terminals {
         // tab even when the strip is wider than its viewport.
         let ids = self.sessions.iter().map(|s| s.terminal.id).collect();
         scrollable(tab_strip::view(
-            items.push(terminal_icon_button(Icon::Plus, "新建终端", Message::Open, false)),
+            items.push(terminal_icon_button(
+                Icon::Plus,
+                "新建终端",
+                Message::Open,
+                false,
+            )),
             ids,
         ))
         .direction(scrollable::Direction::Horizontal(

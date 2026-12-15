@@ -379,7 +379,7 @@ fn detail(state: &Commands, narrow: bool) -> Element<'_, Message> {
             .push(
                 row![
                     heading("完整命令").size(style::type_size(style::Type::Small)),
-                    caption("核对命令和目标；原型不会实际发送。")
+                    caption("填入不执行；执行需再确认。")
                         .size(style::type_size(style::Type::Small))
                 ]
                 .spacing(10)
@@ -398,10 +398,13 @@ fn detail(state: &Commands, narrow: bool) -> Element<'_, Message> {
         let target = button(
             row![
                 icon(Icon::Terminal, MUTED, 14),
-                caption(if state.demo_local {
-                    "本地终端（演示）"
+                caption(if state.use_new_local {
+                    "新建本地终端"
                 } else {
-                    "当前终端（演示）"
+                    state
+                        .current_terminal
+                        .as_ref()
+                        .map_or("当前终端不可用", |(_, title)| title.as_str())
                 })
                 .size(style::type_size(style::Type::Small)),
                 icon(Icon::ChevronDown, MUTED, 12),
@@ -433,10 +436,24 @@ fn detail(state: &Commands, narrow: bool) -> Element<'_, Message> {
         } else {
             content.push(row![target, Space::new().width(Fill), buttons].align_y(Center))
         };
+        if state.armed {
+            content = content.push(bar(row![
+                caption("确认在上方选定的本地终端执行？").width(Fill),
+                plain("取消", Message::Dismiss),
+                action("确认执行", Message::ConfirmRun, true, true),
+            ]
+            .spacing(6)
+            .align_y(Center)));
+        }
         if state.menu == Some(Menu::Target) {
             content = content.push(bar(row![
-                plain("当前终端", Message::Target(false)),
-                plain("本地终端", Message::Target(true)),
+                action(
+                    "当前本地终端",
+                    Message::Target(false),
+                    state.current_terminal.is_some(),
+                    false
+                ),
+                plain("新建本地终端", Message::Target(true)),
             ]
             .spacing(6)));
         }

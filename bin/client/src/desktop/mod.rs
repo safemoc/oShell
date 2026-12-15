@@ -99,6 +99,7 @@ enum Message {
     Hosts(hosts::Message),
     Files(files::Message),
     Commands(command_templates::Message),
+    SendTemplate(u64, crate::system::credentials::Secret, bool, u8),
     Notes(notes::Message),
     Tools(plugins::Message),
     Assistant(ai::Message),
@@ -178,6 +179,10 @@ impl Desktop {
                 }
                 self.page = page;
                 self.mcp_panel = false;
+                if page == Page::CommandTemplates {
+                    self.commands
+                        .set_terminal_target(self.terminals.command_target());
+                }
                 if page == Page::Sql {
                     return self.sql.enter().map(Message::Sql);
                 }
@@ -222,7 +227,47 @@ impl Desktop {
                 return self.files.update(message).map(Message::Files);
             }
             Message::Commands(message) => {
+                if let Some((target, value, execute)) = self.commands.terminal_request(&message) {
+                    let (navigation, retries) = if let Some(id) = target {
+                        (Navigation::Select(id), 0)
+                    } else {
+                        (
+                            self.terminals
+                                .open_command_terminal(style::is_light(&self.theme)),
+                            20,
+                        )
+                    };
+                    let Navigation::Select(id) = navigation else {
+                        return Task::none();
+                    };
+                    let focus = self.navigate_terminal(Navigation::Select(id));
+                    if self.page.terminal() != Some(id) {
+                        self.terminals.template_unavailable();
+                        return focus;
+                    }
+                    return Task::batch([
+                        focus,
+                        send_template_after(
+                            id,
+                            crate::system::credentials::Secret::new(value),
+                            execute,
+                            retries,
+                        ),
+                    ]);
+                }
                 return self.commands.update(message).map(Message::Commands);
+            }
+            Message::SendTemplate(id, value, execute, retries) => {
+                if self.page.terminal() != Some(id) {
+                    return Task::none();
+                }
+                if self.terminals.send_template(id, &value, execute) {
+                    return Task::none();
+                }
+                if retries > 0 {
+                    return send_template_after(id, value, execute, retries - 1);
+                }
+                self.terminals.template_unavailable();
             }
             Message::Notes(message) => return self.notes.update(message).map(Message::Notes),
             Message::Tools(message) => return self.tools.update(message).map(Message::Tools),
@@ -632,4 +677,19 @@ impl Desktop {
         };
         chrome::window_surface(shell, self.maximized)
     }
+}
+
+fn send_template_after(
+    id: u64,
+    value: crate::system::credentials::Secret,
+    execute: bool,
+    retries: u8,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::time::sleep(Duration::from_millis(75)).await;
+            value
+        },
+        move |value| Message::SendTemplate(id, value, execute, retries),
+    )
 }
