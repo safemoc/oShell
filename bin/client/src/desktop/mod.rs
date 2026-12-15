@@ -131,7 +131,7 @@ impl Desktop {
             hosts: Library::new(),
             files: files::Files::default(),
             commands: command_templates::Commands::new(),
-            notes: notes::Notes::default(),
+            notes: notes::Notes::new(),
             tools: plugins::Tools::default(),
             assistant: ai::Assistant::default(),
             sql: sql::Workspace::default(),
@@ -179,6 +179,9 @@ impl Desktop {
                 }
                 self.page = page;
                 self.mcp_panel = false;
+                if page == Page::Notes {
+                    self.notes.set_hosts(self.hosts.note_hosts());
+                }
                 if page == Page::CommandTemplates {
                     self.commands
                         .set_terminal_target(self.terminals.command_target());

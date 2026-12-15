@@ -1,4 +1,4 @@
-//! 笔记随记原型：工作区内的临时笔记，不读写数据库或凭据。
+//! 笔记随记：本机 SQLite 与主机库关联，不连接主机或读取凭据。
 mod view;
 
 use iced::{
@@ -6,6 +6,10 @@ use iced::{
     widget::{operation, text_editor},
 };
 
+use crate::system::storage::workspace_state::{Result as StoreResult, Store};
+use serde::{Deserialize, Serialize};
+
+const STORAGE_KEY: &str = "notes.v1";
 const SEARCH_ID: &str = "notes-search";
 const TITLE_ID: &str = "notes-title";
 
@@ -32,7 +36,7 @@ impl Filter {
         match self {
             Self::All => true,
             Self::Pinned => note.pinned,
-            Self::Standalone => note.host.is_empty(),
+            Self::Standalone => note.host_id.is_none(),
         }
     }
 }
@@ -48,7 +52,7 @@ pub(crate) enum Message {
     New,
     Edit,
     Title(String),
-    Host(String),
+    Host(HostChoice),
     Tags(String),
     Body(text_editor::Action),
     Save,
@@ -58,10 +62,23 @@ pub(crate) enum Message {
     ConfirmDelete,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HostChoice {
+    id: Option<String>,
+    name: String,
+}
+impl std::fmt::Display for HostChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 struct Note {
     id: usize,
     title: String,
     host: String,
+    host_id: Option<String>,
     tags: String,
     body: String,
     pinned: bool,
@@ -71,6 +88,7 @@ struct Draft {
     id: Option<usize>,
     title: String,
     host: String,
+    host_id: Option<String>,
     tags: String,
     body: text_editor::Content,
     error: bool,
@@ -82,6 +100,7 @@ impl Draft {
             id: note.map(|note| note.id),
             title: note.map_or_else(String::new, |note| note.title.clone()),
             host: note.map_or_else(String::new, |note| note.host.clone()),
+            host_id: note.and_then(|n| n.host_id.clone()),
             tags: note.map_or_else(String::new, |note| note.tags.clone()),
             body: note.map_or_else(text_editor::Content::new, |note| {
                 text_editor::Content::with_text(&note.body)
@@ -91,7 +110,16 @@ impl Draft {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    notes: Vec<Note>,
+    next_id: usize,
+}
+
 pub(crate) struct Notes {
+    store: Option<Store>,
+    host_options: Vec<HostChoice>,
+    storage_message: Option<&'static str>,
     notes: Vec<Note>,
     next_id: usize,
     selected: Option<usize>,
@@ -107,6 +135,9 @@ pub(crate) struct Notes {
 impl Default for Notes {
     fn default() -> Self {
         Self {
+            store: None,
+            host_options: vec![],
+            storage_message: None,
             notes: vec![],
             next_id: 0,
             selected: None,
@@ -122,6 +153,95 @@ impl Default for Notes {
 }
 
 impl Notes {
+    pub(crate) fn new() -> Self {
+        Store::open()
+            .and_then(Self::with_store)
+            .unwrap_or_else(|_| Self {
+                storage_message: Some("本地存储不可用，本次修改不会保存"),
+                ..Self::default()
+            })
+    }
+
+    fn with_store(store: Store) -> StoreResult<Self> {
+        let mut state = Self::default();
+        if let Some(saved) = store.load::<Saved>(STORAGE_KEY)? {
+            let mut ids = std::collections::HashSet::new();
+            if saved
+                .notes
+                .iter()
+                .any(|n| n.id >= saved.next_id || !ids.insert(n.id))
+            {
+                return Err("invalid note IDs".into());
+            }
+            state.notes = saved.notes;
+            state.next_id = saved.next_id;
+            state.reconcile();
+        }
+        state.store = Some(store);
+        Ok(state)
+    }
+
+    pub(crate) fn set_hosts<'a>(&mut self, hosts: impl Iterator<Item = (&'a str, &'a str)>) {
+        self.host_options = hosts
+            .map(|(id, name)| HostChoice {
+                id: Some(id.into()),
+                name: name.into(),
+            })
+            .collect();
+        self.host_options
+            .sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+        for note in &mut self.notes {
+            if let Some(host) = self.host_options.iter().find(|h| h.id == note.host_id) {
+                note.host.clone_from(&host.name);
+            }
+        }
+        self.reconcile();
+    }
+
+    fn picker(&self, draft: &Draft) -> (Vec<HostChoice>, HostChoice) {
+        let none = HostChoice {
+            id: None,
+            name: "不关联主机".into(),
+        };
+        let mut choices = vec![none.clone()];
+        choices.extend(self.host_options.iter().cloned());
+        let value = if let Some(ref id) = draft.host_id {
+            if let Some(host) = self.host_options.iter().find(|h| h.id.as_ref() == Some(id)) {
+                host.clone()
+            } else {
+                let missing = HostChoice {
+                    id: Some(id.clone()),
+                    name: format!("{}（主机已移除）", draft.host),
+                };
+                choices.push(missing.clone());
+                missing
+            }
+        } else {
+            none
+        };
+        (choices, value)
+    }
+
+    fn persist(&mut self) {
+        if let Some(store) = &self.store {
+            #[derive(Serialize)]
+            struct Snapshot<'a> {
+                notes: &'a [Note],
+                next_id: usize,
+            }
+            self.storage_message = store
+                .save(
+                    STORAGE_KEY,
+                    &Snapshot {
+                        notes: &self.notes,
+                        next_id: self.next_id,
+                    },
+                )
+                .err()
+                .map(|_| "保存失败，修改仅保留在本次会话");
+        }
+    }
+
     pub(crate) fn focus_search(&self) -> Task<Message> {
         operation::focus(SEARCH_ID)
     }
@@ -198,9 +318,10 @@ impl Notes {
         let note = Note {
             id,
             title: draft.title.trim().into(),
-            host: draft.host.trim().into(),
+            host: draft.host,
+            host_id: draft.host_id,
             tags: draft.tags.trim().into(),
-            body: draft.body.text().trim_end_matches('\n').into(),
+            body: draft.body.text(),
             pinned,
         };
         if !self.filter.allows(&note) {
@@ -213,6 +334,7 @@ impl Notes {
             self.notes.push(note);
         }
         self.selected = Some(id);
+        self.persist();
     }
 
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
@@ -259,7 +381,14 @@ impl Notes {
             }
             Message::Host(host) => {
                 if let Some(draft) = &mut self.draft {
-                    draft.host = host
+                    if host.id.is_none() {
+                        draft.host_id = None;
+                        draft.host.clear();
+                    } else if let Some(current) = self.host_options.iter().find(|h| h.id == host.id)
+                    {
+                        draft.host_id.clone_from(&current.id);
+                        draft.host.clone_from(&current.name);
+                    }
                 }
             }
             Message::Tags(tags) => {
@@ -284,6 +413,7 @@ impl Notes {
                     .find(|note| Some(note.id) == self.selected)
                 {
                     note.pinned = !note.pinned;
+                    self.persist();
                 }
                 self.confirm_delete = false;
                 self.reconcile();
@@ -292,6 +422,7 @@ impl Notes {
             Message::ConfirmDelete => {
                 if self.confirm_delete {
                     self.notes.retain(|note| Some(note.id) != self.selected);
+                    self.persist();
                     self.confirm_delete = false;
                     self.reconcile();
                 }
@@ -307,6 +438,29 @@ impl Notes {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn notes_reopen_and_keep_id_across_host_rename_or_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.sqlite3");
+        {
+            let mut notes = Notes::with_store(Store::test_at(&path).unwrap()).unwrap();
+            create(&mut notes, "排查步骤", "旧主机名");
+            send(&mut notes, Message::Pin);
+        }
+        let mut notes = Notes::with_store(Store::test_at(&path).unwrap()).unwrap();
+        assert!(notes.notes[0].pinned);
+        assert_eq!(notes.notes[0].host_id.as_deref(), Some("fixture-host"));
+        notes.set_hosts([("fixture-host", "新主机名")].into_iter());
+        assert_eq!(notes.notes[0].host, "新主机名");
+        notes.set_hosts(std::iter::empty());
+        let draft = Draft::from_note(Some(&notes.notes[0]));
+        assert!(notes.picker(&draft).1.name.ends_with("（主机已移除）"));
+        send(&mut notes, Message::Delete);
+        send(&mut notes, Message::ConfirmDelete);
+        let notes = Notes::with_store(Store::test_at(&path).unwrap()).unwrap();
+        assert!(notes.notes.is_empty());
+    }
+
     use super::*;
 
     fn send(notes: &mut Notes, msg: Message) {
@@ -316,7 +470,16 @@ mod tests {
     fn create(notes: &mut Notes, title: &str, host: &str) {
         send(notes, Message::New);
         send(notes, Message::Title(title.into()));
-        send(notes, Message::Host(host.into()));
+        if !host.is_empty() {
+            notes.set_hosts([("fixture-host", host)].into_iter());
+            send(
+                notes,
+                Message::Host(HostChoice {
+                    id: Some("fixture-host".into()),
+                    name: host.into(),
+                }),
+            );
+        }
         send(notes, Message::Save);
     }
 
@@ -338,7 +501,14 @@ mod tests {
         let mut notes = Notes::default();
         send(&mut notes, Message::New);
         send(&mut notes, Message::Title("APAC".into()));
-        send(&mut notes, Message::Host("db-staging".into()));
+        notes.set_hosts([("fixture-host", "db-staging")].into_iter());
+        send(
+            &mut notes,
+            Message::Host(HostChoice {
+                id: Some("fixture-host".into()),
+                name: "db-staging".into(),
+            }),
+        );
         send(&mut notes, Message::Tags("Deploy".into()));
         notes.draft.as_mut().unwrap().body = text_editor::Content::with_text("备份后启动");
         send(&mut notes, Message::Save);
@@ -376,7 +546,14 @@ mod tests {
         create(&mut notes, "开发", "");
         send(&mut notes, Message::Filter(Filter::Standalone));
         send(&mut notes, Message::Edit);
-        send(&mut notes, Message::Host("开发机".into()));
+        notes.set_hosts([("fixture-host", "开发机")].into_iter());
+        send(
+            &mut notes,
+            Message::Host(HostChoice {
+                id: Some("fixture-host".into()),
+                name: "开发机".into(),
+            }),
+        );
         send(&mut notes, Message::Save);
         assert_eq!(notes.filter, Filter::All);
         send(&mut notes, Message::Filter(Filter::Standalone));

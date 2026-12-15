@@ -24,6 +24,7 @@ impl Status {
 #[derive(Debug, Clone)]
 pub(crate) struct Host {
     pub(crate) id: i64,
+    pub(crate) stable_id: String,
     pub(crate) name: String,
     pub(crate) endpoint: Endpoint,
     pub(crate) group: Group,
@@ -237,6 +238,20 @@ impl Store {
                 transaction.execute_batch(migration)?;
             }
         }
+        if !transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('hosts') WHERE name='stable_id')",
+            [], |row| row.get::<_, bool>(0),
+        )? {
+            transaction.execute_batch("ALTER TABLE hosts ADD COLUMN stable_id TEXT NOT NULL DEFAULT ''")?;
+        }
+        transaction.execute_batch(
+            "UPDATE hosts SET stable_id=lower(hex(randomblob(16))) WHERE stable_id='';
+             CREATE UNIQUE INDEX IF NOT EXISTS hosts_stable_id ON hosts(stable_id) WHERE stable_id <> '';
+             CREATE TRIGGER IF NOT EXISTS hosts_new_stable_id AFTER INSERT ON hosts
+             WHEN NEW.stable_id = '' BEGIN
+                 UPDATE hosts SET stable_id=lower(hex(randomblob(16))) WHERE id=NEW.id;
+             END;"
+        )?;
         transaction.commit()?;
         Ok(Self(connection))
     }
@@ -274,7 +289,7 @@ impl Store {
             .prepare(
                 "SELECT h.id, h.name, h.address, h.port, h.username, g.id, g.name, h.notes, h.auth,
                     h.key_path, h.status, h.credential_id, g.parent_id, g.color, h.library_credential_id,
-                    h.favorite, h.last_used_order
+                    h.favorite, h.last_used_order, h.stable_id
              FROM hosts h LEFT JOIN host_groups g ON h.group_id = g.id
              ORDER BY h.name COLLATE NOCASE, h.id",
             )?
@@ -290,6 +305,7 @@ impl Store {
                 };
                 Ok(Host {
                     id: row.get(0)?,
+                    stable_id: row.get(17)?,
                     name: row.get(1)?,
                     group,
                     notes: row.get(7)?,
@@ -394,7 +410,9 @@ impl Store {
     }
 
     pub(crate) fn set_favorite(&mut self, ids: &[i64], favorite: bool) -> Result<()> {
-        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             let mut update = tx.prepare("UPDATE hosts SET favorite=?1 WHERE id=?2")?;
             for id in ids {
@@ -607,6 +625,23 @@ fn attach_host_tag(connection: &Connection, id: i64, tag: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stable_host_id_survives_edits_and_is_not_reused() {
+        let store = super::Store::in_memory().unwrap();
+        let sql = "INSERT INTO hosts(name,address,port,username,notes,auth,key_path) VALUES('fixture','example.invalid',22,'user','',0,'')";
+        store.0.execute(sql, []).unwrap();
+        let first = store.read().unwrap().hosts.remove(0);
+        assert_eq!(first.stable_id.len(), 32);
+        store.0.execute("UPDATE hosts SET name='updated' WHERE id=?1", [first.id]).unwrap();
+        assert_eq!(store.read().unwrap().hosts[0].stable_id, first.stable_id);
+        store.0.execute("DELETE FROM hosts WHERE id=?1", [first.id]).unwrap();
+        store.0.execute(sql, []).unwrap();
+        let second = store.read().unwrap().hosts.remove(0);
+        assert_eq!(second.id, first.id);
+        assert_ne!(second.stable_id, first.stable_id);
+    }
+
+
     use super::{Connection, CredentialRecord, SavedCredential, Store};
 
     #[test]
