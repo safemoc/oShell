@@ -176,6 +176,9 @@ impl Desktop {
                 }
                 if self.page != page {
                     self.terminals.discard_paste();
+                    if self.page == Page::Files {
+                        self.files.cancel_independent();
+                    }
                 }
                 self.page = page;
                 self.mcp_panel = false;
@@ -345,6 +348,9 @@ impl Desktop {
             Message::Escape if self.terminals.has_prompt() => {
                 return self.update(Message::Terminal(terminal::Message::CancelSshPrompt));
             }
+            Message::Escape if self.page == Page::Files && self.files.has_independent() => {
+                self.files.cancel_independent()
+            }
             Message::Escape if self.page == Page::Hosts => self.hosts.dismiss(),
             Message::Escape if self.page == Page::CommandTemplates => self.commands.dismiss(),
             Message::Escape if self.page == Page::Notes => self.notes.dismiss(),
@@ -395,7 +401,9 @@ impl Desktop {
         use crate::system::{terminal::metrics::Target, transfer::sftp};
         let (endpoint, hops) = self.hosts.mcp_target(host)?;
         match self.terminals.diagnostic_target(host, endpoint, &hops)? {
-            Target::Remote { socket, endpoint } => Some(sftp::Target { socket, endpoint }),
+            Target::Remote { socket, endpoint } => {
+                Some(sftp::Target::multiplexed(socket, endpoint))
+            }
             Target::Local => None,
         }
     }
@@ -404,8 +412,19 @@ impl Desktop {
         let Some(host) = self.files.remote_host() else {
             return Task::none();
         };
-        if !cfg!(unix) || self.files.remote_progress() || self.terminals.has_prompt() {
+        if !cfg!(any(unix, windows)) || self.files.remote_progress() || self.terminals.has_prompt()
+        {
             return Task::none();
+        }
+        if cfg!(windows) {
+            let Some((endpoint, hops, credential, title)) = self.hosts.sftp_details(host) else {
+                self.files.remote_error("主机不存在或跳板配置无效。");
+                return Task::none();
+            };
+            return self
+                .files
+                .connect_independent(endpoint, hops, credential, title)
+                .map(Message::Files);
         }
         if let Some(target) = self.file_target(host) {
             return self.files.attach_remote(target).map(Message::Files);
@@ -427,6 +446,13 @@ impl Desktop {
     fn refresh_file_connection(&mut self) -> Task<Message> {
         if !self.files.remote_progress() {
             return Task::none();
+        }
+        if cfg!(windows) {
+            let route = self
+                .files
+                .remote_host()
+                .and_then(|id| self.hosts.mcp_target(id));
+            self.files.validate_independent_route(route);
         }
         let target = self
             .files

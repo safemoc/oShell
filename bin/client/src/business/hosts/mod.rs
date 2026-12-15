@@ -1515,6 +1515,13 @@ impl Library {
         }))
     }
 
+    pub(crate) fn sftp_details(&self, id: i64) -> Option<(Endpoint, Vec<Endpoint>, Source, String)> {
+        let host = self.host(id)?;
+        let hops = resolve_hops(&self.inventory, Some(id), &host.endpoint, &host.jump_ids).ok()?;
+        let credential = host.credential_id.clone().map_or(Source::Prompt, Source::Saved);
+        Some((host.endpoint.clone(), hops, credential, host.name.clone()))
+    }
+
     pub(crate) fn note_hosts(&self) -> impl Iterator<Item = (&str, &str)> {
         self.inventory.hosts.iter().map(|host| (host.stable_id.as_str(), host.name.as_str()))
     }

@@ -27,10 +27,105 @@ const NAME: u8 = 104;
 const ATTRS: u8 = 105;
 const EXISTS: u32 = 11;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) struct Target {
     pub socket: PathBuf,
     pub endpoint: Endpoint,
+    shared: Option<std::sync::Arc<tokio::sync::Mutex<Client>>>,
+    hops: Vec<Endpoint>,
+}
+impl std::fmt::Debug for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SftpTarget(..)")
+    }
+}
+impl Target {
+    pub(crate) fn multiplexed(socket: PathBuf, endpoint: Endpoint) -> Self {
+        Self {
+            socket,
+            endpoint,
+            shared: None,
+            hops: Vec::new(),
+        }
+    }
+    pub(crate) fn independent(&self) -> bool {
+        self.shared.is_some()
+    }
+
+    pub(crate) fn matches_route(&self, endpoint: &Endpoint, hops: &[Endpoint]) -> bool {
+        &self.endpoint == endpoint && self.hops == hops
+    }
+
+    async fn open(self) -> io::Result<ClientLease> {
+        if let Some(shared) = self.shared {
+            let client = shared.lock_owned().await;
+            if client.request_in_flight {
+                return Err(failure("SFTP 通道已失步，请断开后重连"));
+            }
+            return Ok(ClientLease::Shared(client));
+        }
+        Ok(ClientLease::Owned(Client::connect(self).await?))
+    }
+}
+
+enum ClientLease {
+    Owned(Client),
+    Shared(tokio::sync::OwnedMutexGuard<Client>),
+}
+impl std::ops::Deref for ClientLease {
+    type Target = Client;
+    fn deref(&self) -> &Client {
+        match self {
+            Self::Owned(c) => c,
+            Self::Shared(c) => c,
+        }
+    }
+}
+impl std::ops::DerefMut for ClientLease {
+    fn deref_mut(&mut self) -> &mut Client {
+        match self {
+            Self::Owned(c) => c,
+            Self::Shared(c) => c,
+        }
+    }
+}
+
+pub(crate) async fn open_independent<F>(
+    endpoint: Endpoint,
+    hops: Vec<Endpoint>,
+    credential: crate::system::credentials::Source,
+    mut on_prompt: F,
+) -> io::Result<Target>
+where
+    F: FnMut(crate::system::ssh::Prompt) -> bool,
+{
+    use futures_util::future::{Either, select};
+    let (process, ssh) =
+        crate::system::ssh::SshSession::sftp_command(&endpoint, &hops, credential)?;
+    let mut client = Client::spawn(process)?;
+    let initialized = {
+        let hello = Box::pin(client.initialize(Duration::from_secs(125)));
+        let prompts = Box::pin(async move {
+            loop {
+                if let Some(prompt) = ssh.next_prompt()
+                    && !on_prompt(prompt)
+                {
+                    return Err(failure("SFTP 认证已取消"));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        match select(hello, prompts).await {
+            Either::Left((result, _)) | Either::Right((result, _)) => result,
+        }
+    };
+    initialized?;
+    Ok(Target {
+        socket: PathBuf::new(),
+        endpoint,
+        shared: Some(std::sync::Arc::new(tokio::sync::Mutex::new(client))),
+        hops,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -73,7 +168,7 @@ fn validate_path(path: &str) -> io::Result<()> {
 pub(crate) async fn list(target: Target, path: String) -> io::Result<Directory> {
     validate_path(&path)?;
     timeout(Duration::from_secs(25), async {
-        let mut client = Client::connect(target).await?;
+        let mut client = target.open().await?;
         client.list(&path).await
     })
     .await
@@ -81,9 +176,16 @@ pub(crate) async fn list(target: Target, path: String) -> io::Result<Directory> 
 }
 
 pub(crate) async fn check(target: Target) -> io::Result<()> {
-    timeout(Duration::from_secs(10), Client::connect(target))
-        .await
-        .map_err(|_| failure("SFTP 测试超时"))??;
+    timeout(Duration::from_secs(10), async {
+        target
+            .open()
+            .await?
+            .attrs(17, path_arg("."))
+            .await
+            .map(|_| ())
+    })
+    .await
+    .map_err(|_| failure("SFTP 测试超时"))??;
     Ok(())
 }
 
@@ -103,7 +205,7 @@ pub(crate) async fn rename(target: Target, parent: &str, old: &str, new: &str) -
         return Ok(());
     }
     timeout(Duration::from_secs(25), async {
-        let mut client = Client::connect(target).await?;
+        let mut client = target.open().await?;
         client.rename_entry(&source, &destination).await
     })
     .await
@@ -113,7 +215,7 @@ pub(crate) async fn rename(target: Target, parent: &str, old: &str, new: &str) -
 pub(crate) async fn delete(target: Target, parent: &str, name: &str, kind: Kind) -> io::Result<()> {
     let path = editable_child(parent, name)?;
     timeout(Duration::from_secs(25), async {
-        let mut client = Client::connect(target).await?;
+        let mut client = target.open().await?;
         client.delete_entry(&path, kind).await
     })
     .await
@@ -130,7 +232,7 @@ pub(crate) async fn upload(target: Target, source: PathBuf, dest: String) -> io:
     if !input.metadata().await?.is_file() {
         return Err(failure("只支持普通文件"));
     }
-    let mut client = Client::connect(target.clone()).await?;
+    let mut client = target.clone().open().await?;
     let temporary = format!(
         "{}/.oshell-{}.partial",
         dest.rsplit_once('/').map_or(".", |(dir, _)| dir),
@@ -187,8 +289,13 @@ pub(crate) async fn upload(target: Target, source: PathBuf, dest: String) -> io:
     if created && let Err(error) = result {
         // A timed-out channel may be desynchronized; use another multiplex channel.
         drop(client);
+        if target.independent() {
+            return Err(failure(format!(
+                "{error}；若仍有临时文件，请检查 {temporary}"
+            )));
+        }
         let cleanup = timeout(REQUEST_TIMEOUT, async {
-            let mut cleanup = Client::connect(target).await?;
+            let mut cleanup = target.open().await?;
             let answer = cleanup.request(13, path_arg(&temporary)).await?;
             match answer.status()? {
                 0 | 2 => Ok(()),
@@ -221,7 +328,7 @@ pub(crate) async fn download(target: Target, source: String, dest: PathBuf) -> i
         .tempfile_in(parent)?;
     let mut output = File::from_std(temporary.as_file().try_clone()?);
     let bytes = timeout(TRANSFER_TIMEOUT, async {
-        let mut client = Client::connect(target).await?;
+        let mut client = target.open().await?;
         let remote = client.attrs(7, path_arg(&source)).await?;
         if remote.kind != Kind::File || remote.size.is_some_and(|s| s > MAX_BYTES) {
             return Err(failure("只支持不超过 1 GiB 的普通文件"));
@@ -272,6 +379,7 @@ struct Client {
     input: ChildStdin,
     output: ChildStdout,
     request_id: u32,
+    request_in_flight: bool,
 }
 
 impl Client {
@@ -303,26 +411,36 @@ impl Client {
         Self::start(process).await
     }
 
-    async fn start(mut process: Command) -> io::Result<Self> {
+    async fn start(process: Command) -> io::Result<Self> {
+        let mut client = Self::spawn(process)?;
+        client.initialize(REQUEST_TIMEOUT).await?;
+        Ok(client)
+    }
+
+    fn spawn(mut process: Command) -> io::Result<Self> {
         let mut child = process
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let mut client = Self {
+        Ok(Self {
             input: child.stdin.take().ok_or_else(invalid)?,
             output: child.stdout.take().ok_or_else(invalid)?,
             _child: child,
             request_id: 0,
-        };
-        client.send(&[1, 0, 0, 0, 3]).await?;
-        let hello = client.receive().await?;
+            request_in_flight: false,
+        })
+    }
+
+    async fn initialize(&mut self, wait: Duration) -> io::Result<()> {
+        self.send(&[1, 0, 0, 0, 3]).await?;
+        let hello = self.receive_with_timeout(wait).await?;
         let mut reply = Cursor(&hello);
         if reply.byte()? != 2 || reply.u32()? != 3 {
             return Err(failure("远程主机未提供 SFTP v3 子系统"));
         }
-        Ok(client)
+        Ok(())
     }
 
     async fn send(&mut self, packet: &[u8]) -> io::Result<()> {
@@ -335,8 +453,8 @@ impl Client {
         .map_err(|_| failure("SFTP 写入超时"))?
     }
 
-    async fn receive(&mut self) -> io::Result<Vec<u8>> {
-        timeout(REQUEST_TIMEOUT, async {
+    async fn receive_with_timeout(&mut self, wait: Duration) -> io::Result<Vec<u8>> {
+        timeout(wait, async {
             let length =
                 self.output
                     .read_u32()
@@ -354,18 +472,23 @@ impl Client {
     }
 
     async fn request(&mut self, kind: u8, args: Vec<u8>) -> io::Result<Reply> {
+        if self.request_in_flight {
+            return Err(failure("SFTP 通道已失步，请重新连接"));
+        }
+        self.request_in_flight = true;
         self.request_id = self.request_id.wrapping_add(1);
         let mut packet = Vec::with_capacity(5 + args.len());
         packet.push(kind);
         packet.extend_from_slice(&self.request_id.to_be_bytes());
         packet.extend(args);
         self.send(&packet).await?;
-        let body = self.receive().await?;
+        let body = self.receive_with_timeout(REQUEST_TIMEOUT).await?;
         let mut cursor = Cursor(&body);
         let kind = cursor.byte()?;
         if cursor.u32()? != self.request_id {
             return Err(invalid());
         }
+        self.request_in_flight = false;
         Ok(Reply { kind, body })
     }
 
@@ -631,6 +754,59 @@ fn exists() -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "requires installed OpenSSH sftp-server"]
+    fn independent_transport_keeps_one_subsystem_for_repeated_operations() {
+        use crate::system::ssh::Auth;
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().to_string_lossy().to_string();
+        std::fs::write(dir.path().join("before.txt"), b"fixture").unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut process = Command::new("/usr/lib/openssh/sftp-server");
+                process.current_dir(dir.path());
+                let client = Client::start(process).await.unwrap();
+                let target = Target {
+                    socket: PathBuf::new(),
+                    endpoint: Endpoint {
+                        address: "fixture.invalid".into(),
+                        port: 22,
+                        user: "fixture".into(),
+                        auth: Auth::Default,
+                        key_path: String::new(),
+                    },
+                    shared: Some(std::sync::Arc::new(tokio::sync::Mutex::new(client))),
+                    hops: Vec::new(),
+                };
+                assert!(
+                    list(target.clone(), parent.clone())
+                        .await
+                        .unwrap()
+                        .entries
+                        .iter()
+                        .any(|e| e.name == "before.txt")
+                );
+                rename(target.clone(), &parent, "before.txt", "after.txt")
+                    .await
+                    .unwrap();
+                assert!(
+                    list(target.clone(), parent.clone())
+                        .await
+                        .unwrap()
+                        .entries
+                        .iter()
+                        .any(|e| e.name == "after.txt")
+                );
+                delete(target.clone(), &parent, "after.txt", Kind::File)
+                    .await
+                    .unwrap();
+                assert!(list(target, parent).await.unwrap().entries.is_empty());
+            });
+    }
+
     use super::*;
 
     fn runtime() -> tokio::runtime::Runtime {
@@ -759,6 +935,8 @@ mod tests {
             .unwrap();
         let user = std::env::var("OSHELL_TEST_SSH_USER").unwrap_or_else(|_| "oshell-test".into());
         let target = Target {
+            shared: None,
+            hops: Vec::new(),
             socket,
             endpoint: Endpoint {
                 address: "127.0.0.1".into(),

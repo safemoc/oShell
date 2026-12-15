@@ -56,6 +56,11 @@ pub(crate) enum Message {
     Refresh,
     Pick(HostChoice),
     Connect,
+    IndependentPrompt(u64, crate::system::ssh::Prompt),
+    IndependentReady(u64, Result<transfer::sftp::Target, String>),
+    IndependentAnswer(crate::system::credentials::Secret),
+    ConfirmIndependent,
+    CancelIndependent,
     Test,
     RemoteTestDone(u64, Result<String, String>),
     Disconnect,
@@ -107,6 +112,8 @@ pub(crate) struct Files {
     editing_local: bool,
     remote: Option<i64>,
     sftp: remote::Pane,
+    independent: Option<remote::Authentication>,
+    independent_nonce: u64,
     listing: Option<Listing>,
     error: Option<String>,
     request: u64,
@@ -129,6 +136,8 @@ impl Default for Files {
             editing_local: false,
             remote: None,
             sftp: remote::Pane::default(),
+            independent: None,
+            independent_nonce: 0,
             listing: None,
             error: None,
             request: 0,
@@ -166,6 +175,15 @@ impl Files {
     }
     pub(crate) fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
+            Message::IndependentPrompt(nonce, prompt) => {
+                return self.independent_prompt(nonce, prompt);
+            }
+            Message::IndependentReady(nonce, result) => {
+                return self.independent_ready(nonce, result);
+            }
+            Message::IndependentAnswer(answer) => self.edit_independent(answer),
+            Message::ConfirmIndependent => self.confirm_independent(),
+            Message::CancelIndependent => self.cancel_independent(),
             Message::Resize(w) => self.width = w,
             Message::Search(s) => self.search = s,
             Message::ChangePath(s) => self.path_input = s,
@@ -364,10 +382,15 @@ impl Files {
         .padding(style::panel::page_padding())
         .width(Fill)
         .height(Fill);
-        sensor(content)
+        let base: Element<'_, Message> = sensor(content)
             .on_show(|s| Message::Resize(s.width))
             .on_resize(|s| Message::Resize(s.width))
-            .into()
+            .into();
+        if let Some(prompt) = self.independent_overlay() {
+            iced::widget::stack![base, prompt].into()
+        } else {
+            base
+        }
     }
 
     fn local_pane(&self, wide: bool, narrow: bool) -> Element<'_, Message> {

@@ -214,6 +214,22 @@ impl SshSession {
         self.control.as_ref().map(|dir| dir.path().join("s"))
     }
 
+    pub(crate) fn sftp_command(
+        endpoint: &Endpoint, hops: &[Endpoint], credential: Source,
+    ) -> io::Result<(tokio::process::Command, Self)> {
+        let (mut args, environment, session) = Self::prepare(endpoint, hops, credential, false)?;
+        let mode = args.iter().position(|arg| arg == "-NT").ok_or_else(|| io::Error::other("missing SSH mode"))?;
+        args[mode] = "-T".into();
+        let end = args.len().checked_sub(2).ok_or_else(|| io::Error::other("missing SSH host"))?;
+        args.insert(end, "-s".into());
+        args.push("sftp".into());
+        let mut command = tokio::process::Command::new("ssh");
+        command.args(args).envs(environment);
+        #[cfg(windows)]
+        command.creation_flags(0x08000000);
+        Ok((command, session))
+    }
+
     pub(crate) fn next_prompt(&self) -> Option<Prompt> {
         self.bridge.as_ref()?.next_prompt()
     }

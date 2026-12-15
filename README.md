@@ -38,7 +38,7 @@ Windows · macOS · Debian / Ubuntu
 
 在 Debian / Ubuntu 中，应用菜单显示 `oShell`，APT 包名为 `o-shell`。关闭所有 oShell 窗口后运行 `sudo apt remove o-shell`，会删除正式版的本地数据和钥匙串凭据。卸载提示钥匙串不可用时，请登录提示中的用户、解锁钥匙串，然后重试。
 
-> 连接 SSH 需要系统提供 OpenSSH 客户端。监控项目会因系统和连接方式而异；Windows 版目前不提供远程 SFTP 传输。
+> 连接 SSH 需要系统提供 OpenSSH 客户端。监控项目会因系统和连接方式而异；Windows 远程 SFTP 使用独立 SSH 会话，尚未完成 Windows 真机验收。
 
 ## 第一次使用
 
