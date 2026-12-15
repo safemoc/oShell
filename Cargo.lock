@@ -3433,6 +3433,7 @@ dependencies = [
  "ksni",
  "opaque-ke",
  "reqwest",
+ "ring",
  "rusqlite",
  "rustix 1.1.6",
  "secret-service",

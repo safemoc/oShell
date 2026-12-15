@@ -58,17 +58,22 @@ pub(super) fn endpoint(address: &str) -> Result<Url, String> {
 }
 
 pub(super) async fn verify(endpoint: Url, phrase: Secret) -> Result<(), String> {
-    let client = Client::builder()
+    handshake(&https_client()?, endpoint, phrase)
+        .await
+        .map(|_| ())
+}
+
+fn https_client() -> Result<Client, String> {
+    Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(6))
         .timeout(Duration::from_secs(12))
         .build()
-        .map_err(|_| "无法启动 HTTPS 验证。")?;
-    handshake(&client, endpoint, phrase).await
+        .map_err(|_| "无法启动 HTTPS 验证。".into())
 }
 
-async fn handshake(client: &Client, endpoint: Url, phrase: Secret) -> Result<(), String> {
+async fn handshake(client: &Client, endpoint: Url, phrase: Secret) -> Result<Secret, String> {
     let first = ClientLogin::<Suite>::start(&mut OsRng, phrase.expose().as_bytes())
         .map_err(|_| "无法启动短语验证。")?;
     let start = endpoint
@@ -115,12 +120,107 @@ async fn handshake(client: &Client, endpoint: Url, phrase: Secret) -> Result<(),
         },
     )
     .await?;
-    let token = Zeroizing::new(ready.token);
-    if token.is_empty() || token.len() > 4096 {
+    let token = Secret::new(ready.token);
+    if token.expose().is_empty() || token.expose().len() > 4096 {
         return Err("同步服务器返回了无效的临时凭据。".into());
     }
-    // Verification only: drop the opaque export/session keys and the bearer token without saving.
-    Ok(())
+    Ok(token)
+}
+
+#[derive(Deserialize)]
+struct RemoteSnapshot {
+    revision: u64,
+    ciphertext: Option<String>,
+}
+#[derive(Deserialize)]
+struct Revision {
+    revision: u64,
+}
+#[derive(Serialize)]
+struct WriteSnapshot {
+    revision: u64,
+    ciphertext: String,
+}
+
+pub(crate) struct Session {
+    client: Client,
+    url: Url,
+    token: Secret,
+}
+
+impl Session {
+    pub(super) async fn connect(endpoint: Url, phrase: Secret) -> Result<Self, String> {
+        let client = https_client()?;
+        let url = endpoint.join("v1/snapshot").map_err(|_| "快照地址无效。")?;
+        let token = handshake(&client, endpoint, phrase).await?;
+        Ok(Self { client, url, token })
+    }
+
+    pub(super) async fn download(&self) -> Result<(u64, Option<Vec<u8>>), String> {
+        let response = self
+            .client
+            .get(self.url.clone())
+            .bearer_auth(self.token.expose())
+            .send()
+            .await
+            .map_err(|_| "下载快照失败，请检查连接。")?;
+        let size_limit = super::snapshot_crypto::MAX_CIPHERTEXT.div_ceil(3) * 4 + 256;
+        let snapshot: RemoteSnapshot = snapshot_reply(response, size_limit).await?;
+        let bytes = snapshot
+            .ciphertext
+            .map(|v| URL_SAFE_NO_PAD.decode(v).map_err(|_| "快照格式无效。"))
+            .transpose()?;
+        if bytes
+            .as_ref()
+            .is_some_and(|b| b.is_empty() || b.len() > super::snapshot_crypto::MAX_CIPHERTEXT)
+        {
+            return Err("快照大小不合法。".into());
+        }
+        Ok((snapshot.revision, bytes))
+    }
+
+    pub(super) async fn upload(&self, revision: u64, ciphertext: Vec<u8>) -> Result<u64, String> {
+        if ciphertext.is_empty() || ciphertext.len() > super::snapshot_crypto::MAX_CIPHERTEXT {
+            return Err("快照大小不合法。".into());
+        }
+        let response = self
+            .client
+            .put(self.url.clone())
+            .bearer_auth(self.token.expose())
+            .json(&WriteSnapshot {
+                revision,
+                ciphertext: URL_SAFE_NO_PAD.encode(ciphertext),
+            })
+            .send()
+            .await
+            .map_err(|_| "上传快照失败，请检查连接。")?;
+        let reply: Revision = snapshot_reply(response, MAX_REPLY).await?;
+        Ok(reply.revision)
+    }
+}
+
+async fn snapshot_reply<T: DeserializeOwned>(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<T, String> {
+    match response.status() {
+        StatusCode::CONFLICT => return Err("服务器快照已更新，本次没有覆盖，请重新检查。".into()),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            return Err("同步验证已失效，请重新输入短语。".into());
+        }
+        status if !status.is_success() => {
+            return Err(format!("同步服务器返回 HTTP {}。", status.as_u16()));
+        }
+        _ => {}
+    }
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "无法读取服务器快照。")? {
+        if data.len().saturating_add(chunk.len()) > limit {
+            return Err("服务器响应超出快照大小限制。".into());
+        }
+        data.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&data).map_err(|_| "服务器快照格式无效。".into())
 }
 
 async fn request<Out: DeserializeOwned>(
@@ -209,6 +309,44 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(error.contains("短语不正确"), "{error}");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires fresh local HTTPS server and isolated XDG_DATA_HOME"]
+    fn encrypted_snapshot_https_roundtrip() {
+        use crate::system::storage::hosts::snapshot::Backup;
+        use crate::business::sync::snapshot_crypto;
+        let endpoint = Url::parse(&std::env::var("OSHELL_SYNC_FIXTURE_URL").unwrap()).unwrap();
+        assert_eq!(endpoint.scheme(), "https");
+        assert_eq!(endpoint.host_str(), Some("127.0.0.1"));
+        assert!(std::env::var("XDG_DATA_HOME").unwrap().starts_with("/tmp/oshell-sync-roundtrip."));
+        let ca = std::fs::read(std::env::var_os("OSHELL_SYNC_FIXTURE_CA").unwrap()).unwrap();
+        let cert = reqwest::Certificate::from_pem(&ca).unwrap();
+        let phrase = Secret::new(std::env::var("OSHELL_SYNC_FIXTURE_PHRASE").unwrap());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async move {
+            let client = Client::builder().https_only(true).tls_certs_merge([cert]).no_proxy()
+                .redirect(reqwest::redirect::Policy::none()).build().unwrap();
+            let url = endpoint.join("v1/snapshot").unwrap();
+            let token = handshake(&client,endpoint.clone(),phrase.clone()).await.unwrap();
+            let first = Session { client: client.clone(), url: url.clone(), token };
+            let (revision, old) = first.download().await.unwrap();
+            assert_eq!(revision,0);
+            assert!(old.is_none());
+            let plain = Zeroizing::new(br#"{"version":1,"groups":[],"hosts":[{"id":"0123456789abcdef0123456789abcdef","name":"Synthetic fixture","address":"example.invalid","port":22,"user":"developer","group":null,"tags":["test"],"jumps":[],"favorite":false}]}"#.to_vec());
+            let wire = snapshot_crypto::encrypt(&phrase,plain).unwrap();
+            assert_eq!(first.upload(revision,wire.clone()).await.unwrap(),1);
+            assert!(first.upload(revision,wire.clone()).await.unwrap_err().contains("已更新"));
+            let token = handshake(&client,endpoint,phrase.clone()).await.unwrap();
+            let second = Session { client,url,token };
+            let (revision, downloaded) = second.download().await.unwrap();
+            assert_eq!(revision,1);
+            assert_eq!(downloaded.as_deref(),Some(wire.as_slice()));
+            let bytes = snapshot_crypto::decrypt(&phrase, &downloaded.unwrap()).unwrap();
+            let backup = Backup::parse(&bytes).unwrap();
+            assert_eq!(backup.restore().unwrap(),(1,0));
+            assert_eq!(backup.restore().unwrap(),(0,1));
         });
     }
 

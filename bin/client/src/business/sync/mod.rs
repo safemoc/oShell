@@ -1,6 +1,7 @@
 //! Desktop-side setup and verification for the personal sync service.
 use crate::style::control::button;
 mod protocol;
+mod snapshot_crypto;
 
 use crate::{
     config,
@@ -8,7 +9,7 @@ use crate::{
         self, ACCENT, FIELD, Icon, RED, SUCCESS, caption, heading, icon, primary, secondary,
         ui_input, ui_text,
     },
-    system::credentials::Secret,
+    system::{credentials::Secret, storage::hosts::snapshot::Backup},
 };
 use iced::{
     Center, Element, Fill, Task,
@@ -19,6 +20,7 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 #[derive(Debug, Clone)]
@@ -27,7 +29,32 @@ pub(crate) enum Message {
     EditPhrase(Secret),
     SaveAddress,
     Verify,
-    Verified(Result<(), String>),
+    Verified(u64, Result<(), String>),
+    Prepare(bool),
+    Prepared(u64, Result<Arc<Pending>, String>),
+    ConfirmTransfer,
+    CancelTransfer,
+    Transferred(u64, Result<Transfer, String>),
+}
+
+pub(crate) enum Pending {
+    Upload {
+        session: protocol::Session,
+        revision: u64,
+        count: usize,
+        ciphertext: Vec<u8>,
+    },
+    Restore(Backup),
+}
+impl std::fmt::Debug for Pending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SyncPending(..)")
+    }
+}
+#[derive(Debug, Clone)]
+pub(crate) enum Transfer {
+    Uploaded(u64),
+    Restored(usize, usize),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -40,6 +67,8 @@ pub(crate) struct Settings {
     phrase: Secret,
     busy: bool,
     info: Option<(bool, String)>,
+    generation: u64,
+    pending: Option<Arc<Pending>>,
 }
 
 impl Default for Settings {
@@ -50,6 +79,8 @@ impl Default for Settings {
             phrase: Secret::default(),
             busy: false,
             info: None,
+            generation: 0,
+            pending: None,
         }
     }
 }
@@ -57,27 +88,14 @@ impl Default for Settings {
 impl Settings {
     pub(crate) fn discard_input(&mut self) {
         self.phrase = Secret::default();
+        self.pending = None;
+        self.busy = false;
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::EditEndpoint(value) if !self.busy && value.len() <= 768 => {
-                self.endpoint = value;
-                self.info = None;
-            }
-            Message::EditPhrase(phrase) if !self.busy && phrase.expose().len() <= 512 => {
-                self.phrase = phrase;
-                self.info = None;
-            }
-            Message::SaveAddress if !self.busy => {
-                let result =
-                    protocol::endpoint(&self.endpoint).and_then(|url| save_address(url.as_str()));
-                self.info = Some(match result {
-                    Ok(()) => (true, "已保存服务器地址。不保存口令短语。".into()),
-                    Err(reason) => (false, reason),
-                });
-            }
-            Message::Verify if !self.busy => {
+            Message::Prepare(upload) if !self.busy && self.pending.is_none() => {
                 let endpoint = match protocol::endpoint(&self.endpoint) {
                     Ok(endpoint) => endpoint,
                     Err(reason) => {
@@ -95,9 +113,87 @@ impl Settings {
                 }
                 self.busy = true;
                 self.info = None;
-                return Task::perform(protocol::verify(endpoint, phrase), Message::Verified);
+                let id = self.generation;
+                return Task::perform(prepare(endpoint, phrase, upload), move |result| {
+                    Message::Prepared(id, result)
+                });
             }
-            Message::Verified(result) => {
+            Message::Prepared(id, result) if self.generation == id => {
+                self.busy = false;
+                match result {
+                    Ok(pending) => self.pending = Some(pending),
+                    Err(reason) => self.info = Some((false, reason)),
+                }
+            }
+            Message::CancelTransfer => self.pending = None,
+            Message::ConfirmTransfer if !self.busy => {
+                let Some(pending) = self.pending.take() else {
+                    return Task::none();
+                };
+                let id = self.generation;
+                self.busy = true;
+                self.info = None;
+                return Task::perform(transfer(pending), move |result| {
+                    Message::Transferred(id, result)
+                });
+            }
+            Message::Transferred(id, result) if self.generation == id => {
+                self.busy = false;
+                self.info = Some(match result {
+                    Ok(Transfer::Uploaded(revision)) => {
+                        (true, format!("已加密备份到服务器（版本 {revision}）。"))
+                    }
+                    Ok(Transfer::Restored(added, existing)) => (
+                        true,
+                        format!("恢复完成：新增 {added} 台，跳过已有 {existing} 台。"),
+                    ),
+                    Err(reason) => (false, reason),
+                });
+            }
+            Message::EditEndpoint(value)
+                if !self.busy && self.pending.is_none() && value.len() <= 768 =>
+            {
+                self.endpoint = value;
+                self.info = None;
+            }
+            Message::EditPhrase(phrase)
+                if !self.busy && self.pending.is_none() && phrase.expose().len() <= 512 =>
+            {
+                self.phrase = phrase;
+                self.info = None;
+            }
+            Message::SaveAddress if !self.busy => {
+                let result =
+                    protocol::endpoint(&self.endpoint).and_then(|url| save_address(url.as_str()));
+                self.info = Some(match result {
+                    Ok(()) => (true, "已保存服务器地址。不保存口令短语。".into()),
+                    Err(reason) => (false, reason),
+                });
+            }
+            Message::Verify if !self.busy && self.pending.is_none() => {
+                let endpoint = match protocol::endpoint(&self.endpoint) {
+                    Ok(endpoint) => endpoint,
+                    Err(reason) => {
+                        self.info = Some((false, reason));
+                        return Task::none();
+                    }
+                };
+                let phrase = std::mem::take(&mut self.phrase);
+                if phrase.expose().chars().count() < 6 {
+                    self.info = Some((
+                        false,
+                        "口令短语至少需要 6 个字符。建议使用 16 个以上。".into(),
+                    ));
+                    return Task::none();
+                }
+                self.busy = true;
+                self.info = None;
+                let id = self.generation;
+                return Task::perform(protocol::verify(endpoint, phrase), move |result| {
+                    Message::Verified(id, result)
+                });
+            }
+            Message::Verified(id, result) if self.generation == id => {
                 self.busy = false;
                 use crate::system::logging::{self, Event};
                 logging::record(if result.is_ok() {
@@ -116,7 +212,7 @@ impl Settings {
     }
 
     pub(crate) fn view(&self) -> Element<'_, Message> {
-        let ready = !self.busy;
+        let ready = !self.busy && self.pending.is_none();
         let mut form = column![
             row![
                 icon(Icon::Cloud, ACCENT, 21),
@@ -124,7 +220,7 @@ impl Settings {
             ]
             .align_y(Center)
             .spacing(8),
-            caption("不用账号或设备绑定。服务器地址可以保存；短语仅用于本次验证。"),
+            caption("不用账号或设备绑定。服务器地址可以保存；口令短语不会落盘。"),
             heading("HTTPS 服务器地址").size(style::type_size(style::Type::Body)),
             ui_input("https://sync.example.com", &self.endpoint)
                 .padding([8, 10])
@@ -152,11 +248,45 @@ impl Settings {
                 .on_press_maybe(ready.then_some(Message::Verify)),
             ]
             .spacing(8),
+            row![
+                button(ui_text("备份主机库")).style(secondary).padding([6,10])
+                    .on_press_maybe(ready.then_some(Message::Prepare(true))),
+                button(ui_text("从服务器恢复")).style(secondary).padding([6,10])
+                    .on_press_maybe(ready.then_some(Message::Prepare(false))),
+            ].spacing(8),
+            caption("只同步主机、分组、标签和跳板关系。不包含凭据、私钥路径、主机备注或笔记。恢复只新增，不覆盖本机已有主机。"),
             caption("需要可信 HTTPS 证书。验证连接不会改动当前电脑或服务器里的同步数据。")
                 .size(style::type_size(style::Type::Small)),
         ]
         .spacing(10)
         .width(Fill);
+        if let Some(pending) = &self.pending {
+            let info = match pending.as_ref() {
+                Pending::Upload {
+                    revision, count, ..
+                } if *revision > 0 => {
+                    format!("将用 {count} 台主机的加密备份替换服务器快照（当前版本 {revision}）。")
+                }
+                Pending::Upload { count, .. } => format!("将 {count} 台主机的配置加密后上传。"),
+                Pending::Restore(backup) => format!(
+                    "快照有 {} 台主机。确认后只新增本机缺少的记录。",
+                    backup.count()
+                ),
+            };
+            form = form.push(caption(info)).push(
+                row![
+                    button(ui_text("取消"))
+                        .style(secondary)
+                        .padding([6, 10])
+                        .on_press(Message::CancelTransfer),
+                    button(ui_text("确认"))
+                        .style(primary)
+                        .padding([6, 10])
+                        .on_press(Message::ConfirmTransfer),
+                ]
+                .spacing(8),
+            );
+        }
         if let Some((ok, info)) = &self.info {
             form = form.push(
                 ui_text(info)
@@ -172,6 +302,70 @@ impl Settings {
             FIELD,
             12.0,
         )
+    }
+}
+
+async fn prepare(
+    endpoint: reqwest::Url,
+    phrase: Secret,
+    upload: bool,
+) -> Result<Arc<Pending>, String> {
+    let session = protocol::Session::connect(endpoint, phrase.clone()).await?;
+    let (revision, ciphertext) = session.download().await?;
+    if upload {
+        let (count, ciphertext) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let backup = Backup::capture().map_err(|_| "无法读取本机主机库。")?;
+            if backup.count() == 0 {
+                return Err("本机主机库为空，没有上传。".into());
+            }
+            let plain =
+                zeroize::Zeroizing::new(serde_json::to_vec(&backup).map_err(|_| "无法生成快照。")?);
+            Ok((backup.count(), snapshot_crypto::encrypt(&phrase, plain)?))
+        })
+        .await
+        .map_err(|_| "加密备份未完成。")??;
+        Ok(Arc::new(Pending::Upload {
+            session,
+            revision,
+            count,
+            ciphertext,
+        }))
+    } else {
+        let ciphertext = ciphertext.ok_or("服务器还没有备份。")?;
+        let backup = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let decrypted = snapshot_crypto::decrypt(&phrase, &ciphertext)?;
+            Backup::parse(&decrypted).map_err(|_| "快照内容格式无效，未修改本机数据。".into())
+        })
+        .await
+        .map_err(|_| "解密备份未完成。")??;
+        Ok(Arc::new(Pending::Restore(backup)))
+    }
+}
+
+async fn transfer(pending: Arc<Pending>) -> Result<Transfer, String> {
+    match pending.as_ref() {
+        Pending::Upload {
+            session,
+            revision,
+            ciphertext,
+            ..
+        } => session
+            .upload(*revision, ciphertext.clone())
+            .await
+            .map(Transfer::Uploaded),
+        Pending::Restore(_) => tokio::task::spawn_blocking(move || {
+            let Pending::Restore(backup) = pending.as_ref() else {
+                unreachable!()
+            };
+            backup
+                .restore()
+                .map(|(added, existing)| Transfer::Restored(added, existing))
+                .map_err(|_| {
+                    "恢复失败：数据库不可写，或跳板关系与本机记录冲突。没有写入部分快照。".into()
+                })
+        })
+        .await
+        .map_err(|_| "恢复任务未完成。")?,
     }
 }
 
@@ -219,6 +413,8 @@ mod tests {
             phrase: Secret::new("should-not-be-saved".into()),
             busy: false,
             info: None,
+            generation: 0,
+            pending: None,
         };
         let path = tmp.path().join("sync-endpoint.toml");
         write_address(&path, &settings.endpoint).unwrap();

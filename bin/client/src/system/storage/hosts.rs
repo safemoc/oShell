@@ -912,3 +912,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[path = "host_snapshot.rs"]
+pub(crate) mod snapshot;

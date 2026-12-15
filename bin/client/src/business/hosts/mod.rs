@@ -1135,7 +1135,7 @@ impl Library {
         })
     }
 
-    fn reload(&mut self) {
+    pub(crate) fn reload(&mut self) {
         if let Some(store) = &self.store {
             match store.read() {
                 Ok(inventory) => {

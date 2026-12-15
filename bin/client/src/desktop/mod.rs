@@ -281,6 +281,15 @@ impl Desktop {
             Message::Sql(message) => return self.sql.update(message).map(Message::Sql),
             Message::ResizeAi(width) => self.ai_work_area = width,
             Message::Settings(settings::Message::Sync(message)) => {
+                if matches!(
+                    &message,
+                    crate::business::sync::Message::Transferred(
+                        _,
+                        Ok(crate::business::sync::Transfer::Restored(..))
+                    )
+                ) {
+                    self.hosts.reload();
+                }
                 return self.settings.update_sync(message).map(Message::Settings);
             }
             Message::Settings(settings::Message::MultilinePaste(policy)) => {
