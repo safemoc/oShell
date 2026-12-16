@@ -2,6 +2,10 @@
 
 客户端系统层提供应用存储、系统凭据、SSH 连接和终端会话。SSH 使用系统层的 PTY 和凭据接口，业务模块按需调用。
 
-文件访问与传输在 `transfer` 预留入口，外部数据库连接在 `database` 预留入口。
+文件与 SFTP 由 `transfer` 提供；PostgreSQL、MySQL 和 SQLite 连接由 `database` 提供。
 
 统一的系统诊断日志由 [logging](../logging/docs/architecture.md) 提供。
+
+## 2026-12-16 设置与窗口收尾（e8019e9）
+
+`autostart.rs` 管理 Linux 当前用户的 XDG 自启动项，调试版和正式版名称不同。静默启动只为登录启动项加入 `--autostart-silent`，由桌面最小化窗口。Debian 正式卸载通过其既有登记路径定位同一配置位置，清理属于 oShell 的正式版启动项。
