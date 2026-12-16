@@ -42,7 +42,17 @@ impl UiColor {
         {
             mix(FIELD.for_mode(light), accent, 0.25)
         } else {
-            self.for_mode(light)
+            let base = self.for_mode(light);
+            let canvas = CANVAS.for_mode(light);
+            let toned = theme.palette().background;
+            if toned != canvas && [CANVAS, SIDEBAR, HOSTS_PANEL, LARGE_PANEL, TERMINAL_CANVAS,
+                TERMINAL_MONITOR_PANEL, PANEL, FIELD, BORDER]
+                .iter().any(|role| role.dark == self.dark && role.light == self.light)
+            {
+                tone_surface(base, canvas, toned)
+            } else {
+                base
+            }
         }
     }
 
@@ -146,20 +156,36 @@ pub(crate) fn accent_swatch(accent: config::Accent) -> Color {
     Color::from_rgb8(accent.0, accent.1, accent.2)
 }
 
+fn tone_surface(base: Color, neutral: Color, toned: Color) -> Color {
+    Color { a: base.a, ..Color::from_rgb(
+        (base.r + toned.r - neutral.r).clamp(0.0, 1.0),
+        (base.g + toned.g - neutral.g).clamp(0.0, 1.0),
+        (base.b + toned.b - neutral.b).clamp(0.0, 1.0),
+    ) }
+}
+
 pub(super) fn theme(appearance: config::Appearance) -> Theme {
-    let light = appearance.light;
+    let light = appearance.tone.is_light().unwrap_or(appearance.light);
+    let canvas = CANVAS.for_mode(light);
+    let background = match appearance.tone {
+        config::PaletteTone::Neutral => canvas,
+        config::PaletteTone::Ocean => color!(0x172239),
+        config::PaletteTone::Fog => color!(0xeaf4ff),
+        config::PaletteTone::Warm => color!(0xfff7ed),
+    };
+    let field = tone_surface(FIELD.for_mode(light), canvas, background);
     let primary = appearance.accent.map_or_else(
         || ACCENT.for_mode(light),
         |accent| {
             let accent = accent_swatch(accent);
             let endpoint = if light { Color::BLACK } else { Color::WHITE };
-            ensure_contrast(accent, FIELD.for_mode(light), endpoint, 4.6)
+            ensure_contrast(accent, field, endpoint, 4.6)
         },
     );
     Theme::custom(
         if light { "oShell Light" } else { "oShell Dark" },
         Palette {
-            background: CANVAS.for_mode(light),
+            background,
             text: TEXT.for_mode(light),
             primary,
             success: SUCCESS.for_mode(light),
@@ -492,7 +518,6 @@ pub(crate) enum Icon {
     Sliders,
     Keyboard,
     Shield,
-    Account,
     Cloud,
     Info,
     Chevron,
@@ -558,9 +583,6 @@ pub(crate) fn icon<'a, M: 'a>(kind: Icon, color: impl Into<UiColor>, size: u32) 
         Icon::Sliders => "M4 6h4m4 0h8M4 12h10m4 0h2M4 18h2m4 0h10M8 4v4m6 2v4m-8 2v4",
         Icon::Keyboard => "M3 6h18v12H3zM7 10h.01m3.5 0h.01m3.5 0h.01m3.5 0h.01M7 14h.01m3.5 0h7",
         Icon::Shield => "M12 3l7 3v5c0 5-3 8-7 10-4-2-7-5-7-10V6zM9 12l2 2 4-4",
-        Icon::Account => {
-            "M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0zM14.5 10a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0zM7 17c1-3 9-3 10 0"
-        }
         Icon::Cloud => "M7 18a4 4 0 0 1 0-8 5 5 0 0 1 9.7 1.2A3.5 3.5 0 0 1 17 18z",
         Icon::Info => "M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0zM12 11v5m0-8h.01",
         Icon::Chevron => "m9 6 6 6-6 6",
@@ -614,6 +636,19 @@ mod appearance_tests {
     }
 
     #[test]
+    fn additional_themes_change_surfaces_without_overriding_custom_accents() {
+        for tone in [config::PaletteTone::Ocean, config::PaletteTone::Fog, config::PaletteTone::Warm] {
+            let light = tone.is_light().unwrap();
+            let accent = Some(config::Accent(0, 128, 255));
+            let themed = theme(config::Appearance { light, tone, accent });
+            let neutral = theme(config::Appearance { light, accent, ..config::Appearance::default() });
+            assert_eq!(is_light(&themed), light);
+            assert_ne!(PANEL.resolve(&themed), PANEL.resolve(&neutral));
+            assert!(contrast(ACCENT.resolve(&themed), FIELD.resolve(&themed)) >= 4.5);
+        }
+    }
+
+    #[test]
     fn custom_accents_are_readable_and_keep_theme_roles() {
         for light in [false, true] {
             for accent in [
@@ -624,6 +659,7 @@ mod appearance_tests {
                 let themed = theme(config::Appearance {
                     light,
                     accent: Some(accent),
+                    ..config::Appearance::default()
                 });
                 assert_eq!(is_light(&themed), light);
                 assert!(contrast(ACCENT.resolve(&themed), FIELD.resolve(&themed)) >= 4.5);

@@ -1,3 +1,4 @@
+pub(crate) mod autostart;
 pub(crate) mod credentials;
 pub(crate) mod database;
 #[cfg(target_os = "linux")]

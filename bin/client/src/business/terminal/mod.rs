@@ -155,6 +155,11 @@ impl Terminals {
         self.paste_policy
     }
 
+    pub(crate) fn apply_saved_paste_policy(&mut self, policy: MultilinePaste) {
+        self.discard_paste();
+        self.paste_policy = policy;
+    }
+
     pub(crate) fn set_paste_policy(&mut self, policy: MultilinePaste) {
         match config::save_multiline_paste(policy) {
             Ok(()) => self.paste_policy = policy,

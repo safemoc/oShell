@@ -1,4 +1,4 @@
-use crate::config::MultilinePaste;
+use crate::config::{CloseBehavior, MultilinePaste};
 use crate::style::{self as style, control::button};
 mod appearance;
 
@@ -15,6 +15,7 @@ use crate::style::{
     ACCENT, ACCENT_SURFACE, BORDER, FIELD, HOSTS_PANEL, Icon, MUTED, PANEL, TEXT, caption, card,
     heading, icon, input, quiet, secondary, selected, surface, ui_input, ui_text,
 };
+use crate::system::autostart::{self, Startup};
 
 const SEARCH_ID: &str = "settings-search";
 
@@ -22,21 +23,17 @@ const SEARCH_ID: &str = "settings-search";
 pub(crate) enum Section {
     #[default]
     Basic,
-    Terminal,
     Shortcuts,
     Security,
-    Account,
     Sync,
     About,
 }
 
 impl Section {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 5] = [
         Self::Basic,
-        Self::Terminal,
         Self::Shortcuts,
         Self::Security,
-        Self::Account,
         Self::Sync,
         Self::About,
     ];
@@ -44,10 +41,8 @@ impl Section {
     fn name(self) -> &'static str {
         match self {
             Self::Basic => "基础",
-            Self::Terminal => "终端",
             Self::Shortcuts => "快捷键",
             Self::Security => "安全",
-            Self::Account => "账号",
             Self::Sync => "云同步",
             Self::About => "关于",
         }
@@ -56,10 +51,8 @@ impl Section {
     fn glyph(self) -> Icon {
         match self {
             Self::Basic => Icon::Sliders,
-            Self::Terminal => Icon::Terminal,
             Self::Shortcuts => Icon::Keyboard,
             Self::Security => Icon::Shield,
-            Self::Account => Icon::Account,
             Self::Sync => Icon::Cloud,
             Self::About => Icon::Info,
         }
@@ -68,10 +61,8 @@ impl Section {
     fn matches(self, query: &str) -> bool {
         let alias = match self {
             Self::Basic => "常规 外观 general appearance",
-            Self::Terminal => "ssh shell terminal",
             Self::Shortcuts => "快捷 shortcut hotkey keyboard",
             Self::Security => "ssh 安全密钥 security",
-            Self::Account => "账户 account",
             Self::Sync => "同步 sync",
             Self::About => "版本 about version",
         };
@@ -80,11 +71,9 @@ impl Section {
 }
 
 const BASIC_GROUPS: &[(&str, &[&str])] = &[
+    ("终端", &["多行粘贴"]),
     ("主题与语言", &["应用主题", "界面强调色", "界面语言"]),
-    (
-        "启动与功能入口",
-        &["开机启动", "启动后收起到托盘", "GPU 硬件加速", "笔记入口"],
-    ),
+    ("启动与功能入口", &["开机启动", "直接退出", "GPU 硬件加速"]),
     (
         "字体与配置",
         &["软件字体", "编辑器字体", "导入配置文件", "导出配置文件"],
@@ -111,15 +100,45 @@ pub(crate) enum Message {
     Appearance(AppearanceEdit),
     Sync(sync::Message),
     MultilinePaste(MultilinePaste),
+    Startup(Startup),
+    CloseBehavior(CloseBehavior),
+    ConfigPath(String),
+    ConfirmConfig,
+    ApplyConfig,
+    CancelConfig,
+    Copy(String),
 }
 
-#[derive(Default)]
 pub(crate) struct Settings {
     section: Section,
     search: String,
     entry: Option<&'static str>,
     appearance: Preferences,
     sync: sync::Settings,
+    startup: Result<Startup, String>,
+    config_path: String,
+    config_pending: bool,
+    config_notice: String,
+    imported_paste: Option<MultilinePaste>,
+    close_behavior: CloseBehavior,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            section: Section::default(),
+            search: String::new(),
+            entry: None,
+            appearance: Preferences::default(),
+            sync: sync::Settings::default(),
+            startup: autostart::get().map_err(|error| error.to_string()),
+            config_path: String::new(),
+            config_pending: false,
+            config_notice: String::new(),
+            imported_paste: None,
+            close_behavior: crate::config::close_behavior(),
+        }
+    }
 }
 
 impl Settings {
@@ -127,7 +146,32 @@ impl Settings {
         self.appearance.palette
     }
 
+    pub(crate) fn close_behavior(&self) -> CloseBehavior {
+        self.close_behavior
+    }
+
+    pub(crate) fn save_close_behavior(&mut self, value: CloseBehavior) -> bool {
+        self.config_notice = match crate::config::save_close_behavior(value) {
+            Ok(()) => {
+                self.close_behavior = value;
+                "已保存，下次点叉号时生效。".into()
+            }
+            Err(error) => {
+                self.config_notice = format!("未保存：{error}");
+                return false;
+            }
+        };
+        true
+    }
+
     pub(crate) fn update(&mut self, message: Message) {
+        if matches!(
+            message,
+            Message::Section(_) | Message::Search(_) | Message::Open(_) | Message::Back
+        ) {
+            self.config_pending = false;
+            self.config_notice.clear();
+        }
         match message {
             Message::Section(section) => {
                 if section != Section::Sync {
@@ -148,14 +192,197 @@ impl Settings {
                 self.section = Section::Basic;
                 self.search.clear();
                 self.entry = Some(entry);
+                if entry == "开机启动" {
+                    self.startup = autostart::get().map_err(|error| error.to_string());
+                }
             }
             Message::Back => {
                 self.entry = None;
                 self.sync.discard_input();
             }
             Message::Appearance(edit) => self.appearance.edit(edit),
-            Message::Sync(_) | Message::MultilinePaste(_) => {}
+            Message::CloseBehavior(value) => {
+                self.save_close_behavior(value);
+            }
+            Message::Startup(value) => {
+                self.config_notice = match autostart::set(value) {
+                    Ok(()) => {
+                        self.startup = Ok(value);
+                        "已保存，下次登录系统时生效。".into()
+                    }
+                    Err(error) => format!("未保存：{error}"),
+                };
+            }
+            Message::ConfigPath(value) => {
+                self.config_path = value;
+                self.config_pending = false;
+                self.config_notice.clear();
+            }
+            Message::ConfirmConfig => self.config_pending = true,
+            Message::CancelConfig => self.config_pending = false,
+            Message::ApplyConfig if std::mem::take(&mut self.config_pending) => self.apply_config(),
+            Message::Sync(_)
+            | Message::MultilinePaste(_)
+            | Message::ApplyConfig
+            | Message::Copy(_) => {}
         }
+    }
+
+    fn apply_config(&mut self) {
+        use crate::config;
+        use std::path::Path;
+        let path = Path::new(self.config_path.trim());
+        let result = match self.entry {
+            Some("恢复应用设置") => config::reset_preferences(),
+            Some("导入配置文件") if path.is_absolute() => config::import_preferences(path),
+            Some("导出配置文件") if path.is_absolute() => config::export_preferences(path),
+            _ => {
+                self.config_notice = "请输入 TOML 文件的完整路径。".into();
+                return;
+            }
+        };
+        self.config_notice = match result {
+            Ok(()) if self.entry == Some("导出配置文件") => "配置已导出。".into(),
+            Ok(()) => {
+                let (palette, font, paste, close_behavior) = config::saved_preferences();
+                self.close_behavior = close_behavior;
+                self.appearance.replace_saved(palette, &font);
+                self.imported_paste = Some(paste);
+                "已保存。主题与粘贴规则即刻生效，字体重启后生效。".into()
+            }
+            Err(error) => format!("未完成：{error}"),
+        };
+    }
+
+    pub(crate) fn take_imported_paste(&mut self) -> Option<MultilinePaste> {
+        self.imported_paste.take()
+    }
+
+    fn startup_view(&self) -> Element<'_, Message> {
+        let mut view = column![
+            heading("开机启动"),
+            caption("在你登录系统时启动 oShell。静默模式只用于开机启动，不影响手动打开。")
+        ]
+        .spacing(12);
+        match &self.startup {
+            Ok(state) => {
+                for (label, checked, enabled) in [
+                    ("开机启动", state.enabled, true),
+                    (
+                        "静默启动（启动后最小化）",
+                        state.enabled && state.silent,
+                        state.enabled,
+                    ),
+                ] {
+                    let is_silent = label.starts_with("静默");
+                    let mut setting = iced::widget::toggler(checked)
+                        .label(label)
+                        .font(crate::config::typography().font())
+                        .text_shaping(iced::widget::text::Shaping::Advanced)
+                        .text_line_height(style::line_height());
+                    if enabled {
+                        let prior = *state;
+                        setting = setting.on_toggle(move |value| {
+                            Message::Startup(if is_silent {
+                                Startup {
+                                    silent: value,
+                                    ..prior
+                                }
+                            } else {
+                                Startup {
+                                    enabled: value,
+                                    silent: prior.silent && value,
+                                }
+                            })
+                        });
+                    }
+                    view = view.push(setting);
+                }
+            }
+            Err(error) => view = view.push(caption(error.as_str())),
+        }
+        if !self.config_notice.is_empty() {
+            view = view.push(caption(&self.config_notice));
+        }
+        view.into()
+    }
+
+    fn close_behavior_view(&self) -> Element<'_, Message> {
+        let mut view = column![
+            heading("直接退出"),
+            caption(
+                "开启后，点右上角叉号会直接退出并结束会话；关闭后，点叉号只收起窗口，终端继续运行。"
+            ),
+            iced::widget::toggler(self.close_behavior == CloseBehavior::Exit)
+                .label("点叉号时直接退出")
+                .font(crate::config::typography().font())
+                .text_shaping(iced::widget::text::Shaping::Advanced)
+                .text_line_height(style::line_height())
+                .on_toggle(|enabled| Message::CloseBehavior(if enabled {
+                    CloseBehavior::Exit
+                } else {
+                    CloseBehavior::Tray
+                })),
+            action(
+                "下次关闭时再询问",
+                Message::CloseBehavior(CloseBehavior::Ask)
+            ),
+        ]
+        .spacing(12);
+        if !self.config_notice.is_empty() {
+            view = view.push(caption(&self.config_notice));
+        }
+        view.into()
+    }
+
+    fn config_view(&self, entry: &'static str) -> Element<'_, Message> {
+        let reset = entry == "恢复应用设置";
+        let export = entry == "导出配置文件";
+        let explanation = match entry {
+            "恢复应用设置" => {
+                "只恢复主题、字体、多行粘贴和关闭窗口规则，不删除主机、笔记、凭据或其他数据。"
+            }
+            "导出配置文件" => {
+                "只导出主题、字体、多行粘贴和关闭窗口规则，不含凭据或业务数据；不会覆盖已有文件。"
+            }
+            _ => {
+                "先检查 TOML 是否有效，再替换主题、字体、多行粘贴和关闭窗口规则。不导入凭据或业务数据。"
+            }
+        };
+        let mut view = column![heading(entry), caption(explanation)].spacing(12);
+        if !reset {
+            view = view.push(
+                ui_input("TOML 文件的完整路径", &self.config_path)
+                    .on_input(Message::ConfigPath)
+                    .padding([8, 10])
+                    .style(input),
+            );
+        }
+        if self.config_pending {
+            view = view.push(
+                row![
+                    action("确认", Message::ApplyConfig),
+                    action("取消", Message::CancelConfig),
+                ]
+                .spacing(8),
+            );
+        } else if export {
+            view = view.push(
+                button(ui_text("导出"))
+                    .style(secondary)
+                    .padding([7, 10])
+                    .on_press(Message::ConfirmConfig),
+            );
+        } else {
+            view = view.push(action(
+                if reset { "恢复默认" } else { "导入" },
+                Message::ConfirmConfig,
+            ));
+        }
+        if !self.config_notice.is_empty() {
+            view = view.push(caption(&self.config_notice));
+        }
+        view.into()
     }
 
     pub(crate) fn update_sync(&mut self, message: sync::Message) -> Task<Message> {
@@ -164,6 +391,7 @@ impl Settings {
 
     pub(crate) fn leave(&mut self) {
         self.sync.discard_input();
+        self.config_pending = false;
     }
 
     pub(crate) fn focus_search(&self) -> Task<Message> {
@@ -219,6 +447,62 @@ impl Settings {
         .into()
     }
 
+    fn details(&self, paste: MultilinePaste) -> Element<'_, Message> {
+        let mac = cfg!(target_os = "macos");
+        let command = if mac { "⌘" } else { "Ctrl" };
+        let children = match self.section {
+            Section::Shortcuts => column![
+                heading("快捷键"),
+                ui_text(format!("{command}+K：搜索当前页面；终端中保留原生输入。")),
+                ui_text(format!(
+                    "{command}+C：复制选中文字。Ctrl+C 无选区时仍可中断终端命令。"
+                )),
+                ui_text(format!("{command}+V：粘贴；多行内容遵循终端安全设置。")),
+                ui_text("Esc：关闭当前弹层。终端补全出现时，↑ / ↓ 选择，Tab 只填入，不执行。"),
+            ],
+            Section::Security => column![
+                heading("连接与终端安全"),
+                caption(
+                    "首次 SSH 连接需核对主机指纹。已保存的 SSH 密码和 AI API Key 使用操作系统凭据库。"
+                ),
+                ui_text(format!("当前多行粘贴规则：{}", paste.title())),
+                action("调整多行粘贴", Message::Open("多行粘贴")),
+                action("查看加密备份设置", Message::Section(Section::Sync)),
+            ],
+            Section::About => column![
+                heading("oShell"),
+                ui_text(concat!("版本 ", env!("CARGO_PKG_VERSION"))),
+                caption(format!(
+                    "当前系统：{} / {} · {}版",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                    if cfg!(debug_assertions) {
+                        "调试"
+                    } else {
+                        "正式"
+                    }
+                )),
+                action(
+                    "复制版本信息",
+                    Message::Copy(format!(
+                        "oShell {} · {} / {}",
+                        env!("CARGO_PKG_VERSION"),
+                        std::env::consts::OS,
+                        std::env::consts::ARCH
+                    ))
+                ),
+            ],
+            _ => column![],
+        };
+        style::panel::card(
+            container(children.spacing(12))
+                .padding(style::SPACE_LG)
+                .width(Fill),
+            PANEL,
+            12.0,
+        )
+    }
+
     fn workspace(&self, paste: MultilinePaste) -> Element<'_, Message> {
         let query = self.search.trim().to_lowercase();
         let title = if !query.is_empty() {
@@ -261,58 +545,47 @@ impl Settings {
             let details = match entry {
                 "应用主题" => self.appearance.theme_view().map(Message::Appearance),
                 "界面强调色" => self.appearance.accent_view().map(Message::Appearance),
-                "软件字体" => self.appearance.font_view().map(Message::Appearance),
-                _ => column![heading(entry), caption("此选项待接入。")]
-                    .spacing(12)
-                    .into(),
+                "软件字体" | "编辑器字体" => {
+                    self.appearance.font_view().map(Message::Appearance)
+                }
+                "导入配置文件" | "导出配置文件" | "恢复应用设置" => {
+                    self.config_view(entry)
+                }
+                "多行粘贴" => paste_view(paste),
+                "开机启动" => self.startup_view(),
+                "直接退出" => self.close_behavior_view(),
+                "GPU 硬件加速" => column![
+                    heading("GPU 硬件加速"),
+                    caption("当前沿用系统自动选择渲染方式，暂不提供手动开关。")
+                ]
+                .spacing(12)
+                .into(),
+                "界面语言" => column![
+                    heading("界面语言"),
+                    caption("当前界面使用简体中文；暂未提供其他语言。")
+                ]
+                .spacing(12)
+                .into(),
+                _ => column![
+                    settings_label(entry).style(TEXT.text_style()),
+                    caption("此选项待接入。")
+                ]
+                .spacing(12)
+                .into(),
             };
             content = content.push(style::panel::card(
-                container(
-                    column![
-                        details,
-                        button(ui_text("返回基础设置"))
-                            .padding([7, 10])
-                            .style(secondary)
-                            .on_press(Message::Back),
-                    ]
-                    .spacing(14),
-                )
-                .padding(style::SPACE_LG)
-                .width(Fill),
+                container(details).padding(style::SPACE_LG).width(Fill),
                 PANEL,
                 12.0,
             ));
         } else if self.section == Section::Sync {
             content = content.push(self.sync.view().map(Message::Sync));
-        } else if self.section == Section::Terminal {
-            let choices = row(MultilinePaste::ALL.map(|choice| {
-                button(ui_text(choice.title()))
-                    .style(if choice == paste { selected } else { secondary })
-                    .padding([7, 10])
-                    .on_press(Message::MultilinePaste(choice))
-                    .into()
-            }))
-            .spacing(8);
-            content = content.push(style::panel::card(
-                container(
-                    column![
-                        heading("多行粘贴"),
-                        caption("含换行的内容可能立即执行命令。选「每次确认」可清除记住的选择。"),
-                        choices,
-                    ]
-                    .spacing(12),
-                )
-                .padding(style::SPACE_LG)
-                .width(Fill),
-                PANEL,
-                12.0,
-            ));
         } else if self.section == Section::Basic {
             for &(group, entries) in BASIC_GROUPS {
                 content = content.push(option_group(group, entries));
             }
         } else {
-            content = content.push(empty_panel("此分类的选项待接入。"));
+            content = content.push(self.details(paste));
         }
         container(
             scrollable(
@@ -327,6 +600,32 @@ impl Settings {
         .height(Fill)
         .into()
     }
+}
+
+fn paste_view(paste: MultilinePaste) -> Element<'static, Message> {
+    let choices = row(MultilinePaste::ALL.map(|choice| {
+        button(ui_text(choice.title()))
+            .style(if choice == paste { selected } else { secondary })
+            .padding([7, 10])
+            .on_press(Message::MultilinePaste(choice))
+            .into()
+    }))
+    .spacing(8);
+    column![
+        heading("多行粘贴"),
+        caption("含换行的内容可能立即执行命令。选「每次确认」可清除记住的选择。"),
+        choices,
+    ]
+    .spacing(12)
+    .into()
+}
+
+fn action(label: &'static str, message: Message) -> Element<'static, Message> {
+    button(ui_text(label))
+        .padding([7, 10])
+        .style(secondary)
+        .on_press(message)
+        .into()
 }
 
 fn matched_entries(query: &str) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
@@ -358,7 +657,7 @@ fn option_group(
     entries: &'static [&'static str],
 ) -> Element<'static, Message> {
     column![
-        caption(group),
+        settings_label(group).style(MUTED.text_style()),
         option_panel(
             entries
                 .iter()
@@ -396,10 +695,22 @@ fn option_panel(
     )
 }
 
+fn settings_label(label: &'static str) -> iced::widget::Text<'static> {
+    if label.contains("背景") {
+        // Shape these plain Han labels directly with the bundled CJK font.
+        // The advanced shaping path on the variable face can overlap 背 and 景.
+        ui_text(label)
+            .font(iced::Font::with_name(crate::config::DEFAULT_CJK_FAMILY))
+            .shaping(iced::widget::text::Shaping::Basic)
+    } else {
+        ui_text(label)
+    }
+}
+
 fn option_row(label: &'static str, message: Message) -> Element<'static, Message> {
     button(
         row![
-            ui_text(label).style(TEXT.text_style()).width(Fill),
+            settings_label(label).style(TEXT.text_style()).width(Fill),
             icon(Icon::Chevron, MUTED, 15)
         ]
         .spacing(9)
@@ -429,8 +740,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retired_entries_are_absent_from_navigation_and_search() {
+        assert_eq!(
+            Section::ALL.map(Section::name),
+            ["基础", "快捷键", "安全", "云同步", "关于"]
+        );
+        assert!(!Section::ALL.iter().any(|section| section.matches("账号")));
+        assert!(matched_entries("笔记入口").next().is_none());
+        assert!(matched_entries("启动后收起到托盘").next().is_none());
+        assert_eq!(
+            matched_entries("开机启动").next().map(|(_, entry)| entry),
+            Some("开机启动")
+        );
+    }
+
+    #[test]
     fn finds_category_aliases_and_nested_settings() {
-        assert!(Section::Terminal.matches("ssh"));
+        assert_eq!(
+            matched_entries("终端").collect::<Vec<_>>(),
+            vec![("终端", "多行粘贴")]
+        );
         assert!(Section::Sync.matches("同步"));
         assert!(matched_entries("gpu").any(|(_, name)| name == "GPU 硬件加速"));
         assert!(matched_entries("自定义背景").any(|(_, name)| name == "背景位置"));

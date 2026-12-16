@@ -126,6 +126,9 @@ fn clean_account(remove: bool) -> io::Result<()> {
     remove_credentials(remove)?;
     if remove {
         for path in &paths {
+            if let Some(config_home) = path.parent() {
+                super::autostart::cleanup_release(config_home)?;
+            }
             remove_directory(path)?;
         }
     }
