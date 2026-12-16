@@ -46,6 +46,7 @@ pub(crate) fn run() -> iced::Result {
         .theme(|desktop: &Desktop| desktop.theme.clone())
         .subscription(Desktop::subscription)
         .window(chrome::window_settings())
+        .exit_on_close_request(false)
         .run()
 }
 
@@ -70,6 +71,10 @@ struct Desktop {
     navigation_frame: Instant,
     footer_pulse: Option<(Instant, f32)>,
     maximized: bool,
+    minimize_on_start: bool,
+    tray_ready: bool,
+    hidden_to_tray: bool,
+    close_prompt: Option<ClosePrompt>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +101,10 @@ impl Page {
 
 #[derive(Debug, Clone)]
 enum Message {
+    RequestClose,
+    ChooseExit(bool),
+    ConfirmClose,
+    CancelClose,
     Hosts(hosts::Message),
     Files(files::Message),
     Commands(command_templates::Message),
@@ -109,9 +118,11 @@ enum Message {
     ShowPage(Page),
     Settings(settings::Message),
     Window(WindowAction),
+    Tray(tray::Action),
     #[cfg(any(windows, target_os = "macos"))]
     StartTray,
     WindowGeometryChanged(window::Id),
+    MinimizeOnStartup(window::Id),
     WindowMaximized(bool),
     Terminal(terminal::Message),
     FocusSearch,
@@ -124,10 +135,11 @@ enum Message {
 
 impl Desktop {
     fn new() -> Self {
+        let settings = Settings::default();
         Self {
             #[cfg(any(windows, target_os = "macos"))]
             tray: None,
-            theme: style::theme(crate::config::appearance()),
+            theme: style::theme_with_panel_opacity(settings.appearance(), settings.panel_opacity()),
             hosts: Library::new(),
             files: files::Files::default(),
             commands: command_templates::Commands::new(),
@@ -139,12 +151,16 @@ impl Desktop {
             mcp_panel: false,
             ai_work_area: 1100.0,
             terminals: Terminals::new(),
-            settings: Settings::default(),
+            settings,
             page: Page::Hosts,
             navigation: style::sidebar_animation(),
             navigation_frame: Instant::now(),
             footer_pulse: None,
             maximized: false,
+            minimize_on_start: crate::system::autostart::silent_launch(),
+            tray_ready: false,
+            hidden_to_tray: false,
+            close_prompt: None,
         }
     }
 
@@ -298,12 +314,41 @@ impl Desktop {
             Message::Settings(settings::Message::MultilinePaste(policy)) => {
                 self.terminals.set_paste_policy(policy)
             }
+            Message::Settings(settings::Message::Copy(value)) => return iced::clipboard::write(value),
+            Message::Settings(settings::Message::Background(
+                edit @ (settings::BackgroundEdit::Choose | settings::BackgroundEdit::Import),
+            )) => return self.settings.import_background(matches!(edit, settings::BackgroundEdit::Choose)).map(Message::Settings),
             Message::Settings(message) => self.update_settings(message),
+            Message::Window(WindowAction::Close) | Message::RequestClose => {
+                return self.request_close();
+            }
+            Message::ChooseExit(value) => {
+                if let Some(prompt) = &mut self.close_prompt {
+                    prompt.exit = value;
+                    prompt.save_failed = false;
+                }
+            }
+            Message::ConfirmClose => return self.confirm_close(),
+            Message::CancelClose => self.close_prompt = None,
             Message::Window(action) => return action.run(),
+            Message::Tray(tray::Action::Ready(ready)) => {
+                self.tray_ready = ready;
+                if !ready && self.hidden_to_tray {
+                    return self.unhide_tray();
+                }
+            }
+            Message::Tray(tray::Action::Quit) => return iced::exit(),
+            Message::Tray(action) => {
+                return self.unhide_tray().chain(action.run());
+            }
             #[cfg(any(windows, target_os = "macos"))]
             Message::StartTray => return tray::start(&mut self.tray),
             Message::WindowGeometryChanged(id) => {
                 return window::is_maximized(id).map(Message::WindowMaximized);
+            }
+            Message::MinimizeOnStartup(id) => {
+                self.minimize_on_start = false;
+                return window::minimize(id, true);
             }
             Message::WindowMaximized(maximized) => self.maximized = maximized,
             Message::Terminal(message) => {
@@ -344,6 +389,7 @@ impl Desktop {
                     return self.hosts.focus_search().map(Message::Hosts);
                 }
             }
+            Message::Escape if self.close_prompt.is_some() => self.close_prompt = None,
             Message::Escape if self.terminals.has_paste_prompt() => self.terminals.discard_paste(),
             Message::Escape if self.terminals.has_prompt() => {
                 return self.update(Message::Terminal(terminal::Message::CancelSshPrompt));
@@ -385,12 +431,60 @@ impl Desktop {
         Task::none()
     }
 
+    fn request_close(&mut self) -> Task<Message> {
+        use config::CloseBehavior;
+        if self.close_prompt.is_some() {
+            return Task::none();
+        }
+        match self.settings.close_behavior() {
+            CloseBehavior::Ask => {
+                self.close_prompt = Some(ClosePrompt::default());
+                Task::none()
+            }
+            CloseBehavior::Tray => self.hide_to_tray(),
+            CloseBehavior::Exit => iced::exit(),
+        }
+    }
+
+    fn confirm_close(&mut self) -> Task<Message> {
+        use config::CloseBehavior;
+        let Some(prompt) = self.close_prompt else { return Task::none(); };
+        let behavior = if prompt.exit { CloseBehavior::Exit } else { CloseBehavior::Tray };
+        if !self.settings.save_close_behavior(behavior) {
+            self.close_prompt = Some(ClosePrompt { save_failed: true, ..prompt });
+            return Task::none();
+        }
+        self.close_prompt = None;
+        self.request_close()
+    }
+
+    fn hide_to_tray(&mut self) -> Task<Message> {
+        if !self.tray_ready || (cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some()) {
+            // On Wayland winit cannot set window visibility; keep the taskbar recovery path.
+            return WindowAction::Minimize.run();
+        }
+        self.hidden_to_tray = true;
+        window::latest().and_then(|id| window::set_mode(id, window::Mode::Hidden))
+    }
+
+    fn unhide_tray(&mut self) -> Task<Message> {
+        if !std::mem::take(&mut self.hidden_to_tray) {
+            return Task::none();
+        }
+        window::latest().and_then(|id| window::set_mode(id, window::Mode::Windowed))
+    }
+
     fn update_settings(&mut self, message: settings::Message) {
         let previous = self.settings.appearance();
+        let previous_opacity = self.settings.panel_opacity();
         self.settings.update(message);
+        if let Some(policy) = self.settings.take_imported_paste() {
+            self.terminals.apply_saved_paste_policy(policy);
+        }
         let next = self.settings.appearance();
-        if previous != next {
-            self.theme = style::theme(next);
+        let opacity = self.settings.panel_opacity();
+        if previous != next || previous_opacity != opacity {
+            self.theme = style::theme_with_panel_opacity(next, opacity);
             if previous.light != next.light {
                 self.terminals.set_theme(next.light);
             }
@@ -562,6 +656,7 @@ impl Desktop {
 
     fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
+            window::close_requests().map(|_| Message::RequestClose),
             self.terminals
                 .subscription(self.page.terminal())
                 .map(Message::Terminal),
@@ -572,6 +667,9 @@ impl Desktop {
         #[cfg(any(windows, target_os = "macos"))]
         if self.tray.is_none() {
             subscriptions.push(window::open_events().map(|_| Message::StartTray));
+        }
+        if self.minimize_on_start {
+            subscriptions.push(window::open_events().map(Message::MinimizeOnStartup));
         }
         if self.mcp.running() {
             subscriptions.push(
@@ -601,6 +699,7 @@ impl Desktop {
         if !matches!(self.page, Page::Terminal(_))
             || self.terminals.has_prompt()
             || self.terminals.has_paste_prompt()
+            || self.close_prompt.is_some()
         {
             subscriptions.push(iced::event::listen_with(|event, _, _| match event {
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
@@ -705,6 +804,7 @@ impl Desktop {
                 .push(footer)
                 .into(),
             light,
+            self.settings.background_layer(),
         );
         let shell = if let Some(prompt) = self.terminals.prompt_view() {
             stack![shell, prompt.map(Message::Terminal)].into()
@@ -713,7 +813,47 @@ impl Desktop {
         } else {
             shell
         };
+        let shell = if let Some(prompt) = self.close_prompt {
+            stack![shell, prompt.view()].into()
+        } else {
+            shell
+        };
         chrome::window_surface(shell, self.maximized)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ClosePrompt {
+    exit: bool,
+    save_failed: bool,
+}
+
+impl ClosePrompt {
+    fn view(self) -> Element<'static, Message> {
+        use iced::widget::{Space, checkbox, container, opaque};
+        let mut body = column![
+            style::heading("关闭 oShell 窗口？"),
+            style::caption("不勾选会收起到托盘，现有会话继续运行。勾选后，本次和以后点叉号都会直接退出。"),
+            checkbox(self.exit).label("以后直接退出")
+                .font(config::typography().font())
+                .text_shaping(iced::widget::text::Shaping::Advanced)
+                .text_line_height(style::line_height())
+                .on_toggle(Message::ChooseExit),
+        ].spacing(14);
+        if self.save_failed {
+            body = body.push(style::caption("无法保存设置，窗口未关闭。"));
+        }
+        body = body.push(row![
+            Space::new().width(Fill),
+            style::control::button(style::ui_text("取消")).style(style::quiet)
+                .padding([8, 12]).on_press(Message::CancelClose),
+            style::control::button(style::ui_text(if self.exit { "直接退出" } else { "收起到托盘" }))
+                .style(style::primary).padding([8, 12]).on_press(Message::ConfirmClose),
+        ].spacing(7));
+        let panel = container(body).padding(19).width(Fill).max_width(480)
+            .style(|theme| style::card(theme, style::PANEL, 11));
+        opaque(container(panel).center(Fill).padding(16)
+            .style(|theme| style::surface(theme, style::SCRIM, 0)))
     }
 }
 

@@ -485,7 +485,11 @@ fn theme_button(light: bool) -> Element<'static, Message> {
     .into()
 }
 
-pub(super) fn window_frame(content: Element<'_, Message>, light: bool) -> Element<'_, Message> {
+pub(super) fn window_frame(
+    content: Element<'_, Message>,
+    light: bool,
+    wallpaper: Option<super::settings::BackgroundRaster>,
+) -> Element<'_, Message> {
     let glow = svg(svg::Handle::from_memory(
         include_bytes!("../../assets/window-glow.svg").as_slice(),
     ))
@@ -495,7 +499,11 @@ pub(super) fn window_frame(content: Element<'_, Message>, light: bool) -> Elemen
     .opacity(if light { 0.3_f32 } else { 1.0 });
     let content = container(content).padding(1).width(Fill).height(Fill);
     let frame = stack![content, window_controls()];
-    stack![glow, resizable(frame.into())].into()
+    let mut layers = stack![glow];
+    if let Some(wallpaper) = wallpaper {
+        layers = layers.push(Element::new(wallpaper));
+    }
+    layers.push(resizable(frame.into())).into()
 }
 
 fn resizable(content: Element<'_, Message>) -> Element<'_, Message> {

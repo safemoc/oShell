@@ -5,7 +5,7 @@ use iced::{
 };
 
 use crate::{
-    config::{self, Accent, Appearance, Typography},
+    config::{self, Accent, Appearance, PaletteTone, Typography},
     style::{
         self, ACCENT, FIELD, PANEL, RED, caption, heading, input, secondary, selected, surface,
         ui_input, ui_text,
@@ -23,6 +23,7 @@ const PALETTES: [(&str, Option<Accent>); 5] = [
 #[derive(Debug, Clone)]
 pub(crate) enum Edit {
     Light(bool),
+    Theme(PaletteTone, bool),
     Accent(Option<Accent>),
     Hex(String),
     ApplyHex,
@@ -112,10 +113,20 @@ impl FontForm {
 }
 
 impl Preferences {
+    pub(super) fn replace_saved(&mut self, palette: Appearance, font: &Typography) {
+        self.palette = palette;
+        self.hex = palette.accent.map(String::from).unwrap_or_default();
+        self.font = FontForm::from(font);
+        self.palette_status = None;
+        self.font_status = None;
+    }
+
     pub(super) fn edit(&mut self, message: Edit) {
         match message {
-            Edit::Light(light) => self.save_palette(Appearance {
-                light,
+            Edit::Light(light) => self.edit(Edit::Theme(PaletteTone::Neutral, light)),
+            Edit::Theme(tone, light) => self.save_palette(Appearance {
+                light: tone.is_light().unwrap_or(light),
+                tone,
                 ..self.palette
             }),
             Edit::Accent(accent) => {
@@ -186,11 +197,24 @@ impl Preferences {
     }
 
     pub(super) fn theme_view(&self) -> Element<'_, Edit> {
-        let mode = |label, light| choice(label, self.palette.light == light, Edit::Light(light));
+        let mode = |label, tone, light| {
+            choice(
+                label,
+                self.palette.tone == tone && self.palette.light == light,
+                Edit::Theme(tone, light),
+            )
+        };
         column![
             heading("应用主题"),
             caption("切换整个窗口的深浅配色，与右下角灯泡同步。"),
-            row![mode("深色", false), mode("浅色", true)].spacing(8),
+            row![
+                mode("深色", PaletteTone::Neutral, false),
+                mode("浅色", PaletteTone::Neutral, true),
+                mode("深海蓝", PaletteTone::Ocean, false),
+                mode("雾蓝", PaletteTone::Fog, true),
+                mode("暖灰", PaletteTone::Warm, true),
+            ]
+            .spacing(8),
             notice(&self.palette_status),
         ]
         .spacing(12)

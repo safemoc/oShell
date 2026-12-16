@@ -2,7 +2,7 @@ use std::{
     env,
     error::Error,
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::OnceLock,
 };
@@ -19,14 +19,64 @@ struct Config {
     font: Typography,
     appearance: Appearance,
     terminal: TerminalPreferences,
+    window: WindowPreferences,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PaletteTone {
+    #[default]
+    Neutral,
+    Ocean,
+    Fog,
+    Warm,
+}
+
+impl PaletteTone {
+    pub(crate) fn is_light(self) -> Option<bool> {
+        match self {
+            Self::Neutral => None,
+            Self::Ocean => Some(false),
+            Self::Fog | Self::Warm => Some(true),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct Appearance {
     pub(crate) light: bool,
+    pub(crate) tone: PaletteTone,
     // None keeps the original oShell palette.
     pub(crate) accent: Option<Accent>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+struct WindowPreferences {
+    close_behavior: CloseBehavior,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CloseBehavior {
+    #[default]
+    Ask,
+    Tray,
+    Exit,
+}
+
+pub(crate) fn close_behavior() -> CloseBehavior {
+    startup().window.close_behavior
+}
+
+pub(crate) fn save_close_behavior(behavior: CloseBehavior) -> Result<(), Box<dyn Error>> {
+    save("window", |values| {
+        values.insert(
+            "close_behavior".into(),
+            toml::Value::try_from(behavior).expect("close behavior serializes"),
+        );
+    })
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -149,6 +199,10 @@ pub(crate) fn appearance() -> Appearance {
 pub(crate) fn save_appearance(appearance: Appearance) -> Result<(), Box<dyn Error>> {
     save("appearance", |values| {
         values.insert("light".into(), appearance.light.into());
+        values.insert(
+            "tone".into(),
+            toml::Value::try_from(appearance.tone).expect("palette tone serializes"),
+        );
         if let Some(accent) = appearance.accent {
             values.insert("accent".into(), String::from(accent).into());
         } else {
@@ -198,6 +252,111 @@ fn save_at(
     file.as_file().sync_all()?;
     file.persist(path)?;
     Ok(())
+}
+
+// Wallpaper is local-only and intentionally excluded from the portable Config.
+pub(crate) fn background() -> crate::system::background::Preferences {
+    config_path()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|source| source.parse::<toml::Table>().ok())
+        .and_then(|table| table.get("background").cloned())
+        .and_then(|value| value.try_into().ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_background(
+    preferences: crate::system::background::Preferences,
+) -> Result<(), Box<dyn Error>> {
+    let table = toml::Table::try_from(preferences)?;
+    save("background", |values| *values = table)
+}
+
+const PORTABLE_LIMIT: u64 = 64 * 1024;
+
+pub(crate) fn export_preferences(path: &Path) -> Result<(), Box<dyn Error>> {
+    let active = config_path().ok_or_else(|| io::Error::other("找不到配置目录"))?;
+    let config = read_or_create(&active)?;
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| io::Error::other("请输入完整文件路径"))?;
+    let mut file = NamedTempFile::new_in(directory)?;
+    file.write_all(toml::to_string_pretty(&config)?.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+pub(crate) fn import_preferences(path: &Path) -> Result<(), Box<dyn Error>> {
+    let mut input = String::new();
+    if !fs::metadata(path)?.is_file() {
+        return Err(io::Error::other("请选择普通 TOML 文件").into());
+    }
+    let file = fs::File::open(path)?;
+    file.take(PORTABLE_LIMIT + 1).read_to_string(&mut input)?;
+    if input.len() as u64 > PORTABLE_LIMIT {
+        return Err(io::Error::other("配置文件超过 64 KiB").into());
+    }
+    let active = config_path().ok_or_else(|| io::Error::other("找不到配置目录"))?;
+    replace_preferences(&active, parse(&input)?)
+}
+
+pub(crate) fn reset_preferences() -> Result<(), Box<dyn Error>> {
+    let active = config_path().ok_or_else(|| io::Error::other("找不到配置目录"))?;
+    replace_preferences_inner(&active, Config::default(), true)
+}
+
+fn replace_preferences(path: &Path, config: Config) -> Result<(), Box<dyn Error>> {
+    replace_preferences_inner(path, config, false)
+}
+
+fn replace_preferences_inner(path: &Path, config: Config, reset: bool) -> Result<(), Box<dyn Error>> {
+    let mut current = match fs::read_to_string(path) {
+        Ok(source) => source.parse::<toml::Table>()?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => toml::Table::new(),
+        Err(error) => return Err(error.into()),
+    };
+    if reset {
+        current.remove("background");
+    }
+    let incoming: toml::Table = toml::to_string(&config)?.parse()?;
+    for section in ["appearance", "font", "terminal", "window"] {
+        let target = current
+            .entry(section.to_owned())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+            .ok_or_else(|| io::Error::other("配置节不是一个表"))?;
+        if section == "appearance" {
+            target.remove("accent");
+        }
+        target.extend(
+            incoming[section]
+                .as_table()
+                .expect("portable config section")
+                .clone(),
+        );
+    }
+    let directory = path
+        .parent()
+        .ok_or_else(|| io::Error::other("找不到配置目录"))?;
+    fs::create_dir_all(directory)?;
+    let mut file = NamedTempFile::new_in(directory)?;
+    file.write_all(toml::to_string_pretty(&current)?.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
+}
+
+pub(crate) fn saved_preferences() -> (Appearance, Typography, MultilinePaste, CloseBehavior) {
+    let config = config_path()
+        .and_then(|path| read_or_create(&path).ok())
+        .unwrap_or_default();
+    (
+        config.appearance,
+        config.font,
+        config.terminal.multiline_paste,
+        config.window.close_behavior,
+    )
 }
 
 pub(crate) fn config_path() -> Option<PathBuf> {
@@ -252,7 +411,12 @@ fn read_or_create(path: &Path) -> Result<Config, Box<dyn Error>> {
 }
 
 fn parse(source: &str) -> Result<Config, Box<dyn Error>> {
-    let config: Config = toml::from_str(source)?;
+    let mut config: Config = toml::from_str(source)?;
+    config.appearance.light = config
+        .appearance
+        .tone
+        .is_light()
+        .unwrap_or(config.appearance.light);
     validate_font(&config.font)?;
     Ok(config)
 }
@@ -295,6 +459,7 @@ mod tests {
             restored.appearance,
             Appearance {
                 light: true,
+                tone: PaletteTone::Neutral,
                 accent: Some(Accent(60, 15, 240)),
             }
         );
@@ -308,6 +473,96 @@ mod tests {
         assert!(parse(&source).unwrap().appearance.accent.is_none());
         assert_eq!(preserved["appearance"]["future_key"].as_integer(), Some(42));
         assert_eq!(preserved["unmanaged"]["flags"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn old_configs_ask_and_close_preferences_survive_restarts() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        fs::write(&path, "[terminal]\nmultiline_paste = 'deny'").unwrap();
+        assert_eq!(
+            read_or_create(&path).unwrap().window.close_behavior,
+            CloseBehavior::Ask
+        );
+        for behavior in [CloseBehavior::Tray, CloseBehavior::Exit] {
+            save_at(&path, "window", |table| {
+                table.insert(
+                    "close_behavior".into(),
+                    toml::Value::try_from(behavior).unwrap(),
+                );
+            })
+            .unwrap();
+            let loaded = read_or_create(&path).unwrap();
+            assert_eq!(loaded.window.close_behavior, behavior);
+            assert_eq!(loaded.terminal.multiline_paste, MultilinePaste::Deny);
+        }
+        replace_preferences(&path, Config::default()).unwrap();
+        assert_eq!(
+            read_or_create(&path).unwrap().window.close_behavior,
+            CloseBehavior::Ask
+        );
+    }
+
+    #[test]
+    fn importing_and_resetting_preferences_preserves_unmanaged_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "[external]
+keep = 'yes'
+[terminal]
+extra = true
+[appearance]
+accent = '#112233'",
+        )
+        .unwrap();
+        let incoming = parse(
+            "[appearance]
+light = true
+[terminal]
+multiline_paste = 'deny'",
+        )
+        .unwrap();
+        replace_preferences(&path, incoming).unwrap();
+        let source = fs::read_to_string(&path).unwrap();
+        assert!(!source.contains("accent"));
+        assert!(parse(&source).unwrap().appearance.light);
+        assert_eq!(
+            parse(&source).unwrap().terminal.multiline_paste,
+            MultilinePaste::Deny
+        );
+        replace_preferences(&path, Config::default()).unwrap();
+        let table: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert_eq!(table["external"]["keep"].as_str(), Some("yes"));
+        assert_eq!(table["terminal"]["extra"].as_bool(), Some(true));
+        assert!(!read_or_create(&path).unwrap().appearance.light);
+    }
+
+    #[test]
+    fn wallpaper_is_local_to_the_profile_and_reset_does_not_touch_other_keys() {
+        use crate::system::background::{Align, Fit, Preferences, Slot};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[external]\nkeep = true").unwrap();
+        let wallpaper = Preferences {
+            slot: Some(Slot::B),
+            opacity: 72,
+            fit: Fit::Contain,
+            x: Align::End,
+            ..Preferences::default()
+        };
+        save_at(&path, "background", |table| *table = toml::Table::try_from(wallpaper).unwrap())
+            .unwrap();
+        let portable = read_or_create(&path).unwrap();
+        assert!(!toml::to_string(&portable).unwrap().contains("[background]"));
+        replace_preferences(&path, parse("[background]\nopacity = 13").unwrap()).unwrap();
+        let table: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert_eq!(table["background"].clone().try_into::<Preferences>().unwrap(), wallpaper);
+        replace_preferences_inner(&path, Config::default(), true).unwrap();
+        let table: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert!(!table.contains_key("background"));
+        assert_eq!(table["external"]["keep"].as_bool(), Some(true));
     }
 
     #[test]
