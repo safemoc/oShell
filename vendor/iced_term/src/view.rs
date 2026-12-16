@@ -24,6 +24,69 @@ use iced_graphics::core::widget::{tree, Tree};
 use iced_graphics::core::Widget;
 use iced_graphics::geometry::Stroke;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShortcutKey {
+    Letter(u8),
+    Named(iced_core::keyboard::key::Named),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KeyChord {
+    pub key: ShortcutKey,
+    pub modifiers: Modifiers,
+}
+
+impl KeyChord {
+    pub fn matches(&self, key: &Key, modifiers: Modifiers) -> bool {
+        if self.modifiers != modifiers {
+            return false;
+        }
+        match (self.key, key) {
+            (ShortcutKey::Letter(letter), Key::Character(text)) => {
+                text.as_bytes().eq_ignore_ascii_case(&[letter])
+            },
+            (ShortcutKey::Named(expected), Key::Named(actual)) => expected == *actual,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TerminalShortcuts {
+    pub copy: KeyChord,
+    pub paste: KeyChord,
+    pub dismiss: KeyChord,
+}
+
+impl TerminalShortcuts {
+    fn clipboard(self, key: &Key, modifiers: Modifiers, macos: bool) -> Option<ClipboardShortcut> {
+        let primary = if macos { Modifiers::LOGO } else { Modifiers::CTRL };
+        let matches = |chord: KeyChord, letter| {
+            chord.matches(key, modifiers)
+                || (chord.key == ShortcutKey::Letter(letter)
+                    && chord.modifiers == primary
+                    && KeyChord {
+                        key: chord.key,
+                        modifiers: primary | Modifiers::SHIFT,
+                    }.matches(key, modifiers))
+        };
+        if matches(self.copy, b'C') {
+            let interrupts = KeyChord {
+                key: ShortcutKey::Letter(b'C'), modifiers: Modifiers::CTRL,
+            }.matches(key, modifiers);
+            Some(if interrupts { ClipboardShortcut::CopyOrInterrupt } else { ClipboardShortcut::Copy })
+        } else if matches(self.paste, b'V') {
+            Some(ClipboardShortcut::Paste)
+        } else {
+            None
+        }
+    }
+
+    fn is_dismiss(self, key: &Key, modifiers: Modifiers) -> bool {
+        self.dismiss.matches(key, modifiers)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum ClipboardShortcut {
     Copy,
@@ -160,6 +223,7 @@ pub struct TerminalView<'a> {
     completion: bool,
     completion_selected: bool,
     context_menu: Option<bool>,
+    shortcuts: Option<TerminalShortcuts>,
 }
 
 impl<'a> TerminalView<'a> {
@@ -193,16 +257,28 @@ impl<'a> TerminalView<'a> {
         completion_selected: bool,
         context_menu: Option<bool>,
     ) -> Element<'a, Event> {
-        container(Self {
-            term,
-            completion,
-            completion_selected,
-            context_menu,
-        })
+        Self::show_with_shortcuts(term, completion, completion_selected, context_menu, None)
+    }
+
+    pub fn show_with_shortcuts(
+        term: &'a Terminal,
+        completion: bool,
+        completion_selected: bool,
+        context_menu: Option<bool>,
+        shortcuts: Option<TerminalShortcuts>,
+    ) -> Element<'a, Event> {
+        container(Self { term, completion, completion_selected, context_menu, shortcuts })
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| term.theme.container_style())
         .into()
+    }
+
+    fn dismiss_shortcut(&self, key: &Key, modifiers: Modifiers) -> bool {
+        self.shortcuts.map_or(
+            matches!(key, Key::Named(iced_core::keyboard::key::Named::Escape)) && modifiers.is_empty(),
+            |keys| keys.is_dismiss(key, modifiers),
+        )
     }
 
     pub fn focus<Message: 'static>(
@@ -527,6 +603,17 @@ impl<'a> TerminalView<'a> {
         }
 
         match binding_action {
+            BindingAction::Copy | BindingAction::Paste if self.shortcuts.is_some() => {
+                // Managed shortcuts already matched above. Never re-enable a remapped alias.
+                // Preserve the PTY's interrupt even on a platform binding that masks it.
+                if let iced::keyboard::Event::KeyPressed { key, modifiers, .. } = event {
+                    if (KeyChord { key: ShortcutKey::Letter(b'C'), modifiers: Modifiers::CTRL })
+                        .matches(key, *modifiers)
+                    {
+                        return Some(Command::Write(vec![0x03]));
+                    }
+                }
+            }
             BindingAction::Char(c) => {
                 let mut buf = [0, 0, 0, 0];
                 let str = c.encode_utf8(&mut buf);
@@ -935,7 +1022,7 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
         }
 
         if let Some(menu_open) = self.context_menu {
-            use iced_core::{keyboard::key::Named, mouse::Button};
+            use iced_core::mouse::Button;
             match event {
                 iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
                     Button::Right,
@@ -958,9 +1045,8 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
                     }
                 },
                 iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-                    key: Key::Named(Named::Escape),
-                    ..
-                }) if menu_open => {
+                    key, modifiers, ..
+                }) if menu_open && self.dismiss_shortcut(key, *modifiers) => {
                     shell.capture_event();
                     shell.publish(Event::CloseContextMenu(self.term.id));
                     return;
@@ -989,15 +1075,16 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
                 }
 
                 let clipboard_action = match keyboard_event {
-                    iced::keyboard::Event::KeyPressed {
-                        key: Key::Character(key),
-                        modifiers,
-                        ..
-                    } => clipboard_shortcut(
-                        key,
-                        *modifiers,
-                        cfg!(target_os = "macos"),
-                    ),
+                    iced::keyboard::Event::KeyPressed { key, modifiers, .. } => {
+                        let macos = cfg!(target_os = "macos");
+                        if let Some(keys) = self.shortcuts {
+                            keys.clipboard(key, *modifiers, macos)
+                        } else if let Key::Character(key) = key {
+                            clipboard_shortcut(key, *modifiers, macos)
+                        } else {
+                            None
+                        }
+                    },
                     _ => None,
                 };
                 if let Some(shortcut) = clipboard_action {
@@ -1045,24 +1132,18 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
 
                 if self.completion {
                     use iced_core::keyboard::key::Named;
-                    if let iced::keyboard::Event::KeyPressed {
-                        key: Key::Named(key),
-                        modifiers,
-                        ..
-                    } = keyboard_event
-                    {
+                    if let iced::keyboard::Event::KeyPressed { key, modifiers, .. } = keyboard_event {
                         let id = self.term.id;
-                        let completion_event = if modifiers.is_empty() {
+                        let completion_event = if self.dismiss_shortcut(key, *modifiers) {
+                            Some(Event::DismissCompletion(id))
+                        } else if modifiers.is_empty() {
                             match key {
-                                Named::Tab => Some(Event::Complete(id)),
-                                Named::ArrowUp if self.completion_selected => {
+                                Key::Named(Named::Tab) => Some(Event::Complete(id)),
+                                Key::Named(Named::ArrowUp) if self.completion_selected => {
                                     Some(Event::NavigateCompletion(id, -1))
                                 },
-                                Named::ArrowDown => {
+                                Key::Named(Named::ArrowDown) => {
                                     Some(Event::NavigateCompletion(id, 1))
-                                },
-                                Named::Escape => {
-                                    Some(Event::DismissCompletion(id))
                                 },
                                 _ => None,
                             }
@@ -1321,6 +1402,19 @@ mod tests {
             clipboard_shortcut("v", Modifiers::CTRL | Modifiers::ALT, false),
             None
         );
+    }
+
+    #[test]
+    fn managed_chords_replace_defaults_and_keep_real_interrupt() {
+        let shortcuts = TerminalShortcuts {
+            copy: KeyChord { key: ShortcutKey::Letter(b'C'), modifiers: Modifiers::CTRL },
+            paste: KeyChord { key: ShortcutKey::Letter(b'P'), modifiers: Modifiers::CTRL | Modifiers::SHIFT },
+            dismiss: KeyChord { key: ShortcutKey::Named(iced_core::keyboard::key::Named::Escape), modifiers: Modifiers::ALT },
+        };
+        assert_eq!(shortcuts.clipboard(&Key::Character("p".into()), Modifiers::CTRL | Modifiers::SHIFT, false), Some(ClipboardShortcut::Paste));
+        assert_eq!(shortcuts.clipboard(&Key::Character("v".into()), Modifiers::CTRL, false), None);
+        assert_eq!(shortcuts.clipboard(&Key::Character("c".into()), Modifiers::CTRL, true), Some(ClipboardShortcut::CopyOrInterrupt));
+        assert_eq!(shortcuts.clipboard(&Key::Character("c".into()), Modifiers::CTRL | Modifiers::SHIFT, false), Some(ClipboardShortcut::Copy));
     }
 
     #[test]

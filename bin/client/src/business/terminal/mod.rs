@@ -939,7 +939,7 @@ impl Terminals {
         ))
     }
 
-    pub(crate) fn view(&self, id: u64, commands: &Commands) -> Option<Element<'_, Message>> {
+    pub(crate) fn view(&self, id: u64, commands: &Commands, shortcuts: iced_term::TerminalShortcuts) -> Option<Element<'_, Message>> {
         let session = self
             .sessions
             .iter()
@@ -947,7 +947,7 @@ impl Terminals {
         let terminal = if self.ssh_prompt.is_some() {
             Space::new().width(Fill).height(Fill).into()
         } else {
-            self.terminal_with_completion(session, commands)
+            self.terminal_with_completion(session, commands, shortcuts)
         };
         // The inset keeps the terminal's rectangular background inside the curved panel.
         let terminal = style::panel::continuous(
@@ -1059,6 +1059,7 @@ impl Terminals {
         &self,
         session: &'a Session,
         commands: &Commands,
+        shortcuts: iced_term::TerminalShortcuts,
     ) -> Element<'a, Message> {
         let id = session.terminal.id;
         if let Some((_, point, bounds)) = self
@@ -1089,7 +1090,7 @@ impl Terminals {
             .padding(4)
             .style(|t| style::card(t, style::PANEL, 8));
             return stack![
-                self.terminal_view(&session.terminal, false, false, true),
+                self.terminal_view(&session.terminal, false, false, true, shortcuts),
                 pin(menu)
                     .x(point.x.min((bounds.width - width).max(0.0)))
                     .y(point.y.min((bounds.height - 110.0).max(0.0))),
@@ -1110,6 +1111,7 @@ impl Terminals {
             !items.is_empty() && anchor.is_some(),
             session.line.choice.is_some(),
             false,
+            shortcuts,
         )];
         let Some((point, viewport, cell)) = anchor else {
             return terminal.into();
@@ -1177,11 +1179,12 @@ impl Terminals {
         completion: bool,
         selected: bool,
         menu_open: bool,
+        shortcuts: iced_term::TerminalShortcuts,
     ) -> Element<'a, Message> {
         let id = terminal.id;
         // The widget can retain its last layout size across a tab switch.
         sensor(
-            TerminalView::show_with_context_menu(terminal, completion, selected, Some(menu_open))
+            TerminalView::show_with_shortcuts(terminal, completion, selected, Some(menu_open), Some(shortcuts))
                 .map(Message::TerminalEvent),
         )
         .key(id)

@@ -17,7 +17,7 @@ oShell Server 为单人自托管客户端提供云同步 API，没有网页、�
 |---|---|
 | `OSHELL_SYNC_OPAQUE_SETUP` | 必填，由 provision 输出 |
 | `OSHELL_SYNC_OPAQUE_RECORD` | 必填，由 provision 输出 |
-| `OSHELL_SYNC_BIND` | `127.0.0.1:8787`；仅允许 loopback HTTP |
+| `OSHELL_SYNC_BIND` | `127.0.0.1:9797`；可显式指定网卡 IP 或 0.0.0.0 |
 | `OSHELL_SYNC_DB` | `oshell-sync.sqlite3`；建议显式指定服务账户可写的私有持久目录 |
 | `OSHELL_SYNC_TRUST_PROXY` | 默认空；仅当指定的 loopback 代理 IP 是直接连接方，才读取其覆盖写入的 `X-oShell-Client-IP`。 |
 | `OSHELL_SYNC_ATTEMPT_WINDOW_SECS` | `180`；允许 10–3600 秒 |
@@ -26,12 +26,12 @@ oShell Server 为单人自托管客户端提供云同步 API，没有网页、�
 | `OSHELL_SYNC_PROOF_TTL_SECS` | `60`；允许 5–300 秒 |
 | `OSHELL_SYNC_TOKEN_TTL_SECS` | `60`；允许 5–300 秒 |
 
-仅将 TLS 终止的反向代理对客户端暴露。下面是 Nginx HTTPS 虚拟主机里的路由示例（另行配置有效证书和域名；不可照搬到明文虚拟主机）。同主机配置 `OSHELL_SYNC_TRUST_PROXY=127.0.0.1`。不要把服务端 loopback 接口转发为公网明文，也不要在同主机允许不可信进程直接接触这个代理信任边界。本示例以 Nginx 为唯一入口；若前面还有可信负载均衡，在 Nginx 精确配置可信代理和真实地址，不能转发客户端自报的头部。
+HTTP 直连时不设置 `OSHELL_SYNC_TRUST_PROXY`，直接用对端 IP 限流。HTTP 的短期令牌可被窃听，仅在可信网络或加密隧道内使用。公网部署建议用 HTTPS 反向代理。下面是 Nginx HTTPS 虚拟主机里的路由示例（另行配置有效证书和域名；不可照搬到明文虚拟主机）。同主机配置 `OSHELL_SYNC_TRUST_PROXY=127.0.0.1`。不要把服务端 loopback 接口转发为公网明文，也不要在同主机允许不可信进程直接接触这个代理信任边界。本示例以 Nginx 为唯一入口；若前面还有可信负载均衡，在 Nginx 精确配置可信代理和真实地址，不能转发客户端自报的头部。
 
 ```nginx
 location /v1/ {
     client_max_body_size 6m;
-    proxy_pass http://127.0.0.1:8787;
+    proxy_pass http://127.0.0.1:9797;
     proxy_set_header X-oShell-Client-IP $remote_addr;
 }
 ```

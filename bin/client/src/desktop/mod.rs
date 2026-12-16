@@ -701,19 +701,25 @@ impl Desktop {
             || self.terminals.has_paste_prompt()
             || self.close_prompt.is_some()
         {
+            let shortcuts = self.settings.shortcuts();
+            let bindings = (
+                shortcuts.chord(crate::shortcuts::Action::Search),
+                shortcuts.chord(crate::shortcuts::Action::Dismiss),
+                self.page.terminal().is_none(),
+            );
             subscriptions.push(iced::event::listen_with(|event, _, _| match event {
-                iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Named(keyboard::key::Named::Escape),
-                    ..
-                }) => Some(Message::Escape),
-                iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Character(key),
-                    modifiers,
-                    ..
-                }) if modifiers.command() && key.eq_ignore_ascii_case("k") => {
-                    Some(Message::FocusSearch)
+                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                    Some((key, modifiers))
                 }
                 _ => None,
+            }).with(bindings).filter_map(|(bindings, (key, modifiers))| {
+                if bindings.1.matches(&key, modifiers) {
+                    Some(Message::Escape)
+                } else if bindings.2 && bindings.0.matches(&key, modifiers) {
+                    Some(Message::FocusSearch)
+                } else {
+                    None
+                }
             }));
         }
         Subscription::batch(subscriptions)
@@ -742,7 +748,7 @@ impl Desktop {
 
     fn view(&self) -> Element<'_, Message> {
         let light = style::is_light(&self.theme);
-        let mut layout = column![chrome::titlebar(self.page)]
+        let mut layout = column![chrome::titlebar(self.page, self.settings.shortcuts().text(crate::shortcuts::Action::Search))]
             .width(Fill)
             .height(Fill);
         let footer = chrome::footer(
@@ -764,7 +770,7 @@ impl Desktop {
                 .settings
                 .view(self.terminals.paste_policy())
                 .map(Message::Settings),
-            Page::Terminal(id) => self.terminals.view(id, &self.commands).map_or_else(
+            Page::Terminal(id) => self.terminals.view(id, &self.commands, self.settings.shortcuts().terminal()).map_or_else(
                 || self.hosts.view().map(Message::Hosts),
                 |terminal| terminal.map(Message::Terminal),
             ),
@@ -796,6 +802,7 @@ impl Desktop {
                             self.navigation.value(),
                             self.navigation.interpolate(0.0, 1.0, self.navigation_frame),
                             self.terminals.count(),
+                            self.settings.shortcuts().text(crate::shortcuts::Action::Search),
                         ),
                         body,
                     ]

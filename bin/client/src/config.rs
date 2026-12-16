@@ -254,6 +254,22 @@ fn save_at(
     Ok(())
 }
 
+// Shortcut choices are per-machine and not part of portable preferences.
+pub(crate) fn shortcut_bindings() -> crate::shortcuts::Bindings {
+    config_path()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|source| source.parse::<toml::Table>().ok())
+        .and_then(|table| table.get("shortcuts").cloned())
+        .and_then(|value| value.try_into::<crate::shortcuts::Bindings>().ok())
+        .and_then(|bindings| bindings.validated().ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_shortcut_bindings(bindings: &crate::shortcuts::Bindings) -> Result<(), Box<dyn Error>> {
+    let table = toml::Table::try_from(bindings.validated().map_err(io::Error::other)?)?;
+    save("shortcuts", |values| *values = table)
+}
+
 // Wallpaper is local-only and intentionally excluded from the portable Config.
 pub(crate) fn background() -> crate::system::background::Preferences {
     config_path()
@@ -318,6 +334,7 @@ fn replace_preferences_inner(path: &Path, config: Config, reset: bool) -> Result
     };
     if reset {
         current.remove("background");
+        current.remove("shortcuts");
     }
     let incoming: toml::Table = toml::to_string(&config)?.parse()?;
     for section in ["appearance", "font", "terminal", "window"] {

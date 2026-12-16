@@ -1,4 +1,5 @@
 use crate::config::{CloseBehavior, MultilinePaste};
+use crate::shortcuts::{Action as ShortcutAction, Bindings as ShortcutBindings};
 use crate::style::{self as style, control::button};
 mod appearance;
 mod background;
@@ -106,6 +107,9 @@ pub(crate) enum Message {
     Startup(Startup),
     CloseBehavior(CloseBehavior),
     ConfigPath(String),
+    ShortcutEdited(ShortcutAction, String),
+    SaveShortcuts,
+    ResetShortcuts,
     ConfirmConfig,
     ApplyConfig,
     CancelConfig,
@@ -125,10 +129,14 @@ pub(crate) struct Settings {
     config_notice: String,
     imported_paste: Option<MultilinePaste>,
     close_behavior: CloseBehavior,
+    shortcuts: ShortcutBindings,
+    shortcut_draft: ShortcutBindings,
+    shortcut_notice: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
+        let shortcuts = crate::config::shortcut_bindings();
         Self {
             section: Section::default(),
             search: String::new(),
@@ -142,11 +150,18 @@ impl Default for Settings {
             config_notice: String::new(),
             imported_paste: None,
             close_behavior: crate::config::close_behavior(),
+            shortcut_draft: shortcuts.clone(),
+            shortcuts,
+            shortcut_notice: String::new(),
         }
     }
 }
 
 impl Settings {
+    pub(crate) fn shortcuts(&self) -> &ShortcutBindings {
+        &self.shortcuts
+    }
+
     pub(crate) fn appearance(&self) -> crate::config::Appearance {
         self.appearance.palette
     }
@@ -232,6 +247,28 @@ impl Settings {
                     Err(error) => format!("未保存：{error}"),
                 };
             }
+            Message::ShortcutEdited(action, value) => {
+                self.shortcut_draft.change(action, value.chars().take(64).collect());
+                self.shortcut_notice.clear();
+            }
+            Message::SaveShortcuts | Message::ResetShortcuts => {
+                let candidate = if matches!(message, Message::ResetShortcuts) {
+                    Ok(ShortcutBindings::default())
+                } else {
+                    self.shortcut_draft.validated()
+                };
+                self.shortcut_notice = match candidate {
+                    Ok(bindings) => match crate::config::save_shortcut_bindings(&bindings) {
+                        Ok(()) => {
+                            self.shortcut_draft = bindings.clone();
+                            self.shortcuts = bindings;
+                            "已保存，立即生效。".into()
+                        }
+                        Err(error) => format!("未保存：{error}"),
+                    },
+                    Err(message) => message,
+                };
+            }
             Message::ConfigPath(value) => {
                 self.config_path = value;
                 self.config_pending = false;
@@ -265,6 +302,9 @@ impl Settings {
             Ok(()) => {
                 if self.entry == Some("恢复应用设置") {
                     self.background.cleared();
+                    self.shortcuts = config::shortcut_bindings();
+                    self.shortcut_draft = self.shortcuts.clone();
+                    self.shortcut_notice.clear();
                 }
                 let (palette, font, paste, close_behavior) = config::saved_preferences();
                 self.close_behavior = close_behavior;
@@ -469,19 +509,30 @@ impl Settings {
         .into()
     }
 
+    fn shortcuts_editor(&self) -> iced::widget::Column<'_, Message> {
+        let mut view = column![
+            heading("快捷键"),
+            caption("输入组合键，例如 Ctrl+Shift+K 或 Cmd+K，保存后立即生效。"),
+        ];
+        for action in ShortcutAction::ALL {
+            view = view.push(
+                row![
+                    container(ui_text(action.title())).width(160),
+                    ui_input("例如 Ctrl+K", self.shortcut_draft.text(action))
+                        .on_input(move |value| Message::ShortcutEdited(action, value))
+                        .width(180),
+                ].spacing(12).align_y(iced::Center),
+            );
+        }
+        view.push(row![action("保存", Message::SaveShortcuts),
+                       action("恢复默认快捷键", Message::ResetShortcuts)].spacing(8))
+            .push(ui_text(&self.shortcut_notice))
+            .push(caption("终端无选区时 Ctrl+C 仍可中断命令。多行粘贴继续遵循安全设置；↑ / ↓ 和 Tab 保留原有补全行为。"))
+    }
+
     fn details(&self, paste: MultilinePaste) -> Element<'_, Message> {
-        let mac = cfg!(target_os = "macos");
-        let command = if mac { "⌘" } else { "Ctrl" };
         let children = match self.section {
-            Section::Shortcuts => column![
-                heading("快捷键"),
-                ui_text(format!("{command}+K：搜索当前页面；终端中保留原生输入。")),
-                ui_text(format!(
-                    "{command}+C：复制选中文字。Ctrl+C 无选区时仍可中断终端命令。"
-                )),
-                ui_text(format!("{command}+V：粘贴；多行内容遵循终端安全设置。")),
-                ui_text("Esc：关闭当前弹层。终端补全出现时，↑ / ↓ 选择，Tab 只填入，不执行。"),
-            ],
+            Section::Shortcuts => self.shortcuts_editor(),
             Section::Security => column![
                 heading("连接与终端安全"),
                 caption(

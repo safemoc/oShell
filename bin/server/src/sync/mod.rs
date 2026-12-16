@@ -35,11 +35,11 @@ type Startup<T> = Result<T, &'static str>;
 
 impl Config {
     fn from_env() -> Startup<Self> {
-        let addr: SocketAddr = value("OSHELL_SYNC_BIND", "127.0.0.1:8787")
-            .parse()
-            .map_err(|_| "OSHELL_SYNC_BIND must be a loopback IP and port")?;
-        if !addr.ip().is_loopback() {
-            return Err("HTTP listener must bind to loopback; use a local HTTPS reverse proxy");
+        let addr = value("OSHELL_SYNC_BIND", "127.0.0.1:9797")
+            .parse::<SocketAddr>()
+            .map_err(|_| "OSHELL_SYNC_BIND must be an IP and port")?;
+        if addr.port() == 0 {
+            return Err("OSHELL_SYNC_BIND requires a port from 1 to 65535");
         }
         let trusted_proxy = env::var_os("OSHELL_SYNC_TRUST_PROXY")
             .map(|addr| {
@@ -110,6 +110,11 @@ pub async fn run() -> Startup<()> {
     let socket = tokio::net::TcpListener::bind(config.addr)
         .await
         .map_err(|_| "Could not bind sync listener")?;
+    if !config.addr.ip().is_loopback() {
+        eprintln!(
+            "Warning: HTTP exposes temporary tokens. Restrict access to a trusted network or VPN."
+        );
+    }
     eprintln!("oShell Sync listening on {}", config.addr);
     axum::serve(
         socket,

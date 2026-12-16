@@ -39,8 +39,9 @@ struct FinishReply {
 const MAX_REPLY: usize = 12 * 1024;
 
 pub(super) fn endpoint(address: &str) -> Result<Url, String> {
-    let mut url = Url::parse(address.trim()).map_err(|_| "请输入有效的 HTTPS 服务器地址。")?;
-    if url.scheme() != "https"
+    let mut url =
+        Url::parse(address.trim()).map_err(|_| "请输入有效的 HTTP 或 HTTPS 服务器地址。")?;
+    if !matches!(url.scheme(), "http" | "https")
         || url.host().is_none()
         || url.cannot_be_a_base()
         || !url.username().is_empty()
@@ -48,7 +49,7 @@ pub(super) fn endpoint(address: &str) -> Result<Url, String> {
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        return Err("仅接受 HTTPS 地址，不允许包含账号、密码、查询参数或片段。".into());
+        return Err("仅接受 HTTP 或 HTTPS 地址，不能包含账号、密码、查询参数或片段。".into());
     }
     if !url.path().ends_with('/') {
         let path = format!("{}/", url.path());
@@ -58,19 +59,24 @@ pub(super) fn endpoint(address: &str) -> Result<Url, String> {
 }
 
 pub(super) async fn verify(endpoint: Url, phrase: Secret) -> Result<(), String> {
-    handshake(&https_client()?, endpoint, phrase)
+    handshake(&sync_client(&endpoint)?, endpoint, phrase)
         .await
         .map(|_| ())
 }
 
-fn https_client() -> Result<Client, String> {
-    Client::builder()
-        .https_only(true)
+fn sync_client(endpoint: &Url) -> Result<Client, String> {
+    let builder = Client::builder();
+    let builder = if endpoint.scheme() == "http" {
+        builder.no_proxy()
+    } else {
+        builder.https_only(true)
+    };
+    builder
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(6))
         .timeout(Duration::from_secs(12))
         .build()
-        .map_err(|_| "无法启动 HTTPS 验证。".into())
+        .map_err(|_| "无法初始化同步连接。".into())
 }
 
 async fn handshake(client: &Client, endpoint: Url, phrase: Secret) -> Result<Secret, String> {
@@ -150,7 +156,7 @@ pub(crate) struct Session {
 
 impl Session {
     pub(super) async fn connect(endpoint: Url, phrase: Secret) -> Result<Self, String> {
-        let client = https_client()?;
+        let client = sync_client(&endpoint)?;
         let url = endpoint.join("v1/snapshot").map_err(|_| "快照地址无效。")?;
         let token = handshake(&client, endpoint, phrase).await?;
         Ok(Self { client, url, token })
@@ -236,6 +242,8 @@ async fn request<Out: DeserializeOwned>(
         .map_err(|error| {
             if error.is_timeout() {
                 "连接或验证超时。".to_owned()
+            } else if error.url().is_some_and(|url| url.scheme() == "http") {
+                "无法连接同步服务，请检查地址、端口和网络。".to_owned()
             } else {
                 "无法连接同步服务，请检查地址、网络或 HTTPS 证书。".to_owned()
             }
@@ -313,24 +321,40 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires fresh local HTTPS server and isolated XDG_DATA_HOME"]
-    fn encrypted_snapshot_https_roundtrip() {
-        use crate::system::storage::hosts::snapshot::Backup;
+    #[ignore = "requires fresh local HTTP or HTTPS server and isolated XDG_DATA_HOME"]
+    fn encrypted_snapshot_roundtrip() {
         use crate::business::sync::snapshot_crypto;
-        let endpoint = Url::parse(&std::env::var("OSHELL_SYNC_FIXTURE_URL").unwrap()).unwrap();
-        assert_eq!(endpoint.scheme(), "https");
+        use crate::system::storage::hosts::snapshot::Backup;
+        let endpoint = endpoint(&std::env::var("OSHELL_SYNC_FIXTURE_URL").unwrap()).unwrap();
         assert_eq!(endpoint.host_str(), Some("127.0.0.1"));
-        assert!(std::env::var("XDG_DATA_HOME").unwrap().starts_with("/tmp/oshell-sync-roundtrip."));
-        let ca = std::fs::read(std::env::var_os("OSHELL_SYNC_FIXTURE_CA").unwrap()).unwrap();
-        let cert = reqwest::Certificate::from_pem(&ca).unwrap();
+        assert!(
+            std::env::var("XDG_DATA_HOME")
+                .unwrap()
+                .starts_with("/tmp/oshell-sync-roundtrip.")
+        );
         let phrase = Secret::new(std::env::var("OSHELL_SYNC_FIXTURE_PHRASE").unwrap());
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         runtime.block_on(async move {
-            let client = Client::builder().https_only(true).tls_certs_merge([cert]).no_proxy()
-                .redirect(reqwest::redirect::Policy::none()).build().unwrap();
-            let url = endpoint.join("v1/snapshot").unwrap();
-            let token = handshake(&client,endpoint.clone(),phrase.clone()).await.unwrap();
-            let first = Session { client: client.clone(), url: url.clone(), token };
+            let connect = || async {
+                if endpoint.scheme() == "http" {
+                    return Session::connect(endpoint.clone(), phrase.clone()).await.unwrap();
+                }
+                let ca = std::fs::read(std::env::var_os("OSHELL_SYNC_FIXTURE_CA").unwrap()).unwrap();
+                let cert = reqwest::Certificate::from_pem(&ca).unwrap();
+                let client = Client::builder().https_only(true).tls_certs_merge([cert]).no_proxy()
+                    .redirect(reqwest::redirect::Policy::none()).build().unwrap();
+                let url = endpoint.join("v1/snapshot").unwrap();
+                let token = handshake(&client,endpoint.clone(),phrase.clone()).await.unwrap();
+                Session { client, url, token }
+            };
+            if endpoint.scheme() == "http" {
+                verify(endpoint.clone(), phrase.clone()).await.unwrap();
+                assert!(verify(endpoint.clone(), Secret::new("incorrect-fixture-word".into())).await.is_err());
+            }
+            let first = connect().await;
             let (revision, old) = first.download().await.unwrap();
             assert_eq!(revision,0);
             assert!(old.is_none());
@@ -338,8 +362,7 @@ mod tests {
             let wire = snapshot_crypto::encrypt(&phrase,plain).unwrap();
             assert_eq!(first.upload(revision,wire.clone()).await.unwrap(),1);
             assert!(first.upload(revision,wire.clone()).await.unwrap_err().contains("已更新"));
-            let token = handshake(&client,endpoint,phrase.clone()).await.unwrap();
-            let second = Session { client,url,token };
+            let second = connect().await;
             let (revision, downloaded) = second.download().await.unwrap();
             assert_eq!(revision,1);
             assert_eq!(downloaded.as_deref(),Some(wire.as_slice()));
@@ -351,10 +374,13 @@ mod tests {
     }
 
     #[test]
-    fn public_endpoint_requires_https_without_userinfo() {
+    fn endpoint_accepts_http_and_https_without_userinfo() {
         for invalid in [
-            "http://127.0.0.1",
-            "http://example.com",
+            "ftp://example.com",
+            "http://name:secret@localhost:9797",
+            "http://localhost:9797/?token=abc",
+            "http://localhost:9797/#token",
+            "http://localhost:99999",
             "file:///tmp/path",
             "https://user:pass@host/path",
             "https://host/path?q=a",
@@ -362,6 +388,11 @@ mod tests {
         ] {
             assert!(endpoint(invalid).is_err(), "{invalid}");
         }
+        let direct = endpoint("http://192.168.1.2:9797").unwrap();
+        assert_eq!(
+            direct.join("v1/snapshot").unwrap().as_str(),
+            "http://192.168.1.2:9797/v1/snapshot"
+        );
         let server = endpoint(" https://sync.example.com/oshell ").unwrap();
         assert_eq!(
             server.join("v1/auth/start").unwrap().as_str(),

@@ -87,7 +87,7 @@ const TITLEBAR_HORIZONTAL_PADDING: f32 = 6.0;
 const TITLEBAR_LOGO_SIZE: u32 = 26;
 const TITLEBAR_HEIGHT: f32 = 35.0;
 
-pub(super) fn titlebar(page: Page) -> Element<'static, Message> {
+pub(super) fn titlebar(page: Page, shortcut: &str) -> Element<'static, Message> {
     static LOGO: std::sync::LazyLock<image::Handle> = std::sync::LazyLock::new(|| {
         image::Handle::from_bytes(include_bytes!("../../assets/icons/64.png").as_slice())
     });
@@ -111,21 +111,21 @@ pub(super) fn titlebar(page: Page) -> Element<'static, Message> {
         Page::Ai => "搜索会话",
         _ => "搜索主机",
     };
-    let search = button(
-        row![
-            icon(Icon::Search, MUTED, 15),
-            caption(search_label).width(Fill),
-            container(caption(search_shortcut()))
-                .padding([1, 5])
+    let mut search_content = row![
+        icon(Icon::Search, MUTED, 15),
+        caption(search_label).width(Fill),
+    ];
+    if page.terminal().is_none() {
+        search_content = search_content.push(
+            container(caption(shortcut.to_owned())).padding([1, 5])
                 .style(|theme| surface(theme, SIDEBAR, 4)),
-        ]
-        .align_y(iced::Center)
-        .spacing(8),
-    )
-    .padding([4, 8])
-    .width(308)
-    .style(quiet)
-    .on_press(Message::FocusSearch);
+        );
+    }
+    let search = button(search_content.align_y(iced::Center).spacing(8))
+        .padding([4, 8])
+        .width(308)
+        .style(quiet)
+        .on_press(Message::FocusSearch);
     container(
         row![
             drag_region(brand.into()),
@@ -209,6 +209,7 @@ pub(super) fn navigation(
     expanded: bool,
     progress: f32,
     sessions: usize,
+    shortcut: &str,
 ) -> Element<'static, Message> {
     let spacing = 3.0 + progress;
     let header_left = 4.0;
@@ -274,7 +275,7 @@ pub(super) fn navigation(
     .width(button_width)
     .align_x(iced::Center);
     let quick_open = if progress == 1.0 {
-        quick_open()
+        quick_open((page.terminal().is_none()).then_some(shortcut))
     } else {
         let font = config::typography();
         let quick_open_height = (font.size * font.line_height).max(16.0) + 16.0;
@@ -307,21 +308,14 @@ pub(super) fn navigation(
         .into()
 }
 
-fn search_shortcut() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "⌘ K"
-    } else {
-        "Ctrl K"
-    }
-}
 
-fn quick_open() -> Element<'static, Message> {
+fn quick_open(shortcut: Option<&str>) -> Element<'static, Message> {
     container(
         button(
             row![
                 icon(Icon::Search, MUTED, 16),
                 caption("快速打开").width(Fill),
-                caption(search_shortcut()),
+                caption(shortcut.unwrap_or_default().to_owned()),
             ]
             .align_y(iced::Center)
             .spacing(8),
