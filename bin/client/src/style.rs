@@ -44,7 +44,7 @@ impl UiColor {
         } else {
             let base = self.for_mode(light);
             let canvas = CANVAS.for_mode(light);
-            let toned = theme.palette().background;
+            let toned = Color { a: 1.0, ..theme.palette().background };
             if toned != canvas && [CANVAS, SIDEBAR, HOSTS_PANEL, LARGE_PANEL, TERMINAL_CANVAS,
                 TERMINAL_MONITOR_PANEL, PANEL, FIELD, BORDER]
                 .iter().any(|role| role.dark == self.dark && role.light == self.light)
@@ -164,7 +164,12 @@ fn tone_surface(base: Color, neutral: Color, toned: Color) -> Color {
     ) }
 }
 
+#[cfg(test)]
 pub(super) fn theme(appearance: config::Appearance) -> Theme {
+    theme_with_panel_opacity(appearance, 100)
+}
+
+pub(super) fn theme_with_panel_opacity(appearance: config::Appearance, panel_opacity: u8) -> Theme {
     let light = appearance.tone.is_light().unwrap_or(appearance.light);
     let canvas = CANVAS.for_mode(light);
     let background = match appearance.tone {
@@ -185,7 +190,7 @@ pub(super) fn theme(appearance: config::Appearance) -> Theme {
     Theme::custom(
         if light { "oShell Light" } else { "oShell Dark" },
         Palette {
-            background,
+            background: Color { a: f32::from(panel_opacity) / 100.0, ..background },
             text: TEXT.for_mode(light),
             primary,
             success: SUCCESS.for_mode(light),

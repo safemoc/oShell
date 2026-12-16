@@ -1,6 +1,8 @@
 use crate::config::{CloseBehavior, MultilinePaste};
 use crate::style::{self as style, control::button};
 mod appearance;
+mod background;
+pub(crate) use background::{Edit as BackgroundEdit, Raster as BackgroundRaster};
 
 pub(crate) use appearance::Edit as AppearanceEdit;
 use appearance::Preferences;
@@ -98,6 +100,7 @@ pub(crate) enum Message {
     Open(&'static str),
     Back,
     Appearance(AppearanceEdit),
+    Background(BackgroundEdit),
     Sync(sync::Message),
     MultilinePaste(MultilinePaste),
     Startup(Startup),
@@ -114,6 +117,7 @@ pub(crate) struct Settings {
     search: String,
     entry: Option<&'static str>,
     appearance: Preferences,
+    background: background::Background,
     sync: sync::Settings,
     startup: Result<Startup, String>,
     config_path: String,
@@ -130,6 +134,7 @@ impl Default for Settings {
             search: String::new(),
             entry: None,
             appearance: Preferences::default(),
+            background: background::Background::default(),
             sync: sync::Settings::default(),
             startup: autostart::get().map_err(|error| error.to_string()),
             config_path: String::new(),
@@ -144,6 +149,18 @@ impl Default for Settings {
 impl Settings {
     pub(crate) fn appearance(&self) -> crate::config::Appearance {
         self.appearance.palette
+    }
+
+    pub(crate) fn background_layer(&self) -> Option<BackgroundRaster> {
+        self.background.layer()
+    }
+
+    pub(crate) fn panel_opacity(&self) -> u8 {
+        self.background.panel_opacity()
+    }
+
+    pub(crate) fn import_background(&mut self, picker: bool) -> Task<Message> {
+        self.background.import(picker).map(Message::Background)
     }
 
     pub(crate) fn close_behavior(&self) -> CloseBehavior {
@@ -171,6 +188,7 @@ impl Settings {
         ) {
             self.config_pending = false;
             self.config_notice.clear();
+            self.background.abandon_draft();
         }
         match message {
             Message::Section(section) => {
@@ -201,6 +219,7 @@ impl Settings {
                 self.sync.discard_input();
             }
             Message::Appearance(edit) => self.appearance.edit(edit),
+            Message::Background(edit) => self.background.update(edit),
             Message::CloseBehavior(value) => {
                 self.save_close_behavior(value);
             }
@@ -244,6 +263,9 @@ impl Settings {
         self.config_notice = match result {
             Ok(()) if self.entry == Some("导出配置文件") => "配置已导出。".into(),
             Ok(()) => {
+                if self.entry == Some("恢复应用设置") {
+                    self.background.cleared();
+                }
                 let (palette, font, paste, close_behavior) = config::saved_preferences();
                 self.close_behavior = close_behavior;
                 self.appearance.replace_saved(palette, &font);
@@ -340,7 +362,7 @@ impl Settings {
         let export = entry == "导出配置文件";
         let explanation = match entry {
             "恢复应用设置" => {
-                "只恢复主题、字体、多行粘贴和关闭窗口规则，不删除主机、笔记、凭据或其他数据。"
+                "只恢复主题、背景、字体、多行粘贴和关闭窗口规则，不删除原始图片、主机、笔记或凭据。"
             }
             "导出配置文件" => {
                 "只导出主题、字体、多行粘贴和关闭窗口规则，不含凭据或业务数据；不会覆盖已有文件。"
@@ -551,6 +573,8 @@ impl Settings {
                 "导入配置文件" | "导出配置文件" | "恢复应用设置" => {
                     self.config_view(entry)
                 }
+                "背景媒体" | "背景不透明度" | "内容底色不透明度" | "填充方式" | "背景位置" =>
+                    self.background.view(entry).map(Message::Background),
                 "多行粘贴" => paste_view(paste),
                 "开机启动" => self.startup_view(),
                 "直接退出" => self.close_behavior_view(),

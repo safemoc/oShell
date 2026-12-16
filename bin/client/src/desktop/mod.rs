@@ -135,10 +135,11 @@ enum Message {
 
 impl Desktop {
     fn new() -> Self {
+        let settings = Settings::default();
         Self {
             #[cfg(any(windows, target_os = "macos"))]
             tray: None,
-            theme: style::theme(crate::config::appearance()),
+            theme: style::theme_with_panel_opacity(settings.appearance(), settings.panel_opacity()),
             hosts: Library::new(),
             files: files::Files::default(),
             commands: command_templates::Commands::new(),
@@ -150,7 +151,7 @@ impl Desktop {
             mcp_panel: false,
             ai_work_area: 1100.0,
             terminals: Terminals::new(),
-            settings: Settings::default(),
+            settings,
             page: Page::Hosts,
             navigation: style::sidebar_animation(),
             navigation_frame: Instant::now(),
@@ -314,6 +315,9 @@ impl Desktop {
                 self.terminals.set_paste_policy(policy)
             }
             Message::Settings(settings::Message::Copy(value)) => return iced::clipboard::write(value),
+            Message::Settings(settings::Message::Background(
+                edit @ (settings::BackgroundEdit::Choose | settings::BackgroundEdit::Import),
+            )) => return self.settings.import_background(matches!(edit, settings::BackgroundEdit::Choose)).map(Message::Settings),
             Message::Settings(message) => self.update_settings(message),
             Message::Window(WindowAction::Close) | Message::RequestClose => {
                 return self.request_close();
@@ -472,13 +476,15 @@ impl Desktop {
 
     fn update_settings(&mut self, message: settings::Message) {
         let previous = self.settings.appearance();
+        let previous_opacity = self.settings.panel_opacity();
         self.settings.update(message);
         if let Some(policy) = self.settings.take_imported_paste() {
             self.terminals.apply_saved_paste_policy(policy);
         }
         let next = self.settings.appearance();
-        if previous != next {
-            self.theme = style::theme(next);
+        let opacity = self.settings.panel_opacity();
+        if previous != next || previous_opacity != opacity {
+            self.theme = style::theme_with_panel_opacity(next, opacity);
             if previous.light != next.light {
                 self.terminals.set_theme(next.light);
             }
@@ -798,6 +804,7 @@ impl Desktop {
                 .push(footer)
                 .into(),
             light,
+            self.settings.background_layer(),
         );
         let shell = if let Some(prompt) = self.terminals.prompt_view() {
             stack![shell, prompt.map(Message::Terminal)].into()

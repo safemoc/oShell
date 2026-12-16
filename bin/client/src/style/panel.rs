@@ -73,7 +73,7 @@ impl<Message> canvas::Program<Message> for CardPaint {
             &mut frame,
             bounds.size(),
             self.radius,
-            Some(self.color.resolve(theme)),
+            Some(content_fill(self.color, theme, false)),
             Color::TRANSPARENT,
             0.0,
         );
@@ -134,9 +134,22 @@ impl<Message> canvas::Program<Message> for PanelPaint {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         frame.fill(
             &panel_path(bounds.size(), PANEL_RADIUS),
-            self.0.resolve(theme),
+            content_fill(self.0, theme, true),
         );
         vec![frame.into_geometry()]
+    }
+}
+
+fn content_fill(role: UiColor, theme: &Theme, continuous: bool) -> Color {
+    let base = role.resolve(theme);
+    // Apply the wallpaper setting only to large continuous surfaces, not input,
+    // popover or terminal colors. A regular palette carries full opacity.
+    use super::LARGE_PANEL;
+    let same = |other: UiColor| role.dark == other.dark && role.light == other.light;
+    if same(HOSTS_PANEL) || (continuous && same(LARGE_PANEL)) {
+        base.scale_alpha(theme.palette().background.a)
+    } else {
+        base
     }
 }
 

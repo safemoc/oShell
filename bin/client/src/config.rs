@@ -254,6 +254,23 @@ fn save_at(
     Ok(())
 }
 
+// Wallpaper is local-only and intentionally excluded from the portable Config.
+pub(crate) fn background() -> crate::system::background::Preferences {
+    config_path()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|source| source.parse::<toml::Table>().ok())
+        .and_then(|table| table.get("background").cloned())
+        .and_then(|value| value.try_into().ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_background(
+    preferences: crate::system::background::Preferences,
+) -> Result<(), Box<dyn Error>> {
+    let table = toml::Table::try_from(preferences)?;
+    save("background", |values| *values = table)
+}
+
 const PORTABLE_LIMIT: u64 = 64 * 1024;
 
 pub(crate) fn export_preferences(path: &Path) -> Result<(), Box<dyn Error>> {
@@ -286,15 +303,22 @@ pub(crate) fn import_preferences(path: &Path) -> Result<(), Box<dyn Error>> {
 
 pub(crate) fn reset_preferences() -> Result<(), Box<dyn Error>> {
     let active = config_path().ok_or_else(|| io::Error::other("找不到配置目录"))?;
-    replace_preferences(&active, Config::default())
+    replace_preferences_inner(&active, Config::default(), true)
 }
 
 fn replace_preferences(path: &Path, config: Config) -> Result<(), Box<dyn Error>> {
+    replace_preferences_inner(path, config, false)
+}
+
+fn replace_preferences_inner(path: &Path, config: Config, reset: bool) -> Result<(), Box<dyn Error>> {
     let mut current = match fs::read_to_string(path) {
         Ok(source) => source.parse::<toml::Table>()?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => toml::Table::new(),
         Err(error) => return Err(error.into()),
     };
+    if reset {
+        current.remove("background");
+    }
     let incoming: toml::Table = toml::to_string(&config)?.parse()?;
     for section in ["appearance", "font", "terminal", "window"] {
         let target = current
@@ -513,6 +537,32 @@ multiline_paste = 'deny'",
         assert_eq!(table["external"]["keep"].as_str(), Some("yes"));
         assert_eq!(table["terminal"]["extra"].as_bool(), Some(true));
         assert!(!read_or_create(&path).unwrap().appearance.light);
+    }
+
+    #[test]
+    fn wallpaper_is_local_to_the_profile_and_reset_does_not_touch_other_keys() {
+        use crate::system::background::{Align, Fit, Preferences, Slot};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[external]\nkeep = true").unwrap();
+        let wallpaper = Preferences {
+            slot: Some(Slot::B),
+            opacity: 72,
+            fit: Fit::Contain,
+            x: Align::End,
+            ..Preferences::default()
+        };
+        save_at(&path, "background", |table| *table = toml::Table::try_from(wallpaper).unwrap())
+            .unwrap();
+        let portable = read_or_create(&path).unwrap();
+        assert!(!toml::to_string(&portable).unwrap().contains("[background]"));
+        replace_preferences(&path, parse("[background]\nopacity = 13").unwrap()).unwrap();
+        let table: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert_eq!(table["background"].clone().try_into::<Preferences>().unwrap(), wallpaper);
+        replace_preferences_inner(&path, Config::default(), true).unwrap();
+        let table: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert!(!table.contains_key("background"));
+        assert_eq!(table["external"]["keep"].as_bool(), Some(true));
     }
 
     #[test]
