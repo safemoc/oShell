@@ -11,3 +11,5 @@ pub(crate) mod sql;
 mod ssh_prompt;
 pub(crate) mod sync;
 pub(crate) mod terminal;
+
+pub(crate) mod terminal_highlights;

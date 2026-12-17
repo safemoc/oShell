@@ -1,5 +1,6 @@
 pub(crate) mod control;
 pub(crate) mod panel;
+pub(crate) mod status_dot;
 
 use std::borrow::Borrow;
 

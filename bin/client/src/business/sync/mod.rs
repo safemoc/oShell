@@ -256,7 +256,7 @@ impl Settings {
             ].spacing(8),
             caption("只同步主机、分组、标签和跳板关系。不包含凭据、私钥路径、主机备注或笔记。恢复只新增，不覆盖本机已有主机。"),
             if protocol::endpoint(&self.endpoint).is_ok_and(|url| url.scheme() == "http") {
-                caption("HTTP 会明文传输临时令牌。请仅在可信内网、VPN 或 SSH 隧道中使用。").style(RED.text_style())
+                caption("HTTP 不隐藏请求元数据，也无法防止连接被阻断。建议使用 HTTPS；HTTP 请走可信内网、VPN 或 SSH 隧道。").style(RED.text_style())
             } else {
                 caption("HTTPS 需要可信证书。验证连接不会改动本机或服务器的同步数据。")
             }

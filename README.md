@@ -150,7 +150,7 @@ systemctl --user status oshell-sync
 OSHELL_SYNC_BIND=192.168.1.10:9797
 ```
 
-若需要监听所有 IPv4 网卡，可使用 `OSHELL_SYNC_BIND=0.0.0.0:9797`。请先用安全组和防火墙限制访问来源。快照仍在客户端加密，但 HTTP 会明文传输短期令牌，请仅在可信内网、VPN 或 SSH 隧道中使用，避免公网明文直连。
+若需要监听所有 IPv4 网卡，可使用 `OSHELL_SYNC_BIND=0.0.0.0:9797`。请先用安全组和防火墙限制访问来源。快照在客户端加密，上传和下载均经过会话验证。HTTP 仍会暴露连接元数据、可能被阻断，请仅在可信内网、VPN 或 SSH 隧道中使用，避免公网明文直连。请使用同一份代码构建桌面端和同步服务端。
 
 ```sh
 systemctl --user restart oshell-sync

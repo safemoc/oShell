@@ -1,11 +1,19 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use hmac::Mac;
 use opaque_ke::{
     CipherSuite, ClientLogin, ClientLoginFinishParameters, CredentialResponse, Ristretto255,
     TripleDh, rand::rngs::OsRng,
 };
 use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+
+mod wire {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../sync_wire.rs"));
+}
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::system::credentials::Secret;
@@ -33,7 +41,7 @@ struct FinishRequest {
 }
 #[derive(Deserialize)]
 struct FinishReply {
-    token: String,
+    proof: String,
 }
 
 const MAX_REPLY: usize = 12 * 1024;
@@ -79,12 +87,15 @@ fn sync_client(endpoint: &Url) -> Result<Client, String> {
         .map_err(|_| "无法初始化同步连接。".into())
 }
 
-async fn handshake(client: &Client, endpoint: Url, phrase: Secret) -> Result<Secret, String> {
+struct SessionKey {
+    id: [u8; 16],
+    key: Zeroizing<[u8; 64]>,
+}
+
+async fn handshake(client: &Client, endpoint: Url, phrase: Secret) -> Result<SessionKey, String> {
     let first = ClientLogin::<Suite>::start(&mut OsRng, phrase.expose().as_bytes())
         .map_err(|_| "无法启动短语验证。")?;
-    let start = endpoint
-        .join("v1/auth/start")
-        .map_err(|_| "认证地址无效。")?;
+    let start = endpoint.join(wire::START).map_err(|_| "认证地址无效。")?;
     let reply: StartReply = request(
         client,
         start,
@@ -93,9 +104,11 @@ async fn handshake(client: &Client, endpoint: Url, phrase: Secret) -> Result<Sec
         },
     )
     .await?;
-    if reply.id.is_empty() || reply.id.len() > 256 {
-        return Err("同步服务器返回了无效的验证编号。".into());
-    }
+    let id = URL_SAFE_NO_PAD
+        .decode(&reply.id)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or("同步服务器返回了无效的验证编号。")?;
     let bytes = URL_SAFE_NO_PAD
         .decode(reply.response.as_bytes())
         .map_err(|_| "同步服务器的验证响应格式无效。")?;
@@ -113,10 +126,10 @@ async fn handshake(client: &Client, endpoint: Url, phrase: Secret) -> Result<Sec
     .map_err(|_| "短语验证未完成。")?
     .map_err(|_| "短语不正确，或与服务器的注册配置不匹配。")?;
     finished.export_key.zeroize();
+    let mut key = Zeroizing::new([0; 64]);
+    key.copy_from_slice(finished.session_key.as_slice());
     finished.session_key.zeroize();
-    let finish = endpoint
-        .join("v1/auth/finish")
-        .map_err(|_| "认证地址无效。")?;
+    let finish = endpoint.join(wire::FINISH).map_err(|_| "认证地址无效。")?;
     let ready: FinishReply = request(
         client,
         finish,
@@ -126,11 +139,13 @@ async fn handshake(client: &Client, endpoint: Url, phrase: Secret) -> Result<Sec
         },
     )
     .await?;
-    let token = Secret::new(ready.token);
-    if token.expose().is_empty() || token.expose().len() > 4096 {
-        return Err("同步服务器返回了无效的临时凭据。".into());
-    }
-    Ok(token)
+    let proof = URL_SAFE_NO_PAD
+        .decode(&ready.proof)
+        .map_err(|_| "同步服务器返回了无效的握手确认。")?;
+    wire::mac(key.as_ref(), &id, 0, wire::CONFIRM, 200, b"")
+        .verify_slice(&proof)
+        .map_err(|_| "同步服务器的握手确认无法验证。")?;
+    Ok(SessionKey { id, key })
 }
 
 #[derive(Deserialize)]
@@ -151,27 +166,29 @@ struct WriteSnapshot {
 pub(crate) struct Session {
     client: Client,
     url: Url,
-    token: Secret,
+    session: SessionKey,
+    sequence: AtomicU64,
 }
 
 impl Session {
     pub(super) async fn connect(endpoint: Url, phrase: Secret) -> Result<Self, String> {
         let client = sync_client(&endpoint)?;
-        let url = endpoint.join("v1/snapshot").map_err(|_| "快照地址无效。")?;
-        let token = handshake(&client, endpoint, phrase).await?;
-        Ok(Self { client, url, token })
+        let url = endpoint
+            .join(wire::SNAPSHOT)
+            .map_err(|_| "快照地址无效。")?;
+        let session = handshake(&client, endpoint, phrase).await?;
+        Ok(Self {
+            client,
+            url,
+            session,
+            sequence: AtomicU64::new(0),
+        })
     }
 
     pub(super) async fn download(&self) -> Result<(u64, Option<Vec<u8>>), String> {
-        let response = self
-            .client
-            .get(self.url.clone())
-            .bearer_auth(self.token.expose())
-            .send()
-            .await
-            .map_err(|_| "下载快照失败，请检查连接。")?;
-        let size_limit = super::snapshot_crypto::MAX_CIPHERTEXT.div_ceil(3) * 4 + 256;
-        let snapshot: RemoteSnapshot = snapshot_reply(response, size_limit).await?;
+        let snapshot: RemoteSnapshot = self
+            .exchange(wire::READ, Vec::new(), wire::MAX_JSON)
+            .await?;
         let bytes = snapshot
             .ciphertext
             .map(|v| URL_SAFE_NO_PAD.decode(v).map_err(|_| "快照格式无效。"))
@@ -189,44 +206,79 @@ impl Session {
         if ciphertext.is_empty() || ciphertext.len() > super::snapshot_crypto::MAX_CIPHERTEXT {
             return Err("快照大小不合法。".into());
         }
-        let response = self
-            .client
-            .put(self.url.clone())
-            .bearer_auth(self.token.expose())
-            .json(&WriteSnapshot {
-                revision,
-                ciphertext: URL_SAFE_NO_PAD.encode(ciphertext),
-            })
-            .send()
-            .await
-            .map_err(|_| "上传快照失败，请检查连接。")?;
-        let reply: Revision = snapshot_reply(response, MAX_REPLY).await?;
+        let body = serde_json::to_vec(&WriteSnapshot {
+            revision,
+            ciphertext: URL_SAFE_NO_PAD.encode(ciphertext),
+        })
+        .map_err(|_| "无法编码快照。")?;
+        let reply: Revision = self.exchange(wire::WRITE, body, MAX_REPLY).await?;
         Ok(reply.revision)
     }
-}
 
-async fn snapshot_reply<T: DeserializeOwned>(
-    mut response: reqwest::Response,
-    limit: usize,
-) -> Result<T, String> {
-    match response.status() {
-        StatusCode::CONFLICT => return Err("服务器快照已更新，本次没有覆盖，请重新检查。".into()),
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-            return Err("同步验证已失效，请重新输入短语。".into());
+    async fn exchange<T: DeserializeOwned>(
+        &self,
+        operation: u8,
+        body: Vec<u8>,
+        limit: usize,
+    ) -> Result<T, String> {
+        let sequence = self
+            .sequence
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| "同步会话已失效，请重新验证。")?
+            + 1;
+        let key = self.session.key.as_ref();
+        let id = &self.session.id;
+        let proof = wire::mac(key, id, sequence, operation, 0, &body)
+            .finalize()
+            .into_bytes();
+        let request = if operation == wire::READ {
+            self.client.get(self.url.clone())
+        } else {
+            self.client
+                .put(self.url.clone())
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body)
+        };
+        let mut response = request
+            .header(wire::SESSION, URL_SAFE_NO_PAD.encode(id))
+            .header(wire::SEQUENCE, sequence.to_string())
+            .header(wire::PROOF, URL_SAFE_NO_PAD.encode(proof))
+            .send()
+            .await
+            .map_err(|_| "同步请求失败，请检查连接。")?;
+        let status = response.status();
+        let mut proofs = response.headers().get_all(wire::PROOF).iter();
+        let proof = proofs
+            .next()
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| v.len() == 43 && proofs.next().is_none())
+            .and_then(|v| URL_SAFE_NO_PAD.decode(v).ok());
+        let Some(proof) = proof else {
+            return Err(if status == StatusCode::UNAUTHORIZED {
+                "同步验证已失效，请重新输入短语。".into()
+            } else {
+                "同步服务器响应无法验证。".into()
+            });
+        };
+        let mut data = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| "无法读取服务器快照。")?
+        {
+            if data.len().saturating_add(chunk.len()) > limit {
+                return Err("服务器响应超出快照大小限制。".into());
+            }
+            data.extend_from_slice(&chunk);
         }
-        status if !status.is_success() => {
-            return Err(format!("同步服务器返回 HTTP {}。", status.as_u16()));
+        wire::mac(key, id, sequence, operation, status.as_u16(), &data)
+            .verify_slice(&proof)
+            .map_err(|_| "同步服务器响应无法验证。")?;
+        match status {
+            StatusCode::CONFLICT => Err("服务器快照已更新，本次没有覆盖，请重新检查。".into()),
+            status if !status.is_success() => {
+                Err(format!("同步服务器返回 HTTP {}。", status.as_u16()))
+            }
+            _ => serde_json::from_slice(&data).map_err(|_| "服务器快照格式无效。".into()),
         }
-        _ => {}
     }
-    let mut data = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| "无法读取服务器快照。")? {
-        if data.len().saturating_add(chunk.len()) > limit {
-            return Err("服务器响应超出快照大小限制。".into());
-        }
-        data.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&data).map_err(|_| "服务器快照格式无效。".into())
 }
 
 async fn request<Out: DeserializeOwned>(
@@ -315,7 +367,8 @@ mod tests {
                 .unwrap();
             let error = handshake(&client, url, Secret::new("incorrect-fixture-word".into()))
                 .await
-                .unwrap_err();
+                .err()
+                .unwrap();
             assert!(error.contains("短语不正确"), "{error}");
         });
     }
@@ -346,9 +399,9 @@ mod tests {
                 let cert = reqwest::Certificate::from_pem(&ca).unwrap();
                 let client = Client::builder().https_only(true).tls_certs_merge([cert]).no_proxy()
                     .redirect(reqwest::redirect::Policy::none()).build().unwrap();
-                let url = endpoint.join("v1/snapshot").unwrap();
-                let token = handshake(&client,endpoint.clone(),phrase.clone()).await.unwrap();
-                Session { client, url, token }
+                let url = endpoint.join(wire::SNAPSHOT).unwrap();
+                let session = handshake(&client,endpoint.clone(),phrase.clone()).await.unwrap();
+                Session { client, url, session, sequence: AtomicU64::new(0) }
             };
             if endpoint.scheme() == "http" {
                 verify(endpoint.clone(), phrase.clone()).await.unwrap();
@@ -390,12 +443,12 @@ mod tests {
         }
         let direct = endpoint("http://192.168.1.2:9797").unwrap();
         assert_eq!(
-            direct.join("v1/snapshot").unwrap().as_str(),
+            direct.join(wire::SNAPSHOT).unwrap().as_str(),
             "http://192.168.1.2:9797/v1/snapshot"
         );
         let server = endpoint(" https://sync.example.com/oshell ").unwrap();
         assert_eq!(
-            server.join("v1/auth/start").unwrap().as_str(),
+            server.join(wire::START).unwrap().as_str(),
             "https://sync.example.com/oshell/v1/auth/start"
         );
     }

@@ -5,7 +5,9 @@ use std::{
 
 use iced::{
     Element, Fill, Point, Rectangle, Renderer, Task, Theme, mouse,
-    widget::{button, canvas, column, container, progress_bar, row, scrollable, text::Wrapping, tooltip},
+    widget::{
+        button, canvas, column, container, progress_bar, row, scrollable, text::Wrapping, tooltip,
+    },
 };
 
 use super::Message;
@@ -47,6 +49,8 @@ pub(super) struct Monitor {
     request: u64,
     active: Option<u64>,
     waiting: bool,
+    manual_requested: bool,
+    manual_ready: bool,
     discard_inflight: bool,
     snapshot: Option<(Sample, Instant)>,
     cpu: Option<f32>,
@@ -64,6 +68,8 @@ impl Monitor {
     pub(super) fn reset(&mut self, active: Option<u64>) {
         self.discard_pending();
         self.active = active;
+        self.manual_requested = false;
+        self.manual_ready = false;
         self.snapshot = None;
         self.cpu = None;
         self.cpu_parts = None;
@@ -76,6 +82,15 @@ impl Monitor {
 
     pub(super) fn discard_pending(&mut self) {
         self.discard_inflight |= self.waiting;
+        self.manual_requested = false;
+    }
+
+    pub(super) fn target(&self) -> Option<u64> {
+        self.active
+    }
+
+    pub(super) fn request_manual(&mut self) {
+        self.manual_requested = true;
     }
 
     pub(super) fn select(&mut self, tab: Tab) {
@@ -96,14 +111,13 @@ impl Monitor {
         self.sync(Some(id));
         let target = match target {
             Ok(Some(target)) => target,
-            Ok(None) => return Task::none(),
+            Ok(None) => {
+                self.manual_requested = false;
+                return Task::none();
+            }
             Err(error) => {
-                self.snapshot = None;
-                self.cpu = None;
-                self.cpu_parts = None;
-                self.speed = None;
-                self.interface_speed.clear();
-                self.process_cpu.clear();
+                self.manual_requested = false;
+                self.manual_ready = false;
                 self.error = Some(error.into());
                 return Task::none();
             }
@@ -136,8 +150,11 @@ impl Monitor {
         if std::mem::take(&mut self.discard_inflight) || self.active != Some(id) {
             return;
         }
+        let manual = std::mem::take(&mut self.manual_requested);
+        let ok = result.is_ok();
         match result {
             Ok(now) => {
+                self.manual_ready |= manual;
                 let at = Instant::now();
                 let old = self.snapshot.as_ref();
                 self.cpu = match (now.cpu, old.and_then(|(s, _)| s.cpu)) {
@@ -181,12 +198,7 @@ impl Monitor {
                 self.error = None;
             }
             Err(error) => {
-                self.snapshot = None;
-                self.cpu = None;
-                self.cpu_parts = None;
-                self.speed = None;
-                self.interface_speed.clear();
-                self.process_cpu.clear();
+                self.manual_ready = false;
                 self.error = Some(error);
             }
         }
@@ -194,8 +206,8 @@ impl Monitor {
             self.history.pop_front();
         }
         self.history.push_back(Reading {
-            cpu: self.cpu,
-            speed: self.speed,
+            cpu: ok.then_some(self.cpu).flatten(),
+            speed: ok.then_some(self.speed).flatten(),
         });
     }
 
@@ -222,14 +234,27 @@ impl Monitor {
         } else {
             ("等待采样", MUTED)
         };
+        let mark: Element<'static, Message> = if current && self.manual_ready {
+            container(
+                caption(SAMPLE_INTERVAL.as_secs().to_string())
+                    .size(12)
+                    .color(crate::style::ON_PRIMARY),
+            )
+            .center_x(16)
+            .center_y(16)
+            .style(|theme| surface(theme, SUCCESS, 8))
+            .into()
+        } else {
+            icon(Icon::Refresh, MUTED, 15).into()
+        };
         let header = row![
             caption("系统监控").width(Fill),
             tooltip(
-                button(icon(Icon::Refresh, MUTED, 15))
+                button(mark)
                     .style(quiet)
                     .padding([4, 6])
-                    .on_press(Message::ResetMonitorHistory),
-                container(caption("清空采样记录")).padding(5),
+                    .on_press(Message::SampleMonitorNow),
+                container(caption("立即采样，保留历史 · 每 3 秒自动更新")).padding(5),
                 tooltip::Position::Bottom,
             ),
         ]
@@ -862,10 +887,12 @@ mod tests {
             ..Monitor::default()
         };
         monitor.select(Tab::Network);
-        let sample = || Ok(Sample {
-            cpu: Some(Cpu::Percent(42.0)),
-            ..Sample::default()
-        });
+        let sample = || {
+            Ok(Sample {
+                cpu: Some(Cpu::Percent(42.0)),
+                ..Sample::default()
+            })
+        };
         monitor.receive(1, 7, sample());
         assert_eq!(monitor.history.len(), 1);
         monitor.waiting = true;
@@ -884,6 +911,33 @@ mod tests {
         monitor.receive(1, 8, sample());
         assert_eq!(monitor.history.len(), 1);
         assert_eq!(monitor.cpu, Some(42.0));
+    }
+
+    #[test]
+    fn manual_sample_keeps_history_and_marks_three_second_status() {
+        let mut monitor = Monitor {
+            active: Some(1),
+            request: 1,
+            ..Monitor::default()
+        };
+        let reading = |cpu| {
+            Ok(Sample {
+                cpu: Some(Cpu::Percent(cpu)),
+                ..Sample::default()
+            })
+        };
+        monitor.receive(1, 1, reading(20.0));
+        monitor.request_manual();
+        assert_eq!(monitor.history.len(), 1);
+        monitor.receive(1, 1, reading(40.0));
+        assert!(monitor.manual_ready);
+        assert_eq!(
+            monitor.history.iter().map(|p| p.cpu).collect::<Vec<_>>(),
+            [Some(20.0), Some(40.0)]
+        );
+        monitor.receive(1, 1, Err("unavailable".into()));
+        assert_eq!(monitor.cpu, Some(40.0));
+        assert_eq!(monitor.history.len(), 3);
     }
 
     #[test]

@@ -478,6 +478,9 @@ impl Desktop {
         let previous = self.settings.appearance();
         let previous_opacity = self.settings.panel_opacity();
         self.settings.update(message);
+        if let Some(plan) = self.settings.take_highlight_plan() {
+            self.terminals.apply_highlights(plan);
+        }
         if let Some(policy) = self.settings.take_imported_paste() {
             self.terminals.apply_saved_paste_policy(policy);
         }
@@ -643,7 +646,7 @@ impl Desktop {
                     return Task::batch([
                         focus.map(Message::Terminal),
                         self.terminals
-                            .refresh_monitor(Some(id))
+                            .refresh_monitor_if_changed(Some(id))
                             .map(Message::Terminal),
                     ]);
                 }
@@ -751,11 +754,12 @@ impl Desktop {
         let mut layout = column![chrome::titlebar(self.page, self.settings.shortcuts().text(crate::shortcuts::Action::Search))]
             .width(Fill)
             .height(Fill);
+        let status_elapsed = self.footer_pulse.map_or(0.0, |(_, elapsed)| elapsed);
         let footer = chrome::footer(
             self.hosts.counts(),
             self.terminals.count(),
             light,
-            self.footer_pulse.map_or(0.0, |(_, elapsed)| elapsed),
+            status_elapsed,
         );
 
         if let Some(error) = self.terminals.error_view() {
@@ -765,13 +769,13 @@ impl Desktop {
             layout = layout.push(review.map(Message::Mcp));
         }
         let page = match self.page {
-            Page::Hosts => self.hosts.view().map(Message::Hosts),
+            Page::Hosts => self.hosts.view(status_elapsed).map(Message::Hosts),
             Page::Settings => self
                 .settings
                 .view(self.terminals.paste_policy())
                 .map(Message::Settings),
             Page::Terminal(id) => self.terminals.view(id, &self.commands, self.settings.shortcuts().terminal()).map_or_else(
-                || self.hosts.view().map(Message::Hosts),
+                || self.hosts.view(status_elapsed).map(Message::Hosts),
                 |terminal| terminal.map(Message::Terminal),
             ),
             Page::Files => self

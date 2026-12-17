@@ -11,8 +11,8 @@ use crate::config;
 use super::{
     APP_NAME, Message, Page,
     style::{
-        ACCENT, ACCENT_SURFACE, BORDER, CANVAS, CLOSE_HOVER, FIELD, GOLD, Icon, MUTED, RED, SIDEBAR,
-        SUCCESS, caption, card, heading, icon, is_light, quiet, surface,
+        ACCENT, ACCENT_SURFACE, BORDER, CANVAS, CLOSE_HOVER, FIELD, GOLD, Icon, MUTED, SIDEBAR,
+        caption, card, heading, icon, is_light, quiet, status_dot::Light, surface,
     },
 };
 
@@ -397,16 +397,6 @@ fn navigation_button(
     .into()
 }
 
-fn status_dot_opacity((total, online): (usize, usize), elapsed: f32) -> f32 {
-    let period = match (total, online) {
-        (0, _) => return 1.0,
-        (_, 0) => 1.2,
-        _ => 2.8,
-    };
-    let wave = (std::f32::consts::TAU * (elapsed % period) / period).cos();
-    0.76 + 0.24 * wave
-}
-
 pub(super) fn footer(
     hosts: (usize, usize),
     sessions: usize,
@@ -414,27 +404,9 @@ pub(super) fn footer(
     elapsed: f32,
 ) -> Element<'static, Message> {
     let (total, online) = hosts;
-    let status = match (total, online) {
-        (0, _) => MUTED,
-        (_, 0) => RED,
-        _ => SUCCESS,
-    };
     container(
         row![
-            container(Space::new())
-                .width(6)
-                .height(6)
-                .style(move |theme| {
-                    let tint = status.resolve(theme);
-                    surface(
-                        theme,
-                        iced::Color {
-                            a: tint.a * status_dot_opacity(hosts, elapsed),
-                            ..tint
-                        },
-                        4,
-                    )
-                }),
+            Light::aggregate(total, online).dot(elapsed),
             caption(format!("{total} 台主机 · {online} 台在线")),
             container(Space::new())
                 .width(1)
@@ -545,21 +517,4 @@ fn edge(
         .interaction(cursor)
         .on_press(Message::Window(WindowAction::Resize(direction)))
         .into()
-}
-
-#[cfg(test)]
-mod status_dot_tests {
-    use super::status_dot_opacity;
-
-    #[test]
-    fn red_breathes_faster_green_stays_visible_and_gray_is_static() {
-        let red = |time| status_dot_opacity((1, 0), time);
-        let green = |time| status_dot_opacity((1, 1), time);
-        let gray = |time| status_dot_opacity((0, 0), time);
-        assert!(red(0.6) < green(0.6));
-        assert!((red(1.2) - 1.0).abs() < 0.001);
-        assert!((green(1.4) - 0.52).abs() < 0.001);
-        assert!((green(2.8) - 1.0).abs() < 0.001);
-        assert_eq!(gray(0.0), gray(1.4));
-    }
 }

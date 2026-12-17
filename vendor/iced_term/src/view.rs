@@ -218,6 +218,82 @@ impl SelectionDrag {
     }
 }
 
+// Collect only visible logical output lines. The active cursor's logical line
+// and the full-screen alternate buffer retain the application-provided styles.
+fn output_highlights(
+    content: &RenderableContent,
+    matcher: &crate::Highlighter,
+) -> std::collections::HashMap<(i32, usize), crate::Highlight> {
+    use std::collections::HashMap;
+    let mut result = HashMap::new();
+    if content.terminal_mode.contains(TermMode::ALT_SCREEN) {
+        return result;
+    }
+    let cursor_line = content.grid.cursor.point.line.0;
+    let mut text = String::new();
+    let mut positions = Vec::<((i32, usize), usize)>::new();
+    let mut current_line = None;
+    let mut wraps = false;
+    let mut has_cursor = false;
+
+    let finish = |text: &str, positions: &[((i32, usize), usize)], has_cursor: bool,
+                  result: &mut HashMap<(i32, usize), crate::Highlight>| {
+        if has_cursor || text.len() > 8192 {
+            return;
+        }
+        let spans = matcher(text.trim_end());
+        let mut next = 0;
+        for &(point, offset) in positions {
+            while next < spans.len() && spans[next].range.end <= offset {
+                next += 1;
+            }
+            if let Some(found) = spans.get(next).filter(|span| span.range.contains(&offset)) {
+                result.insert(point, found.style);
+            }
+        }
+    };
+
+    for indexed in content.grid.display_iter() {
+        let line = indexed.point.line.0;
+        if current_line != Some(line) {
+            if !wraps {
+                finish(&text, &positions, has_cursor, &mut result);
+                text.clear();
+                positions.clear();
+                has_cursor = false;
+            }
+            current_line = Some(line);
+        }
+        has_cursor |= line == cursor_line;
+        let flags = indexed.flags;
+        wraps = flags.contains(cell::Flags::WRAPLINE);
+        if text.len() > 8192 {
+            continue;
+        }
+        let column = indexed.point.column.0;
+        if flags.contains(cell::Flags::WIDE_CHAR_SPACER) {
+            if let Some(&(_, offset)) = positions.last() {
+                positions.push(((line, column), offset));
+            }
+            continue;
+        }
+        if flags.contains(cell::Flags::LEADING_WIDE_CHAR_SPACER) {
+            continue;
+        }
+        if flags.contains(cell::Flags::HIDDEN) {
+            text.push(' ');
+            continue;
+        }
+        positions.push(((line, column), text.len()));
+        text.push(indexed.c);
+        if let Some(marks) = indexed.cell.zerowidth() {
+            text.extend(marks);
+        }
+    }
+    finish(&text, &positions, has_cursor, &mut result);
+    result
+}
+
 pub struct TerminalView<'a> {
     term: &'a Terminal,
     completion: bool,
@@ -722,6 +798,7 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
                 .theme
                 .get_color(ansi::Color::Named(NamedColor::Background));
 
+            let matches = self.term.highlights.as_ref().map(|matcher| output_highlights(content, matcher));
             let mut last_line: Option<i32> = None;
             let mut bg_batch_rect = BackgroundRect::default();
 
@@ -741,6 +818,13 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
                 // Resolve colors for this cell
                 let mut fg = self.term.theme.get_color(indexed.fg);
                 let mut bg = self.term.theme.get_color(indexed.bg);
+                let highlight = matches.as_ref()
+                    .and_then(|matches| matches.get(&(line, indexed.point.column.0)));
+                if let Some(highlight) = highlight {
+                    fg = highlight.foreground.unwrap_or(fg);
+                    bg = highlight.background.unwrap_or(bg);
+                }
+
 
                 // If the new line was detected,
                 // need to flush pending background rect and init the new one
@@ -808,6 +892,7 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
                     range.contains(&indexed.point)
                         && range.contains(&state.mouse_position_on_grid)
                 }) || indexed.cell.flags.contains(cell::Flags::UNDERLINE)
+                    || highlight.is_some_and(|style| style.underline)
                 {
                     let underline_height = y + cell_size.height;
                     let underline = Path::line(
@@ -835,7 +920,7 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
 
                 // Draw text
                 let combining_marks = indexed.cell.zerowidth();
-                if indexed.c != '\t'
+                if !flags.contains(cell::Flags::HIDDEN) && indexed.c != '\t'
                     && (indexed.c != ' ' || combining_marks.is_some())
                 {
                     if content.grid.cursor.point == indexed.point
@@ -845,7 +930,7 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
                     }
                     // Resolve font style (bold/italic) from cell flags
                     let mut font = self.term.font.font_type;
-                    if flags.contains(cell::Flags::BOLD) {
+                    if flags.contains(cell::Flags::BOLD) || highlight.is_some_and(|style| style.bold) {
                         font.weight = FontWeight::Bold;
                     }
                     if flags.contains(cell::Flags::ITALIC) {
@@ -910,6 +995,12 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
 
         let is_cursor_in_layout = self.is_cursor_in_layout(cursor, layout);
         self.handle_focus(event, state, is_cursor_in_layout);
+        if is_cursor_in_layout
+            && matches!(event, iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)))
+        {
+            shell.publish(Event::PaneFocused(self.term.id));
+        }
+
 
         use iced::{window::Event as WindowEvent, Event as UiEvent};
         use iced_core::mouse::{Button as MouseKey, Event as MouseEvent};
@@ -1327,6 +1418,38 @@ impl BackgroundRect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn highlighting_only_decorates_normal_output_cells() {
+        use alacritty_terminal::{grid::Grid, index::{Column, Line}};
+        use std::sync::Arc;
+        let mut content = RenderableContent {
+            grid: Grid::new(4, 16, 0),
+            ..RenderableContent::default()
+        };
+        for (line, value) in ["FAIL output", "FAIL wrapped", "FAIL input", "FAIL secret"].into_iter().enumerate() {
+            for (column, c) in value.chars().enumerate() {
+                let cell = &mut content.grid[TerminalGridPoint::new(Line(line as i32), Column(column))];
+                cell.c = c;
+                if line == 3 {
+                    cell.flags.insert(cell::Flags::HIDDEN);
+                }
+            }
+        }
+        content.grid[TerminalGridPoint::new(Line(1), Column(15))].flags.insert(cell::Flags::WRAPLINE);
+        content.grid.cursor.point = TerminalGridPoint::new(Line(2), Column(11));
+        let matcher: crate::Highlighter = Arc::new(|line| {
+            line.match_indices("FAIL").map(|(offset, word)| crate::HighlightMatch {
+                range: offset..offset + word.len(),
+                style: crate::Highlight { bold: true, ..crate::Highlight::default() },
+            }).collect()
+        });
+        let result = output_highlights(&content, &matcher);
+        assert_eq!(result.len(), 4);
+        assert!(result.contains_key(&(0, 0)));
+        content.terminal_mode = TermMode::ALT_SCREEN;
+        assert!(output_highlights(&content, &matcher).is_empty());
+    }
 
     #[test]
     fn drag_edges_accelerate_without_catching_up_and_cancel_cleanly() {

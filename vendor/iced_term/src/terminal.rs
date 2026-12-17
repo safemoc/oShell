@@ -18,6 +18,7 @@ use tokio::sync::Mutex;
 #[derive(Debug, Clone)]
 pub enum Event {
     BackendCall(u64, backend::Command),
+    PaneFocused(u64),
     Complete(u64),
     NavigateCompletion(u64, i8),
     DismissCompletion(u64),
@@ -34,8 +35,24 @@ pub enum Command {
     ProxyToBackend(backend::Command),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Highlight {
+    pub foreground: Option<iced::Color>,
+    pub background: Option<iced::Color>,
+    pub bold: bool,
+    pub underline: bool,
+}
+
+pub struct HighlightMatch {
+    pub range: std::ops::Range<usize>,
+    pub style: Highlight,
+}
+
+pub type Highlighter = Arc<dyn Fn(&str) -> Vec<HighlightMatch> + Send + Sync>;
+
 pub struct Terminal {
     pub id: u64,
+    pub(crate) highlights: Option<Highlighter>,
     widget_id: iced::widget::Id,
     pub(crate) font: TermFont,
     pub(crate) theme: Theme,
@@ -52,6 +69,7 @@ impl Terminal {
         let font = TermFont::new(settings.font);
 
         Ok(Self {
+            highlights: None,
             id,
             widget_id: iced::widget::Id::unique(),
             font,
@@ -167,6 +185,11 @@ impl Terminal {
         self.font.sync();
         self.backend
             .handle(backend::Command::Resize(None, Some(self.font.measure)));
+    }
+
+    pub fn set_highlighter(&mut self, highlighter: Option<Highlighter>) {
+        self.highlights = highlighter;
+        self.redraw();
     }
 
     fn redraw(&mut self) {

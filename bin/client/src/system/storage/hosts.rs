@@ -382,9 +382,18 @@ impl Store {
         )
     }
 
+    pub(crate) fn set_group_color(&self, id: i64, color: u8) -> Result<bool> {
+        Ok(self.0.execute("UPDATE host_groups SET color=?1 WHERE id=?2", params![color, id])? == 1)
+    }
+
     pub(crate) fn create_tag(&self, name: &str) -> Result<()> {
         self.0
             .execute("INSERT INTO tags(name) VALUES (?1)", [name])?;
+        Ok(())
+    }
+
+    pub(crate) fn delete_tag(&self, name: &str) -> Result<()> {
+        self.0.execute("DELETE FROM tags WHERE name=?1", [name])?;
         Ok(())
     }
 

@@ -105,6 +105,45 @@ enum Scope {
     All,
     Group(Group),
     Tag(String),
+    GroupTag(Group, String),
+}
+
+impl Scope {
+    fn group(&self) -> Option<&Group> {
+        match self {
+            Self::Group(group) | Self::GroupTag(group, _) => Some(group),
+            _ => None,
+        }
+    }
+
+    fn tag(&self) -> Option<&str> {
+        match self {
+            Self::Tag(tag) | Self::GroupTag(_, tag) => Some(tag),
+            _ => None,
+        }
+    }
+
+    fn matches(&self, inventory: &Inventory, host: &Host) -> bool {
+        self.group()
+            .is_none_or(|group| inventory.in_group(host, group))
+            && self
+                .tag()
+                .is_none_or(|tag| host.tags.iter().any(|value| value == tag))
+    }
+
+    fn select(&self, next: Scope) -> Scope {
+        match next {
+            Self::Group(group) => match self.tag() {
+                Some(tag) => Self::GroupTag(group, tag.to_owned()),
+                None => Self::Group(group),
+            },
+            Self::Tag(tag) => match self.group() {
+                Some(group) => Self::GroupTag(group.clone(), tag),
+                None => Self::Tag(tag),
+            },
+            other => other,
+        }
+    }
 }
 
 enum Dialog {
@@ -281,6 +320,9 @@ struct CategoryManager {
     group: Option<Group>,
     tag: Option<String>,
     tag_name: String,
+    confirming_tag_delete: bool,
+    delete_error: Option<String>,
+    group_color_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -342,6 +384,10 @@ enum Event {
     SearchCategories(String),
     ManageGroup(Group),
     ManageTag(String),
+    ConfirmTagDelete(bool),
+    DeleteManagedTag(String),
+    ClearGroupFilter,
+    ClearTagFilter,
     ViewGroupHosts(Group),
     OpenHostDetails(i64),
     CloseHostDetails,
@@ -513,10 +559,25 @@ impl Library {
             }
             Event::Select(scope) => {
                 self.workspace_page = WorkspacePage::Hosts;
+                let scope = self.scope.select(scope);
                 if self.scope != scope {
                     self.clear_host_selection();
                     self.scope = scope;
                 }
+            }
+            Event::ClearGroupFilter => {
+                self.scope = self
+                    .scope
+                    .tag()
+                    .map_or(Scope::All, |tag| Scope::Tag(tag.to_owned()));
+                self.clear_host_selection();
+            }
+            Event::ClearTagFilter => {
+                self.scope = self
+                    .scope
+                    .group()
+                    .map_or(Scope::All, |group| Scope::Group(group.clone()));
+                self.clear_host_selection();
             }
             Event::Search(query) => {
                 self.clear_host_selection();
@@ -646,24 +707,28 @@ impl Library {
             }
             Event::CloseHostDetails => self.set_details_open(false),
             Event::OpenCategoryManager(kind) => {
-                let group = match &self.scope {
-                    Scope::Group(group) if group.id.is_some() => Some(group.clone()),
+                let group = match self.scope.group() {
+                    Some(group) if group.id.is_some() => Some(group.clone()),
                     _ => self
                         .inventory
                         .group_tree()
                         .first()
                         .map(|(group, _)| (*group).clone()),
                 };
-                let tag = match &self.scope {
-                    Scope::Tag(tag) => Some(tag.clone()),
-                    _ => self.inventory.tags.first().cloned(),
-                };
+                let tag = self
+                    .scope
+                    .tag()
+                    .map(str::to_owned)
+                    .or_else(|| self.inventory.tags.first().cloned());
                 return self.show_popup(Dialog::CategoryManager(CategoryManager {
                     kind,
                     search: String::new(),
                     group,
                     tag_name: tag.clone().unwrap_or_default(),
                     tag,
+                    confirming_tag_delete: false,
+                    delete_error: None,
+                    group_color_error: None,
                 }));
             }
             Event::SetCategoryManagerTab(kind) => {
@@ -672,6 +737,8 @@ impl Library {
                 {
                     manager.kind = kind;
                     manager.search.clear();
+                    manager.confirming_tag_delete = false;
+                    manager.delete_error = None;
                 }
             }
             Event::SearchCategories(search) => {
@@ -682,12 +749,53 @@ impl Library {
             Event::ManageGroup(group) => {
                 if let Some(Dialog::CategoryManager(manager)) = &mut self.dialog {
                     manager.group = Some(group);
+                    manager.group_color_error = None;
                 }
             }
             Event::ManageTag(tag) => {
                 if let Some(Dialog::CategoryManager(manager)) = &mut self.dialog {
                     manager.tag_name = tag.clone();
                     manager.tag = Some(tag);
+                    manager.confirming_tag_delete = false;
+                    manager.delete_error = None;
+                }
+            }
+            Event::ConfirmTagDelete(confirming) => {
+                if let Some(Dialog::CategoryManager(manager)) = &mut self.dialog
+                    && manager.kind == Category::Tag
+                    && manager.tag.is_some()
+                {
+                    manager.confirming_tag_delete = confirming;
+                    manager.delete_error = None;
+                }
+            }
+            Event::DeleteManagedTag(tag) => {
+                let armed = matches!(&self.dialog, Some(Dialog::CategoryManager(manager))
+                    if manager.kind == Category::Tag && manager.confirming_tag_delete && manager.tag.as_ref() == Some(&tag));
+                if armed && let Some(store) = &self.store {
+                    match store.delete_tag(&tag) {
+                        Ok(()) => {
+                            if self.scope.tag() == Some(tag.as_str()) {
+                                self.scope = self
+                                    .scope
+                                    .group()
+                                    .map_or(Scope::All, |group| Scope::Group(group.clone()));
+                                self.clear_host_selection();
+                            }
+                            self.reload();
+                            if let Some(Dialog::CategoryManager(manager)) = &mut self.dialog {
+                                manager.tag = self.inventory.tags.first().cloned();
+                                manager.tag_name = manager.tag.clone().unwrap_or_default();
+                                manager.confirming_tag_delete = false;
+                                manager.delete_error = None;
+                            }
+                        }
+                        Err(_) => {
+                            if let Some(Dialog::CategoryManager(manager)) = &mut self.dialog {
+                                manager.delete_error = Some("无法删除标签，请重试。".into());
+                            }
+                        }
+                    }
                 }
             }
             Event::ViewGroupHosts(group) => {
@@ -735,15 +843,13 @@ impl Library {
                 }
                 _ => {}
             },
-            Event::GroupColor(color) => match &mut self.dialog {
-                Some(Dialog::Category(editor)) => editor.color = color,
-                Some(Dialog::CategoryManager(manager)) => {
-                    if let Some(group) = &mut manager.group {
-                        group.color = color;
-                    }
+            Event::GroupColor(color) => {
+                if let Some(Dialog::Category(editor)) = &mut self.dialog {
+                    editor.color = color;
+                } else {
+                    self.set_managed_group_color(color);
                 }
-                _ => {}
-            },
+            }
             Event::ToggleGroup(id) => {
                 if !self.collapsed.remove(&id) {
                     self.collapsed.insert(id);
@@ -1059,14 +1165,8 @@ impl Library {
                 Draft::edit(host)
             }
             None => {
-                let group = match &self.scope {
-                    Scope::Group(group) => group.clone(),
-                    _ => Group::ungrouped(),
-                };
-                let tag = match &self.scope {
-                    Scope::Tag(tag) => Some(tag.as_str()),
-                    _ => None,
-                };
+                let group = self.scope.group().cloned().unwrap_or_else(Group::ungrouped);
+                let tag = self.scope.tag();
                 Draft::new(group, tag)
             }
         };
@@ -1333,6 +1433,26 @@ impl Library {
         task
     }
 
+    fn set_managed_group_color(&mut self, color: u8) {
+        let Some(Dialog::CategoryManager(manager)) = &mut self.dialog else { return; };
+        if manager.kind != Category::Group {
+            return;
+        }
+        let Some(group) = manager.group.as_mut() else { return; };
+        let Some(id) = group.id else { return; };
+        if group.color == color {
+            return;
+        }
+        match self.store.as_ref().map(|store| store.set_group_color(id, color)) {
+            Some(Ok(true)) => {
+                group.color = color;
+                manager.group_color_error = None;
+                self.reload();
+            }
+            _ => manager.group_color_error = Some("无法保存分组颜色，请重试。".into()),
+        }
+    }
+
     fn save_category(&mut self) {
         let (Some(store), Some(Dialog::Category(editor))) = (&self.store, &mut self.dialog) else {
             return;
@@ -1377,7 +1497,7 @@ impl Library {
                     }
                 }
                 self.dialog = None;
-                self.scope = scope;
+                self.scope = self.scope.select(scope);
                 self.clear_host_selection();
                 self.search.clear();
                 self.reload();
@@ -1515,15 +1635,24 @@ impl Library {
         }))
     }
 
-    pub(crate) fn sftp_details(&self, id: i64) -> Option<(Endpoint, Vec<Endpoint>, Source, String)> {
+    pub(crate) fn sftp_details(
+        &self,
+        id: i64,
+    ) -> Option<(Endpoint, Vec<Endpoint>, Source, String)> {
         let host = self.host(id)?;
         let hops = resolve_hops(&self.inventory, Some(id), &host.endpoint, &host.jump_ids).ok()?;
-        let credential = host.credential_id.clone().map_or(Source::Prompt, Source::Saved);
+        let credential = host
+            .credential_id
+            .clone()
+            .map_or(Source::Prompt, Source::Saved);
         Some((host.endpoint.clone(), hops, credential, host.name.clone()))
     }
 
     pub(crate) fn note_hosts(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.inventory.hosts.iter().map(|host| (host.stable_id.as_str(), host.name.as_str()))
+        self.inventory
+            .hosts
+            .iter()
+            .map(|host| (host.stable_id.as_str(), host.name.as_str()))
     }
 
     pub(crate) fn file_hosts(&self) -> impl Iterator<Item = (i64, &str)> {
@@ -1533,8 +1662,8 @@ impl Library {
             .map(|host| (host.id, host.name.as_str()))
     }
 
-    pub(crate) fn view(&self) -> Element<'_, Message> {
-        self.page()
+    pub(crate) fn view(&self, status_elapsed: f32) -> Element<'_, Message> {
+        self.page(status_elapsed)
     }
 }
 
@@ -1825,9 +1954,34 @@ mod store_tests;
 mod tests {
     use super::{Auth, CredentialRecord, Draft, Source, commit_host_to, credentials};
     use super::{
-        Collection, ConnectionResult, CredentialEdit, CredentialKind, Dialog, Effect, Event, Field,
-        Group, Library, Message, Scope, Secret, Status, Store, WorkspacePage, commit_credential,
+        Category, Collection, ConnectionResult, CredentialEdit, CredentialKind, Dialog, Effect,
+        Event, Field, Group, Library, Message, Scope, Secret, Status, Store, WorkspacePage,
+        commit_credential,
     };
+
+    #[test]
+    fn choosing_group_color_updates_inventory_and_saves_only_color() -> rusqlite::Result<()> {
+        let store = Store::in_memory()?;
+        let root = store.create_group("Parent", None, 1)?;
+        let child = store.create_group("Child", root.id, 0)?;
+        let mut library = Library::with_store(Ok(store));
+        library.scope = Scope::Group(child.clone()).select(Scope::Tag("work".into()));
+        library.update(Message(Event::OpenCategoryManager(Category::Group)));
+        library.update(Message(Event::EditCategory("Unsaved name".into())));
+        library.update(Message(Event::GroupParent(None)));
+        library.update(Message(Event::GroupColor(6)));
+        let inventory = library.store.as_ref().unwrap().read()?;
+        let saved = inventory.groups.iter().find(|group| group.id == child.id).unwrap();
+        assert_eq!(saved.color, 6);
+        assert_eq!(saved.name, "Child");
+        assert_eq!(saved.parent_id, root.id);
+        assert_eq!(library.inventory.groups.iter().find(|g| g.id == child.id).unwrap().color, 6);
+        assert_eq!(library.scope.tag(), Some("work"));
+        let Dialog::CategoryManager(manager) = library.dialog.as_ref().unwrap() else { panic!("manager closed") };
+        assert_eq!(manager.group.as_ref().unwrap().color, 6);
+        assert!(manager.group_color_error.is_none());
+        Ok(())
+    }
 
     #[test]
     fn connection_test_stays_in_the_editor_and_ignores_a_cancelled_attempt() -> rusqlite::Result<()>
@@ -1940,6 +2094,7 @@ mod tests {
         assert_eq!(library.workspace_page, WorkspacePage::Hosts);
 
         for scope in [Scope::Group(Group::ungrouped()), Scope::Tag("测试".into())] {
+            library.update(Message(Event::ClearFilters));
             library.update(Message(Event::Select(scope.clone())));
             library.update(Message(Event::ShowCredentials));
             assert_eq!(library.scope, scope);
@@ -1947,6 +2102,68 @@ mod tests {
             library.update(Message(Event::Select(scope)));
             assert_eq!(library.workspace_page, WorkspacePage::Hosts);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn combines_parent_group_and_tag_and_only_deletes_the_confirmed_tag() -> rusqlite::Result<()> {
+        let mut store = Store::in_memory()?;
+        let group = store.create_group("工作", None, 0)?;
+        let child = store.create_group("子组", group.id, 0)?;
+        let other = store.create_group("其他", None, 0)?;
+        for (where_, tagged, address) in [
+            (child.clone(), true, "127.0.0.1"),
+            (other, true, "127.0.0.2"),
+            (child, false, "127.0.0.3"),
+        ] {
+            let mut draft = Draft::new(where_, tagged.then_some("生产"));
+            draft.tags.push("保留".into());
+            draft.address = address.into();
+            store.save(
+                draft.storage_update(),
+                &draft.endpoint().unwrap(),
+                None,
+                None,
+            )?;
+        }
+        let mut library = Library::with_store(Ok(store));
+        let group_action = Event::Select(Scope::Group(group.clone()));
+        let tag_action = Event::Select(Scope::Tag("生产".into()));
+        library.update(Message(group_action.clone()));
+        library.update(Message(tag_action.clone()));
+        assert_eq!(
+            library
+                .inventory
+                .hosts
+                .iter()
+                .filter(|host| library.scope.matches(&library.inventory, host))
+                .count(),
+            1
+        );
+        library.update(Message(Event::ClearGroupFilter));
+        assert_eq!(library.scope, Scope::Tag("生产".into()));
+        library.update(Message(group_action));
+        assert_eq!(library.scope, Scope::GroupTag(group.clone(), "生产".into()));
+
+        library.update(Message(Event::OpenCategoryManager(Category::Tag)));
+        library.update(Message(Event::ConfirmTagDelete(true)));
+        library.update(Message(Event::ConfirmTagDelete(false)));
+        library.update(Message(Event::DeleteManagedTag("生产".into())));
+        assert!(library.inventory.tags.contains(&"生产".into()));
+        library.update(Message(Event::ConfirmTagDelete(true)));
+        library.update(Message(Event::DeleteManagedTag("保留".into())));
+        assert!(library.inventory.tags.contains(&"保留".into()));
+        library.update(Message(Event::DeleteManagedTag("生产".into())));
+        assert_eq!(library.scope, Scope::Group(group));
+        assert_eq!(library.inventory.hosts.len(), 3);
+        assert_eq!(library.inventory.tags, ["保留"]);
+        assert!(
+            library
+                .inventory
+                .hosts
+                .iter()
+                .all(|host| host.tags == ["保留"])
+        );
         Ok(())
     }
 

@@ -7,22 +7,22 @@ use std::{
     time::{Duration, Instant},
 };
 
-use hmac::{Hmac, Mac};
+use hmac::Mac;
 use opaque_ke::{
     ClientRegistration, ClientRegistrationFinishParameters, CredentialFinalization,
     CredentialRequest, ServerLogin, ServerLoginParameters, ServerRegistration, ServerSetup,
     argon2::Argon2, ciphersuite::CipherSuite,
 };
 use rand::{RngCore, rngs::OsRng};
-use sha2::{Sha256, Sha512};
+use sha2::Sha512;
 use zeroize::Zeroizing;
 
-use super::{ApiError, B64, Challenge, Engine as _, Finish, Start, Startup, Verified};
+use super::{ApiError, B64, Challenge, Engine as _, Finish, Start, Startup, Verified, wire};
 
 pub(super) const CREDENTIAL_ID: &[u8] = b"oshell-cloud-sync-v1";
 const MAX_IPS: usize = 4096;
 const MAX_CHALLENGES: usize = 4096;
-const TOKEN_DOMAIN: &[u8] = b"oshell-cloud-sync-bearer-v1\0";
+const MAX_SESSIONS: usize = 4096;
 
 pub(super) struct Suite;
 impl CipherSuite for Suite {
@@ -37,7 +37,7 @@ pub(super) struct Policy {
     pub attempts: usize,
     pub ban: Duration,
     pub proof_ttl: Duration,
-    pub token_ttl: Duration,
+    pub session_ttl: Duration,
 }
 
 #[derive(Default)]
@@ -82,12 +82,25 @@ struct Pending {
     login: ServerLogin<Suite>,
 }
 
+struct Session {
+    ip: IpAddr,
+    expiration: Instant,
+    key: Zeroizing<[u8; 64]>,
+    last_sequence: u64,
+}
+
+pub(super) struct RequestProof {
+    pub id: [u8; 16],
+    pub sequence: u64,
+    pub operation: u8,
+    pub proof: [u8; 32],
+}
+
 pub(super) struct Auth {
     policy: Policy,
     setup: ServerSetup<Suite>,
     registration: Zeroizing<Vec<u8>>,
-    token_key: Zeroizing<[u8; 32]>,
-    epoch: Instant,
+    sessions: HashMap<[u8; 16], Session>,
     last_cleanup: Instant,
     ips: HashMap<IpAddr, AttemptWindow>,
     pending: HashMap<[u8; 16], Pending>,
@@ -103,17 +116,12 @@ impl Auth {
         );
         ServerRegistration::<Suite>::deserialize(&registration)
             .map_err(|_| "Invalid OPAQUE registration")?;
-        let mut token_key = Zeroizing::new([0; 32]);
-        OsRng
-            .try_fill_bytes(token_key.as_mut())
-            .map_err(|_| "Operating system randomness unavailable")?;
         let now = Instant::now();
         Ok(Self {
             policy,
             setup,
             registration,
-            token_key,
-            epoch: now,
+            sessions: HashMap::new(),
             last_cleanup: now,
             ips: HashMap::new(),
             pending: HashMap::new(),
@@ -123,6 +131,7 @@ impl Auth {
     fn cleanup(&mut self, now: Instant) {
         if now.duration_since(self.last_cleanup) >= Duration::from_secs(1) {
             self.pending.retain(|_, pending| pending.expiration > now);
+            self.sessions.retain(|_, session| session.expiration > now);
             self.ips.retain(|_, attempts| {
                 attempts.prune(now, self.policy.window);
                 attempts.banned_until.is_some() || !attempts.attempts.is_empty()
@@ -158,7 +167,7 @@ impl Auth {
         let now = Instant::now();
         let id = loop {
             let id = Self::id()?;
-            if !self.pending.contains_key(&id) {
+            if !self.pending.contains_key(&id) && !self.sessions.contains_key(&id) {
                 break id;
             }
         };
@@ -221,17 +230,37 @@ impl Auth {
             let request = B64.decode(request).map_err(|_| ApiError::AuthFailed)?;
             let finalization =
                 CredentialFinalization::deserialize(&request).map_err(|_| ApiError::AuthFailed)?;
-            pending
+            let verified = pending
                 .login
                 .finish(finalization, ServerLoginParameters::default())
                 .map_err(|_| ApiError::AuthFailed)?;
+            let session_key = Zeroizing::new(verified.session_key);
             if let Some(window) = self.ips.get_mut(&ip) {
                 window.attempts.retain(|(_, reserved)| reserved != &id);
                 if window.attempts.is_empty() {
                     self.ips.remove(&ip);
                 }
             }
-            return self.issue(ip, now).map(|token| Verified { token });
+            if self.sessions.len() >= MAX_SESSIONS {
+                return Err(ApiError::Busy);
+            }
+            let mut key = Zeroizing::new([0; 64]);
+            key.copy_from_slice(session_key.as_slice());
+            let proof = B64.encode(
+                wire::mac(key.as_ref(), &id, 0, wire::CONFIRM, 200, b"")
+                    .finalize()
+                    .into_bytes(),
+            );
+            self.sessions.insert(
+                id,
+                Session {
+                    ip,
+                    expiration: now + self.policy.session_ttl,
+                    key,
+                    last_sequence: 0,
+                },
+            );
+            return Ok(Verified { proof });
         }
         // An unknown, expired, or unbound challenge has no reservation on this
         // connection; count it independently without consuming another IP's proof.
@@ -239,51 +268,36 @@ impl Auth {
         Err(ApiError::AuthFailed)
     }
 
-    fn token_mac(&self, ip: IpAddr, payload: &[u8]) -> Hmac<Sha256> {
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(self.token_key.as_ref())
-            .expect("fixed length HMAC key");
-        mac.update(TOKEN_DOMAIN);
-        match ip {
-            IpAddr::V4(ip) => {
-                mac.update(&[4]);
-                mac.update(&ip.octets());
-            }
-            IpAddr::V6(ip) => {
-                mac.update(&[6]);
-                mac.update(&ip.octets());
-            }
-        }
-        mac.update(payload);
-        mac
-    }
-
-    fn issue(&self, ip: IpAddr, now: Instant) -> Result<String, ApiError> {
-        let expiration = now.duration_since(self.epoch).as_secs() + self.policy.token_ttl.as_secs();
-        let mut bytes = [0; 56];
-        bytes[..8].copy_from_slice(&expiration.to_be_bytes());
-        bytes[8..24].copy_from_slice(&Self::id()?);
-        let tag = self.token_mac(ip, &bytes[..24]).finalize().into_bytes();
-        bytes[24..].copy_from_slice(&tag);
-        Ok(B64.encode(bytes))
-    }
-
-    pub(super) fn verify(&self, ip: IpAddr, token: &str) -> Result<(), ApiError> {
+    pub(super) fn verify(
+        &mut self,
+        ip: IpAddr,
+        auth: &RequestProof,
+        body: &[u8],
+    ) -> Result<Zeroizing<[u8; 64]>, ApiError> {
+        let now = Instant::now();
+        self.cleanup(now);
         if let Some(attempts) = self.ips.get(&ip) {
-            attempts.check(Instant::now())?;
+            attempts.check(now)?;
         }
-        if token.len() != 75 {
+        let session = self
+            .sessions
+            .get_mut(&auth.id)
+            .ok_or(ApiError::AuthFailed)?;
+        if session.ip != ip || session.expiration <= now || auth.sequence <= session.last_sequence {
             return Err(ApiError::AuthFailed);
         }
-        let raw = B64.decode(token).map_err(|_| ApiError::AuthFailed)?;
-        let bytes = <[u8; 56]>::try_from(raw).map_err(|_| ApiError::AuthFailed)?;
-        self.token_mac(ip, &bytes[..24])
-            .verify_slice(&bytes[24..])
-            .map_err(|_| ApiError::AuthFailed)?;
-        let expiry = u64::from_be_bytes(bytes[..8].try_into().map_err(|_| ApiError::AuthFailed)?);
-        if self.epoch.elapsed().as_secs() >= expiry {
-            return Err(ApiError::AuthFailed);
-        }
-        Ok(())
+        wire::mac(
+            session.key.as_ref(),
+            &auth.id,
+            auth.sequence,
+            auth.operation,
+            0,
+            body,
+        )
+        .verify_slice(&auth.proof)
+        .map_err(|_| ApiError::AuthFailed)?;
+        session.last_sequence = auth.sequence;
+        Ok(session.key.clone())
     }
 }
 

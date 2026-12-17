@@ -14,6 +14,6 @@ pub use alacritty_terminal::selection::SelectionType;
 pub use alacritty_terminal::term::TermMode;
 pub use backend::Command as BackendCommand;
 pub use backend::{LinkAction, MouseButton};
-pub use terminal::{Command, Event, Terminal};
+pub use terminal::{Command, Event, Highlight, HighlightMatch, Highlighter, Terminal};
 pub use theme::{ColorPalette, Theme};
 pub use view::{KeyChord, ShortcutKey, TerminalShortcuts, TerminalView};

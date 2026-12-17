@@ -3,6 +3,7 @@ use crate::shortcuts::{Action as ShortcutAction, Bindings as ShortcutBindings};
 use crate::style::{self as style, control::button};
 mod appearance;
 mod background;
+mod highlights;
 pub(crate) use background::{Edit as BackgroundEdit, Raster as BackgroundRaster};
 
 pub(crate) use appearance::Edit as AppearanceEdit;
@@ -74,7 +75,7 @@ impl Section {
 }
 
 const BASIC_GROUPS: &[(&str, &[&str])] = &[
-    ("终端", &["多行粘贴"]),
+    ("终端", &["多行粘贴", "高亮设置"]),
     ("主题与语言", &["应用主题", "界面强调色", "界面语言"]),
     ("启动与功能入口", &["开机启动", "直接退出", "GPU 硬件加速"]),
     (
@@ -104,6 +105,7 @@ pub(crate) enum Message {
     Background(BackgroundEdit),
     Sync(sync::Message),
     MultilinePaste(MultilinePaste),
+    Highlight(highlights::Message),
     Startup(Startup),
     CloseBehavior(CloseBehavior),
     ConfigPath(String),
@@ -122,6 +124,7 @@ pub(crate) struct Settings {
     entry: Option<&'static str>,
     appearance: Preferences,
     background: background::Background,
+    highlights: highlights::Editor,
     sync: sync::Settings,
     startup: Result<Startup, String>,
     config_path: String,
@@ -143,6 +146,7 @@ impl Default for Settings {
             entry: None,
             appearance: Preferences::default(),
             background: background::Background::default(),
+            highlights: highlights::Editor::default(),
             sync: sync::Settings::default(),
             startup: autostart::get().map_err(|error| error.to_string()),
             config_path: String::new(),
@@ -158,6 +162,10 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub(crate) fn take_highlight_plan(&mut self) -> Option<super::terminal_highlights::Plan> {
+        self.highlights.take_applied()
+    }
+
     pub(crate) fn shortcuts(&self) -> &ShortcutBindings {
         &self.shortcuts
     }
@@ -204,6 +212,9 @@ impl Settings {
             self.config_pending = false;
             self.config_notice.clear();
             self.background.abandon_draft();
+            if self.entry == Some("高亮设置") && !matches!(message, Message::Open("高亮设置")) {
+                self.highlights.discard();
+            }
         }
         match message {
             Message::Section(section) => {
@@ -229,6 +240,7 @@ impl Settings {
                     self.startup = autostart::get().map_err(|error| error.to_string());
                 }
             }
+            Message::Highlight(message) => self.highlights.update(message),
             Message::Back => {
                 self.entry = None;
                 self.sync.discard_input();
@@ -452,6 +464,7 @@ impl Settings {
     }
 
     pub(crate) fn leave(&mut self) {
+        if self.entry == Some("高亮设置") { self.highlights.discard(); self.entry = None; }
         self.sync.discard_input();
         self.config_pending = false;
     }
@@ -577,6 +590,10 @@ impl Settings {
     }
 
     fn workspace(&self, paste: MultilinePaste) -> Element<'_, Message> {
+        if self.entry == Some("高亮设置") {
+            return container(self.highlights.view()).padding(8).width(Fill).height(Fill).into();
+        }
+
         let query = self.search.trim().to_lowercase();
         let title = if !query.is_empty() {
             "搜索设置".to_owned()
@@ -833,7 +850,7 @@ mod tests {
     fn finds_category_aliases_and_nested_settings() {
         assert_eq!(
             matched_entries("终端").collect::<Vec<_>>(),
-            vec![("终端", "多行粘贴")]
+            vec![("终端", "多行粘贴"), ("终端", "高亮设置")]
         );
         assert!(Section::Sync.matches("同步"));
         assert!(matched_entries("gpu").any(|(_, name)| name == "GPU 硬件加速"));
