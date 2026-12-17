@@ -4,6 +4,7 @@ mod business;
 mod config;
 mod desktop;
 mod style;
+mod shortcuts;
 mod system;
 
 fn main() -> iced::Result {

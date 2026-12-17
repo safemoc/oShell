@@ -221,8 +221,8 @@ impl Settings {
             .align_y(Center)
             .spacing(8),
             caption("不用账号或设备绑定。服务器地址可以保存；口令短语不会落盘。"),
-            heading("HTTPS 服务器地址").size(style::type_size(style::Type::Body)),
-            ui_input("https://sync.example.com", &self.endpoint)
+            heading("服务器地址（HTTP / HTTPS）").size(style::type_size(style::Type::Body)),
+            ui_input("http://192.168.1.10:9797", &self.endpoint)
                 .padding([8, 10])
                 .style(style::input)
                 .on_input(Message::EditEndpoint),
@@ -255,7 +255,11 @@ impl Settings {
                     .on_press_maybe(ready.then_some(Message::Prepare(false))),
             ].spacing(8),
             caption("只同步主机、分组、标签和跳板关系。不包含凭据、私钥路径、主机备注或笔记。恢复只新增，不覆盖本机已有主机。"),
-            caption("需要可信 HTTPS 证书。验证连接不会改动当前电脑或服务器里的同步数据。")
+            if protocol::endpoint(&self.endpoint).is_ok_and(|url| url.scheme() == "http") {
+                caption("HTTP 不隐藏请求元数据，也无法防止连接被阻断。建议使用 HTTPS；HTTP 请走可信内网、VPN 或 SSH 隧道。").style(RED.text_style())
+            } else {
+                caption("HTTPS 需要可信证书。验证连接不会改动本机或服务器的同步数据。")
+            }
                 .size(style::type_size(style::Type::Small)),
         ]
         .spacing(10)

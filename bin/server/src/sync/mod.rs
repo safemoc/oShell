@@ -1,5 +1,10 @@
 mod auth;
 mod store;
+mod wire {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../sync_wire.rs"));
+}
+use axum::body::{Bytes, to_bytes};
+use hmac::Mac;
 
 use std::{
     env,
@@ -35,11 +40,11 @@ type Startup<T> = Result<T, &'static str>;
 
 impl Config {
     fn from_env() -> Startup<Self> {
-        let addr: SocketAddr = value("OSHELL_SYNC_BIND", "127.0.0.1:8787")
-            .parse()
-            .map_err(|_| "OSHELL_SYNC_BIND must be a loopback IP and port")?;
-        if !addr.ip().is_loopback() {
-            return Err("HTTP listener must bind to loopback; use a local HTTPS reverse proxy");
+        let addr = value("OSHELL_SYNC_BIND", "127.0.0.1:9797")
+            .parse::<SocketAddr>()
+            .map_err(|_| "OSHELL_SYNC_BIND must be an IP and port")?;
+        if addr.port() == 0 {
+            return Err("OSHELL_SYNC_BIND requires a port from 1 to 65535");
         }
         let trusted_proxy = env::var_os("OSHELL_SYNC_TRUST_PROXY")
             .map(|addr| {
@@ -66,7 +71,12 @@ impl Config {
                 attempts: number("OSHELL_SYNC_ATTEMPT_LIMIT", 10, 1, 100)? as usize,
                 ban: Duration::from_secs(number("OSHELL_SYNC_IP_BAN_SECS", 1800, 1, 86400)?),
                 proof_ttl: Duration::from_secs(number("OSHELL_SYNC_PROOF_TTL_SECS", 60, 5, 300)?),
-                token_ttl: Duration::from_secs(number("OSHELL_SYNC_TOKEN_TTL_SECS", 60, 5, 300)?),
+                session_ttl: Duration::from_secs(number(
+                    "OSHELL_SYNC_SESSION_TTL_SECS",
+                    60,
+                    5,
+                    300,
+                )?),
             },
         })
     }
@@ -110,6 +120,11 @@ pub async fn run() -> Startup<()> {
     let socket = tokio::net::TcpListener::bind(config.addr)
         .await
         .map_err(|_| "Could not bind sync listener")?;
+    if !config.addr.ip().is_loopback() {
+        eprintln!(
+            "Warning: HTTP exposes traffic metadata and permits disruption. Prefer HTTPS or a trusted VPN."
+        );
+    }
     eprintln!("oShell Sync listening on {}", config.addr);
     axum::serve(
         socket,
@@ -127,18 +142,18 @@ pub use auth::provision;
 fn router(app: App) -> Router {
     Router::new()
         .route(
-            "/v1/auth/start",
+            &format!("/{}", wire::START),
             post(start).layer(DefaultBodyLimit::max(2048)),
         )
         .route(
-            "/v1/auth/finish",
+            &format!("/{}", wire::FINISH),
             post(finish).layer(DefaultBodyLimit::max(2048)),
         )
         .route(
-            "/v1/snapshot",
+            &format!("/{}", wire::SNAPSHOT),
             get(read_snapshot)
                 .put(write_snapshot)
-                .layer(DefaultBodyLimit::max(MAX_CIPHERTEXT.div_ceil(3) * 4 + 256)),
+                .layer(DefaultBodyLimit::max(wire::MAX_JSON)),
         )
         .layer(axum::middleware::map_response(
             |mut response: Response| async {
@@ -229,7 +244,7 @@ struct Finish {
 
 #[derive(Serialize)]
 struct Verified {
-    token: String,
+    proof: String,
 }
 
 fn origin(app: &App, peer: SocketAddr, headers: &HeaderMap) -> Result<IpAddr, ApiError> {
@@ -275,17 +290,70 @@ async fn finish(
         .map(Json)
 }
 
-fn verify(app: &App, peer: SocketAddr, headers: &HeaderMap) -> Result<(), ApiError> {
+fn verify(
+    app: &App,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    operation: u8,
+    body: &[u8],
+) -> Result<(auth::RequestProof, zeroize::Zeroizing<[u8; 64]>), ApiError> {
     let ip = origin(app, peer, headers)?;
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
+    let field = |name| {
+        let mut values = headers.get_all(name).iter();
+        let result = values.next()?.to_str().ok()?;
+        values.next().is_none().then_some(result)
+    };
+    let fixed = |name, len| {
+        field(name)
+            .filter(|v| v.len() == len)
+            .and_then(|v| B64.decode(v).ok())
+            .ok_or(ApiError::AuthFailed)
+    };
+    let sequence = field(wire::SEQUENCE)
+        .and_then(|v| v.parse::<u64>().ok())
         .ok_or(ApiError::AuthFailed)?;
-    app.auth
+    let proof = auth::RequestProof {
+        id: fixed(wire::SESSION, 22)?
+            .try_into()
+            .map_err(|_| ApiError::AuthFailed)?,
+        sequence,
+        operation,
+        proof: fixed(wire::PROOF, 43)?
+            .try_into()
+            .map_err(|_| ApiError::AuthFailed)?,
+    };
+    let key = app
+        .auth
         .lock()
         .map_err(|_| ApiError::Busy)?
-        .verify(ip, token)
+        .verify(ip, &proof, body)?;
+    Ok((proof, key))
+}
+
+async fn signed(
+    proof: auth::RequestProof,
+    key: zeroize::Zeroizing<[u8; 64]>,
+    response: Response,
+) -> Result<Response, ApiError> {
+    let (mut parts, body) = response.into_parts();
+    let bytes = to_bytes(body, wire::MAX_JSON)
+        .await
+        .map_err(|_| ApiError::Internal)?;
+    let tag = wire::mac(
+        key.as_ref(),
+        &proof.id,
+        proof.sequence,
+        proof.operation,
+        parts.status.as_u16(),
+        &bytes,
+    )
+    .finalize()
+    .into_bytes();
+    parts.headers.insert(
+        wire::PROOF,
+        HeaderValue::from_str(&B64.encode(tag)).map_err(|_| ApiError::Internal)?,
+    );
+    Ok(Response::from_parts(parts, axum::body::Body::from(bytes)))
 }
 
 #[derive(Serialize)]
@@ -309,30 +377,48 @@ struct Revision {
 async fn read_snapshot(
     State(app): State<App>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-) -> Api<Snapshot> {
-    verify(&app, peer, &headers)?;
-    tokio::task::spawn_blocking(move || app.store.lock().map_err(|_| ApiError::Internal)?.read())
-        .await
-        .map_err(|_| ApiError::Internal)?
-        .map(Json)
+    request: Request,
+) -> Result<Response, ApiError> {
+    let (headers, body) = raw(&app, request).await?;
+    if !body.is_empty() {
+        return Err(ApiError::BadRequest);
+    }
+    let (proof, key) = verify(&app, peer, &headers, wire::READ, &body)?;
+    let result = tokio::task::spawn_blocking(move || {
+        app.store.lock().map_err(|_| ApiError::Internal)?.read()
+    })
+    .await
+    .map_err(|_| ApiError::Internal)
+    .and_then(|result| result)
+    .map(Json);
+    signed(proof, key, result.into_response()).await
+}
+
+async fn raw(app: &App, request: Request) -> Result<(HeaderMap, Bytes), ApiError> {
+    let headers = request.headers().clone();
+    let body = Bytes::from_request(request, app).await.map_err(|error| {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError::TooLarge
+        } else {
+            ApiError::BadRequest
+        }
+    })?;
+    Ok((headers, body))
 }
 
 async fn write_snapshot(
     State(app): State<App>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     request: Request,
-) -> Api<Revision> {
-    verify(&app, peer, request.headers())?;
-    let Json(upload) = Json::<Upload>::from_request(request, &app)
-        .await
-        .map_err(|error| {
-            if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
-                ApiError::TooLarge
-            } else {
-                ApiError::BadRequest
-            }
-        })?;
+) -> Result<Response, ApiError> {
+    let (headers, body) = raw(&app, request).await?;
+    let (proof, key) = verify(&app, peer, &headers, wire::WRITE, &body)?;
+    let result = store_snapshot(app, &body).await;
+    signed(proof, key, result.into_response()).await
+}
+
+async fn store_snapshot(app: App, body: &[u8]) -> Api<Revision> {
+    let upload: Upload = serde_json::from_slice(body).map_err(|_| ApiError::BadRequest)?;
     if upload.ciphertext.len() > MAX_CIPHERTEXT.div_ceil(3) * 4 {
         return Err(ApiError::TooLarge);
     }

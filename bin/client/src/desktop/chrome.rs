@@ -11,8 +11,8 @@ use crate::config;
 use super::{
     APP_NAME, Message, Page,
     style::{
-        ACCENT, ACCENT_SURFACE, BORDER, CANVAS, CLOSE_HOVER, FIELD, GOLD, Icon, MUTED, RED, SIDEBAR,
-        SUCCESS, caption, card, heading, icon, is_light, quiet, surface,
+        ACCENT, ACCENT_SURFACE, BORDER, CANVAS, CLOSE_HOVER, FIELD, GOLD, Icon, MUTED, SIDEBAR,
+        caption, card, heading, icon, is_light, quiet, status_dot::Light, surface,
     },
 };
 
@@ -87,7 +87,7 @@ const TITLEBAR_HORIZONTAL_PADDING: f32 = 6.0;
 const TITLEBAR_LOGO_SIZE: u32 = 26;
 const TITLEBAR_HEIGHT: f32 = 35.0;
 
-pub(super) fn titlebar(page: Page) -> Element<'static, Message> {
+pub(super) fn titlebar(page: Page, shortcut: &str) -> Element<'static, Message> {
     static LOGO: std::sync::LazyLock<image::Handle> = std::sync::LazyLock::new(|| {
         image::Handle::from_bytes(include_bytes!("../../assets/icons/64.png").as_slice())
     });
@@ -111,21 +111,21 @@ pub(super) fn titlebar(page: Page) -> Element<'static, Message> {
         Page::Ai => "搜索会话",
         _ => "搜索主机",
     };
-    let search = button(
-        row![
-            icon(Icon::Search, MUTED, 15),
-            caption(search_label).width(Fill),
-            container(caption(search_shortcut()))
-                .padding([1, 5])
+    let mut search_content = row![
+        icon(Icon::Search, MUTED, 15),
+        caption(search_label).width(Fill),
+    ];
+    if page.terminal().is_none() {
+        search_content = search_content.push(
+            container(caption(shortcut.to_owned())).padding([1, 5])
                 .style(|theme| surface(theme, SIDEBAR, 4)),
-        ]
-        .align_y(iced::Center)
-        .spacing(8),
-    )
-    .padding([4, 8])
-    .width(308)
-    .style(quiet)
-    .on_press(Message::FocusSearch);
+        );
+    }
+    let search = button(search_content.align_y(iced::Center).spacing(8))
+        .padding([4, 8])
+        .width(308)
+        .style(quiet)
+        .on_press(Message::FocusSearch);
     container(
         row![
             drag_region(brand.into()),
@@ -209,6 +209,7 @@ pub(super) fn navigation(
     expanded: bool,
     progress: f32,
     sessions: usize,
+    shortcut: &str,
 ) -> Element<'static, Message> {
     let spacing = 3.0 + progress;
     let header_left = 4.0;
@@ -274,7 +275,7 @@ pub(super) fn navigation(
     .width(button_width)
     .align_x(iced::Center);
     let quick_open = if progress == 1.0 {
-        quick_open()
+        quick_open((page.terminal().is_none()).then_some(shortcut))
     } else {
         let font = config::typography();
         let quick_open_height = (font.size * font.line_height).max(16.0) + 16.0;
@@ -307,21 +308,14 @@ pub(super) fn navigation(
         .into()
 }
 
-fn search_shortcut() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "⌘ K"
-    } else {
-        "Ctrl K"
-    }
-}
 
-fn quick_open() -> Element<'static, Message> {
+fn quick_open(shortcut: Option<&str>) -> Element<'static, Message> {
     container(
         button(
             row![
                 icon(Icon::Search, MUTED, 16),
                 caption("快速打开").width(Fill),
-                caption(search_shortcut()),
+                caption(shortcut.unwrap_or_default().to_owned()),
             ]
             .align_y(iced::Center)
             .spacing(8),
@@ -403,16 +397,6 @@ fn navigation_button(
     .into()
 }
 
-fn status_dot_opacity((total, online): (usize, usize), elapsed: f32) -> f32 {
-    let period = match (total, online) {
-        (0, _) => return 1.0,
-        (_, 0) => 1.2,
-        _ => 2.8,
-    };
-    let wave = (std::f32::consts::TAU * (elapsed % period) / period).cos();
-    0.76 + 0.24 * wave
-}
-
 pub(super) fn footer(
     hosts: (usize, usize),
     sessions: usize,
@@ -420,27 +404,9 @@ pub(super) fn footer(
     elapsed: f32,
 ) -> Element<'static, Message> {
     let (total, online) = hosts;
-    let status = match (total, online) {
-        (0, _) => MUTED,
-        (_, 0) => RED,
-        _ => SUCCESS,
-    };
     container(
         row![
-            container(Space::new())
-                .width(6)
-                .height(6)
-                .style(move |theme| {
-                    let tint = status.resolve(theme);
-                    surface(
-                        theme,
-                        iced::Color {
-                            a: tint.a * status_dot_opacity(hosts, elapsed),
-                            ..tint
-                        },
-                        4,
-                    )
-                }),
+            Light::aggregate(total, online).dot(elapsed),
             caption(format!("{total} 台主机 · {online} 台在线")),
             container(Space::new())
                 .width(1)
@@ -551,21 +517,4 @@ fn edge(
         .interaction(cursor)
         .on_press(Message::Window(WindowAction::Resize(direction)))
         .into()
-}
-
-#[cfg(test)]
-mod status_dot_tests {
-    use super::status_dot_opacity;
-
-    #[test]
-    fn red_breathes_faster_green_stays_visible_and_gray_is_static() {
-        let red = |time| status_dot_opacity((1, 0), time);
-        let green = |time| status_dot_opacity((1, 1), time);
-        let gray = |time| status_dot_opacity((0, 0), time);
-        assert!(red(0.6) < green(0.6));
-        assert!((red(1.2) - 1.0).abs() < 0.001);
-        assert!((green(1.4) - 0.52).abs() < 0.001);
-        assert!((green(2.8) - 1.0).abs() < 0.001);
-        assert_eq!(gray(0.0), gray(1.4));
-    }
 }

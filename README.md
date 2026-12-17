@@ -110,8 +110,8 @@ cargo build --release --locked -p oshell-server
 srv="$HOME/.local/share/oShell-server"
 install -d -m 700 "$srv"
 install -m 755 target/release/oshell-server "$srv/oshell-server"
-"$srv/oshell-server" provision "$srv/sync.env" &&
-  printf '\nOSHELL_SYNC_TRUST_PROXY=127.0.0.1\n' >> "$srv/sync.env"
+"$srv/oshell-server" provision "$srv/sync.env"
+mkdir -p "$HOME/.config/systemd/user"
 ```
 
 `provision` 会请你输入两次自己选择的口令短语；至少 6 个字符，建议用更长的口令短语。它生成用于验证的配置，不写入口令原文，也不会覆盖已有文件。请私下保管配置和口令，别把 `sync.env` 提交到 Git。
@@ -140,14 +140,35 @@ systemctl --user status oshell-sync
 
 如果希望退出登录后仍继续运行，可请服务器管理员为运行账号启用 linger（`loginctl enable-linger 用户名`）。
 
-服务器默认只在本机监听 `127.0.0.1:8787`，SQLite 快照文件放在上述工作目录。要让其他电脑连接，请在同一台服务器用 Nginx 或同等工具配置带可信证书的 HTTPS 反向代理，**不要把 8787 直接暴露出去**。例如在专用域名的 Nginx HTTPS 配置中加入：
+默认监听 `127.0.0.1:9797`，快照保存在上述工作目录。升级时只替换可执行文件，保留 `sync.env` 和 SQLite 数据库，无需重新运行 `provision`。已有反向代理若仍使用旧端口，可在 `sync.env` 显式指定 `OSHELL_SYNC_BIND=127.0.0.1:8787`，或同步修改代理端口。
+
+### HTTP 直连
+
+在 `~/.local/share/oShell-server/sync.env` 中保留原来的两项 `OSHELL_SYNC_OPAQUE_*`，删除旧的 `OSHELL_SYNC_TRUST_PROXY`，设置一次监听地址。例如将下面的 IP 替换成服务器内网或 VPN 网卡的实际地址。
+
+```ini
+OSHELL_SYNC_BIND=192.168.1.10:9797
+```
+
+若需要监听所有 IPv4 网卡，可使用 `OSHELL_SYNC_BIND=0.0.0.0:9797`。请先用安全组和防火墙限制访问来源。快照在客户端加密，上传和下载均经过会话验证。HTTP 仍会暴露连接元数据、可能被阻断，请仅在可信内网、VPN 或 SSH 隧道中使用，避免公网明文直连。请使用同一份代码构建桌面端和同步服务端。
+
+```sh
+systemctl --user restart oshell-sync
+systemctl --user status oshell-sync --no-pager
+```
+
+桌面端打开 **设置 → 云同步**，填写 `http://192.168.1.10:9797`（换成客户端能访问的服务器 IP，不要填 `0.0.0.0`），输入短语并点击 **验证连接**。服务端没有管理页面。
+
+### 可选的 HTTPS 反向代理
+
+保留默认的本机监听，在 `sync.env` 增加 `OSHELL_SYNC_TRUST_PROXY=127.0.0.1` 并重启服务。在同机 Nginx 的 HTTPS 站点中配置以下路由。
 
 ```nginx
 location / {
     client_max_body_size 6m;
-    proxy_pass http://127.0.0.1:8787;
+    proxy_pass http://127.0.0.1:9797;
     proxy_set_header X-OShell-Client-IP $remote_addr;
 }
 ```
 
-代理应覆盖这个客户端 IP 请求头，而不是沿用访客传来的值。服务端没有管理页面。配置好 HTTPS 后，在桌面端打开 **设置 → 云同步**，填入例如 `https://sync.example.com`，输入刚才设的短语，点**验证连接**。客户端不会保存短语，也不会因验证而覆盖本地数据。
+代理应覆盖这个客户端 IP 请求头，而不是沿用访客传来的值。配置好 HTTPS 后，在桌面端打开 **设置 → 云同步**，填入例如 `https://sync.example.com`，输入刚才设的短语，点**验证连接**。客户端不会保存短语，也不会因验证而覆盖本地数据。

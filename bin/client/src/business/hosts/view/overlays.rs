@@ -8,7 +8,7 @@ use iced::{
 
 use super::{
     GROUP_COLORS, GroupChoice, PAGE_INSET, View, control_icon, divider, dot, field, group_color,
-    icon_button, labeled, panel, panel_scroll, selection_checkbox, status_color,
+    icon_button, labeled, panel, panel_scroll, selection_checkbox, status_light,
 };
 use crate::{
     business::hosts::{
@@ -118,12 +118,12 @@ impl Library {
             manager
                 .group
                 .as_ref()
-                .map(|group| self.managed_group(group))
+                .map(|group| self.managed_group(group, manager.group_color_error.as_deref()))
         } else {
             manager
                 .tag
                 .as_ref()
-                .map(|tag| self.managed_tag(tag, &manager.tag_name))
+                .map(|tag| self.managed_tag(tag, manager))
         };
         let details = details.unwrap_or_else(|| {
             container(caption(if groups {
@@ -181,7 +181,7 @@ impl Library {
         )
     }
 
-    fn managed_group<'a>(&'a self, draft: &'a Group) -> View<'a> {
+    fn managed_group<'a>(&'a self, draft: &'a Group, color_error: Option<&'a str>) -> View<'a> {
         let group = self
             .inventory
             .groups
@@ -234,7 +234,7 @@ impl Library {
         }))
         .spacing(3)
         .wrap();
-        let form = column![
+        let mut form = column![
             category_summary(
                 Icon::Folder,
                 group_color(draft.color).into(),
@@ -255,9 +255,12 @@ impl Library {
                 .text_shaping(text::Shaping::Advanced)
                 .padding(7)
             ),
-            field("颜色", swatches),
+            field("颜色（选择后自动保存）", swatches),
         ]
         .spacing(10);
+        if let Some(error) = color_error {
+            form = form.push(ui_text(error).style(RED.text_style()));
+        }
         let navigation = row![
             outline_action(
                 Icon::Server,
@@ -287,13 +290,44 @@ impl Library {
             .into()
     }
 
-    fn managed_tag<'a>(&self, tag: &str, name: &'a str) -> View<'a> {
+    fn managed_tag<'a>(&self, tag: &str, manager: &'a CategoryManager) -> View<'a> {
         let count = self
             .inventory
             .hosts
             .iter()
             .filter(|host| host.tags.iter().any(|entry| entry == tag))
             .count();
+        let actions = if manager.confirming_tag_delete {
+            column![
+                caption(format!(
+                    "删除「{tag}」会解除 {count} 台主机的标签关联，不会删除主机。"
+                )),
+                row![
+                    outline_action(Icon::Close, "取消", TEXT, Event::ConfirmTagDelete(false)),
+                    outline_action(
+                        Icon::Trash,
+                        "确认删除",
+                        RED,
+                        Event::DeleteManagedTag(tag.to_owned())
+                    ),
+                ]
+                .spacing(6),
+            ]
+            .spacing(6)
+        } else {
+            column![outline_action(
+                Icon::Trash,
+                "删除…",
+                RED,
+                Event::ConfirmTagDelete(true)
+            )]
+        };
+        let actions = if let Some(error) = &manager.delete_error {
+            actions.push(caption(error))
+        } else {
+            actions
+        };
+        let name = &manager.tag_name;
         column![
             category_summary(Icon::Tag, ACCENT, name, format!("{count} 台主机")),
             field(
@@ -301,7 +335,7 @@ impl Library {
                 category_input("标签名称", name, Event::EditCategory)
             ),
             Space::new().height(Fill),
-            container(outline_action(Icon::Trash, "删除…", RED, Event::Noop)).align_right(Fill),
+            container(actions).align_right(Fill),
         ]
         .spacing(10)
         .height(Fill)
@@ -474,7 +508,7 @@ impl Library {
         let (status, color) = if self.probing_hosts.contains(&id) {
             ("正在探测", MUTED)
         } else {
-            (host.status.label(), status_color(host.status))
+            (host.status.label(), status_light(host.status).color())
         };
         let actions_open = matches!(
             self.dialog,

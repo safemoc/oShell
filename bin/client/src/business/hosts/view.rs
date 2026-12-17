@@ -22,11 +22,11 @@ use super::{
 use crate::{
     config,
     style::{
-        ACCENT, ACCENT_SURFACE, BORDER, FIELD, GOLD, Icon, LARGE_PANEL, MUTED, ON_PRIMARY, PANEL,
-        RED, SCRIM, SIDEBAR, SUCCESS, TEXT, UiColor, caption, card, heading, icon, input,
+        ACCENT, ACCENT_SURFACE, BORDER, FIELD, Icon, LARGE_PANEL, MUTED, ON_PRIMARY, PANEL,
+        RED, SCRIM, SIDEBAR, TEXT, UiColor, caption, card, heading, icon, input,
         line_height,
         panel::{PAGE_GAP, PAGE_INSET, PAGE_TOP_INSET, page_padding},
-        primary, quiet, secondary, section_heading, selected, surface, ui_input, ui_text,
+        primary, quiet, secondary, section_heading, selected, status_dot::Light, surface, ui_input, ui_text,
     },
     system::{credentials::Secret, storage::hosts::SavedCredential},
 };
@@ -78,7 +78,7 @@ impl fmt::Display for GroupChoice {
 type View<'a> = Element<'a, Message>;
 
 impl Library {
-    pub(super) fn page(&self) -> View<'_> {
+    pub(super) fn page(&self, status_elapsed: f32) -> View<'_> {
         let host = match self.workspace_page {
             WorkspacePage::Hosts => self.details_host.and_then(|id| self.host(id)),
             WorkspacePage::Credentials => None,
@@ -92,7 +92,7 @@ impl Library {
         let content = responsive(move |size| {
             let (sidebar, workspace, details) = pane_widths(size.width, progress);
             let workspace = match self.workspace_page {
-                WorkspacePage::Hosts => self.workspace(workspace),
+                WorkspacePage::Hosts => self.workspace(workspace, status_elapsed),
                 WorkspacePage::Credentials => credentials_page(
                     workspace,
                     &self.inventory.credentials,
@@ -241,7 +241,7 @@ impl Library {
                 Icon::Tag,
                 tag,
                 Some(count),
-                showing_hosts && self.scope == scope,
+                showing_hosts && self.scope.tag() == Some(tag.as_str()),
                 Event::Select(scope),
                 compact,
             ));
@@ -299,7 +299,10 @@ impl Library {
 
     fn group_row(&self, group: &Group, depth: usize, compact: bool) -> View<'static> {
         let active = self.workspace_page == WorkspacePage::Hosts
-            && self.scope == Scope::Group(group.clone());
+            && self
+                .scope
+                .group()
+                .is_some_and(|current| current.id == group.id);
         let total = self
             .inventory
             .hosts
@@ -367,17 +370,13 @@ impl Library {
         .collect()
     }
 
-    fn workspace(&self, width: f32) -> View<'_> {
+    fn workspace(&self, width: f32, status_elapsed: f32) -> View<'_> {
         let mut scoped = self
             .inventory
             .hosts
             .iter()
             .filter(|host| self.collection.includes(host))
-            .filter(|host| match &self.scope {
-                Scope::All => true,
-                Scope::Group(group) => self.inventory.in_group(host, group),
-                Scope::Tag(tag) => host.tags.contains(tag),
-            })
+            .filter(|host| self.scope.matches(&self.inventory, host))
             .collect::<Vec<_>>();
         self.collection.order(&mut scoped);
         let filter = self.search.trim().to_lowercase();
@@ -510,14 +509,17 @@ impl Library {
                 ));
             }
             if self.collection == Collection::Recent
-                || matches!(&self.scope, Scope::Group(group) if visible.iter().all(|host| host.group.id == group.id))
+                || self
+                    .scope
+                    .group()
+                    .is_some_and(|group| visible.iter().all(|host| host.group.id == group.id))
             {
-                body = body.push(self.host_results(visible));
+                body = body.push(self.host_results(visible, status_elapsed));
             } else {
                 let ungrouped = Group::ungrouped();
                 for group in self.inventory.groups.iter().chain([&ungrouped]) {
                     if let Some(hosts) = by_group.remove(&group.id) {
-                        body = body.push(self.host_section(group, hosts, compact));
+                        body = body.push(self.host_section(group, hosts, compact, status_elapsed));
                     }
                 }
             }
@@ -631,7 +633,7 @@ impl Library {
         })
         .height(Shrink);
         let mut content = column![toolbar].spacing(8);
-        if let Scope::Group(group) = &self.scope {
+        if let Some(group) = self.scope.group() {
             content = content.push(
                 button(
                     row![
@@ -643,13 +645,28 @@ impl Library {
                 )
                 .style(secondary)
                 .padding([4, 8])
-                .on_press(Message(Event::Select(Scope::All))),
+                .on_press(Message(Event::ClearGroupFilter)),
+            );
+        }
+        if let Some(tag) = self.scope.tag() {
+            content = content.push(
+                button(
+                    row![
+                        icon(Icon::Close, MUTED, 12),
+                        caption(format!("标签：{tag}"))
+                    ]
+                    .spacing(6)
+                    .align_y(iced::Center),
+                )
+                .style(secondary)
+                .padding([4, 8])
+                .on_press(Message(Event::ClearTagFilter)),
             );
         }
         content.into()
     }
 
-    fn host_section<'a>(&self, group: &Group, hosts: Vec<&'a Host>, compact: bool) -> View<'a> {
+    fn host_section<'a>(&self, group: &Group, hosts: Vec<&'a Host>, compact: bool, status_elapsed: f32) -> View<'a> {
         let online = hosts
             .iter()
             .filter(|host| host.status == Status::Online)
@@ -694,18 +711,19 @@ impl Library {
         };
         let mut section = column![header].spacing(6);
         if !collapsed {
-            section = section.push(self.host_results(hosts));
+            section = section.push(self.host_results(hosts, status_elapsed));
         }
         section.into()
     }
 
-    fn host_results<'a>(&self, hosts: Vec<&'a Host>) -> View<'a> {
+    fn host_results<'a>(&self, hosts: Vec<&'a Host>, status_elapsed: f32) -> View<'a> {
         match self.display {
             HostDisplay::Cards => grid(hosts.into_iter().map(|host| {
                 host_card(
                     host,
                     self.selected_host == Some(host.id),
                     self.checked_hosts.contains(&host.id),
+                    status_elapsed,
                 )
             }))
             .fluid(315)
@@ -718,6 +736,7 @@ impl Library {
                     index % 2 != 0,
                     self.selected_host == Some(host.id),
                     self.checked_hosts.contains(&host.id),
+                    status_elapsed,
                 )
             }))
             .into(),
@@ -767,7 +786,7 @@ impl Library {
                     )
                     .into()
                 }))
-            .spacing(3);
+            .spacing(3).wrap();
             let preview = if editor.name.trim().is_empty() {
                 "输入名称后预览"
             } else {
@@ -1156,13 +1175,13 @@ fn host_list_header(ids: Vec<i64>, all_selected: bool, some_selected: bool) -> V
     .into()
 }
 
-fn host_list_row(host: &Host, alternate: bool, active: bool, checked: bool) -> View<'_> {
+fn host_list_row(host: &Host, alternate: bool, active: bool, checked: bool, status_elapsed: f32) -> View<'_> {
     responsive(move |size| {
         let wide = size.width >= 640.0;
         let identity = host_address(host, true);
         let name = row![
             tooltip(
-                dot(status_color(host.status)),
+                status_light(host.status).dot(status_elapsed),
                 container(caption(host.status.label()))
                     .padding(5)
                     .style(|theme| card(theme, SIDEBAR, 5)),
@@ -1310,9 +1329,8 @@ fn host_selection_bar(
     .into()
 }
 
-fn host_card(host: &Host, active: bool, checked: bool) -> View<'_> {
+fn host_card(host: &Host, active: bool, checked: bool, status_elapsed: f32) -> View<'_> {
     let id = host.id;
-    let status = status_color(host.status);
     let content = container(
         column![
             row![
@@ -1342,7 +1360,7 @@ fn host_card(host: &Host, active: bool, checked: bool) -> View<'_> {
             ]
             .spacing(2),
             row![
-                dot(status),
+                status_light(host.status).dot(status_elapsed),
                 caption(host.status.label()),
                 Space::new().width(Fill),
                 button(caption("连接").style(ACCENT.text_style()))
@@ -1534,11 +1552,19 @@ fn host_detail_actions(id: i64, position: Point, can_probe: bool) -> View<'stati
 }
 
 fn favorite_icon(favorite: bool) -> Icon {
-    if favorite { Icon::StarFilled } else { Icon::Star }
+    if favorite {
+        Icon::StarFilled
+    } else {
+        Icon::Star
+    }
 }
 
 fn favorite_action(favorite: bool) -> &'static str {
-    if favorite { "取消收藏" } else { "收藏主机" }
+    if favorite {
+        "取消收藏"
+    } else {
+        "收藏主机"
+    }
 }
 
 fn host_context_menu(id: i64, favorite: bool, width: f32, height: f32) -> View<'static> {
@@ -1774,11 +1800,11 @@ fn dot<'a>(color: impl Into<UiColor>) -> View<'a> {
         .into()
 }
 
-fn status_color(status: Status) -> UiColor {
+fn status_light(status: Status) -> Light {
     match status {
-        Status::Online => SUCCESS,
-        Status::Offline => RED,
-        Status::Unknown => GOLD,
+        Status::Online => Light::Online,
+        Status::Offline => Light::Offline,
+        Status::Unknown => Light::Neutral,
     }
 }
 
@@ -1791,4 +1817,12 @@ fn labeled(kind: Icon, label: &'static str, color: UiColor) -> View<'static> {
     .align_y(iced::Center)
     .width(Shrink)
     .into()
+}
+
+#[cfg(test)]
+#[test]
+fn host_status_uses_the_shared_indicator_states() {
+    assert_eq!(status_light(Status::Unknown), Light::Neutral);
+    assert_eq!(status_light(Status::Online), Light::Online);
+    assert_eq!(status_light(Status::Offline), Light::Offline);
 }

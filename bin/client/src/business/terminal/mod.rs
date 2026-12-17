@@ -38,6 +38,44 @@ use crate::{
     },
 };
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum SplitLayout {
+    #[default]
+    Single,
+    SideBySide,
+    Stacked,
+    Columns,
+}
+
+impl SplitLayout {
+    fn capacity(self) -> usize {
+        match self {
+            Self::Single => 1,
+            Self::SideBySide | Self::Stacked => 2,
+            Self::Columns => 4,
+        }
+    }
+
+    fn minimum(self) -> usize {
+        match self {
+            Self::Columns => 3,
+            other => other.capacity(),
+        }
+    }
+
+    fn visible(self, ordered: impl Iterator<Item = u64>, active: u64) -> Vec<u64> {
+        if self == Self::Single {
+            return vec![active];
+        }
+        let mut ids: Vec<_> = ordered.take(self.capacity()).collect();
+        if !ids.contains(&active) && ids.len() >= self.capacity() {
+            ids.pop();
+            ids.push(active);
+        }
+        ids
+    }
+}
+
 const SSH_INPUT_ID: &str = "ssh-auth-prompt";
 
 struct SessionPrompt {
@@ -48,6 +86,8 @@ struct SessionPrompt {
 
 pub(crate) struct Terminals {
     sessions: Vec<Session>,
+    layout: SplitLayout,
+    highlights: std::sync::Arc<super::terminal_highlights::Plan>,
     next_id: u64,
     last_selected: Option<u64>,
     monitor_visibility: Animation<bool>,
@@ -78,6 +118,7 @@ pub(crate) enum Message {
     OpenWorkspace,
     Open,
     Select(u64),
+    Split(SplitLayout),
     MoveTab {
         id: u64,
         before: Option<u64>,
@@ -95,7 +136,7 @@ pub(crate) enum Message {
     CancelSshPrompt,
     ToggleMonitor,
     RefreshMonitor,
-    ResetMonitorHistory,
+    SampleMonitorNow,
     SelectMonitorTab(monitor::Tab),
     SortMonitorProcesses(monitor::ProcessSort),
     MonitorSample {
@@ -122,6 +163,11 @@ impl Terminals {
     pub(crate) fn new() -> Self {
         Self {
             sessions: Vec::new(),
+            layout: SplitLayout::default(),
+            highlights: std::sync::Arc::new(
+                super::terminal_highlights::Plan::compile(&config::terminal_highlights())
+                    .unwrap_or_default(),
+            ),
             next_id: 1,
             last_selected: None,
             monitor_visibility: style::sidebar_animation(),
@@ -173,7 +219,9 @@ impl Terminals {
 
     pub(crate) fn command_target(&self) -> Option<(u64, String)> {
         let id = self.last_selected?;
-        self.sessions.iter().find(|s| s.terminal.id == id && s.ssh.is_none() && s.prompt_hook.is_some())
+        self.sessions
+            .iter()
+            .find(|s| s.terminal.id == id && s.ssh.is_none() && s.prompt_hook.is_some())
             .map(|s| (id, s.title.clone()))
     }
 
@@ -182,21 +230,36 @@ impl Terminals {
     }
 
     pub(crate) fn send_template(&mut self, id: u64, value: &Secret, execute: bool) -> bool {
-        if self.ssh_prompt.is_some() || self.pending_paste.is_some() { return false; }
-        let Some(session) = self.sessions.iter_mut().find(|s| s.terminal.id == id) else { return false };
-        if session.ssh.is_some() || session.prompt_hook.is_none()
-            || session.line.entered() != Some("") || session.terminal.completion_anchor("").is_none()
-        { return false; }
+        if self.ssh_prompt.is_some() || self.pending_paste.is_some() {
+            return false;
+        }
+        let Some(session) = self.sessions.iter_mut().find(|s| s.terminal.id == id) else {
+            return false;
+        };
+        if session.ssh.is_some()
+            || session.prompt_hook.is_none()
+            || session.line.entered() != Some("")
+            || session.terminal.completion_anchor("").is_none()
+        {
+            return false;
+        }
         let mut input = session.terminal.clipboard_input(value.expose());
-        if input.is_empty() { return false; }
-        if execute { input.push(b'\r'); }
+        if input.is_empty() {
+            return false;
+        }
+        if execute {
+            input.push(b'\r');
+        }
         session.line.reset();
-        session.terminal.handle(Command::ProxyToBackend(BackendCommand::Write(input)));
+        session
+            .terminal
+            .handle(Command::ProxyToBackend(BackendCommand::Write(input)));
         true
     }
 
     pub(crate) fn template_unavailable(&mut self) {
-        self.terminal_error = Some("终端不在可写入的空白本地 Bash 提示符；命令没有发送。可以复制后手动使用。".into());
+        self.terminal_error =
+            Some("终端不在可写入的空白本地 Bash 提示符；命令没有发送。可以复制后手动使用。".into());
     }
 
     fn paste_text(&mut self, id: u64, text: Secret) {
@@ -223,8 +286,10 @@ impl Terminals {
         hosts: &mut Library,
         commands: &Commands,
     ) -> (Navigation, Task<Message>) {
-        let path_scan = if matches!(message, Message::Open | Message::OpenWorkspace)
-            && !std::mem::replace(&mut self.path_scan_started, true)
+        let path_scan = if matches!(
+            message,
+            Message::Open | Message::OpenWorkspace | Message::Split(_)
+        ) && !std::mem::replace(&mut self.path_scan_started, true)
         {
             Task::perform(
                 async {
@@ -243,7 +308,11 @@ impl Terminals {
             .is_some_and(|(id, _, _)| Some(id) != active)
             || matches!(
                 &message,
-                Message::Select(_) | Message::Open | Message::OpenWorkspace | Message::Close(_)
+                Message::Select(_)
+                    | Message::Open
+                    | Message::OpenWorkspace
+                    | Message::Close(_)
+                    | Message::Split(_)
             )
         {
             self.context_menu = None;
@@ -254,7 +323,11 @@ impl Terminals {
             .is_some_and(|p| active != Some(p.id))
             || matches!(
                 &message,
-                Message::Select(_) | Message::Open | Message::OpenWorkspace | Message::Close(_)
+                Message::Select(_)
+                    | Message::Open
+                    | Message::OpenWorkspace
+                    | Message::Close(_)
+                    | Message::Split(_)
             )
         {
             self.discard_paste();
@@ -269,9 +342,28 @@ impl Terminals {
         }
         let mut completion_refresh = Task::none();
         let navigation = match message {
+            Message::TerminalEvent(Event::PaneFocused(id)) => {
+                if active
+                    .is_some_and(|active| active != id && self.visible_ids(active).contains(&id))
+                    && self.ssh_prompt.is_none()
+                    && self.pending_paste.is_none()
+                {
+                    self.context_menu = None;
+                    Navigation::Select(id)
+                } else {
+                    Navigation::Stay
+                }
+            }
+
             Message::TerminalEvent(Event::OpenContextMenu(id, point, size)) => {
-                if active == Some(id) && self.ssh_prompt.is_none() {
+                if active.is_some_and(|active| self.visible_ids(active).contains(&id))
+                    && self.ssh_prompt.is_none()
+                    && self.pending_paste.is_none()
+                {
                     self.context_menu = Some((id, point, size));
+                    if active != Some(id) {
+                        return (Navigation::Select(id), Task::none());
+                    }
                 }
                 Navigation::Stay
             }
@@ -424,13 +516,38 @@ impl Terminals {
                 }
             }
             Message::Select(id) => Navigation::Select(id),
+            Message::Split(layout) => {
+                let Some(id) = active else {
+                    return (Navigation::Stay, path_scan);
+                };
+                if self.ssh_prompt.is_some() {
+                    return (Navigation::Stay, path_scan);
+                }
+                while self.sessions.len() < layout.minimum() {
+                    if !matches!(self.open_local(light), Navigation::Select(_)) {
+                        break;
+                    }
+                }
+                self.layout = layout;
+                return (Navigation::Select(id), path_scan);
+            }
             Message::MoveTab { id, before } => {
+                let before_target = self.monitor_target(active);
                 tab_strip::move_tab(&mut self.sessions, id, before, |s| s.terminal.id);
+                if before_target != self.monitor_target(active) {
+                    return (Navigation::Stay, self.refresh_monitor(active));
+                }
                 Navigation::Stay
             }
-            Message::Close(id) => self.close_terminal(id, true, active, hosts),
+            Message::Close(id) => {
+                let next = self.close_terminal(id, true, active, hosts);
+                if matches!(next, Navigation::Stay) {
+                    return (next, self.refresh_monitor_if_changed(active));
+                }
+                next
+            }
             Message::SurfaceReady(id, size) => {
-                if active == Some(id)
+                if active.is_some_and(|active| self.visible_ids(active).contains(&id))
                     && self.ssh_prompt.is_none()
                     && let Some(session) = self.sessions.iter_mut().find(|s| s.terminal.id == id)
                 {
@@ -445,7 +562,11 @@ impl Terminals {
                     }
                     return (
                         Navigation::Stay,
-                        TerminalView::focus(session.terminal.widget_id().clone()),
+                        if active == Some(id) {
+                            TerminalView::focus(session.terminal.widget_id().clone())
+                        } else {
+                            Task::none()
+                        },
                     );
                 }
                 Navigation::Stay
@@ -511,7 +632,13 @@ impl Terminals {
                 Navigation::Stay
             }
             Message::TerminalEvent(Event::BackendCall(id, command)) => {
-                if self.pending_paste.is_some() && matches!(&command, BackendCommand::Write(_)) {
+                if matches!(&command, BackendCommand::Write(_))
+                    && (self.pending_paste.is_some()
+                        || self.ssh_prompt.is_some()
+                        || (self.layout != SplitLayout::Single
+                            && active.is_some()
+                            && active != Some(id)))
+                {
                     return (Navigation::Stay, Task::none());
                 }
                 let ended = self
@@ -573,7 +700,11 @@ impl Terminals {
                             == Action::Shutdown
                     });
                 if ended {
-                    self.close_terminal(id, false, active, hosts)
+                    let next = self.close_terminal(id, false, active, hosts);
+                    if matches!(next, Navigation::Stay) {
+                        return (next, self.refresh_monitor_if_changed(active));
+                    }
+                    next
                 } else {
                     Navigation::Stay
                 }
@@ -597,7 +728,6 @@ impl Terminals {
                 self.monitor_frame = Instant::now();
                 self.monitor_visibility.go_mut(open, self.monitor_frame);
                 if open {
-                    self.monitor.reset(active);
                     return (Navigation::Stay, self.refresh_monitor(active));
                 }
                 // Stop sampling now; retain the last image through the closing slide.
@@ -616,9 +746,12 @@ impl Terminals {
                 return (Navigation::Stay, self.refresh_monitor(active));
             }
             Message::RefreshMonitor => Navigation::Stay,
-            Message::ResetMonitorHistory => {
+            Message::SampleMonitorNow => {
                 if self.monitor_visibility.value() {
-                    self.monitor.reset(active);
+                    let target = self.monitor_target(active);
+                    self.monitor.sync(target);
+                    self.monitor.request_manual();
+                    return (Navigation::Stay, self.refresh_monitor(active));
                 }
                 Navigation::Stay
             }
@@ -628,7 +761,7 @@ impl Terminals {
                 result,
             } => {
                 if self.monitor_visibility.value() {
-                    self.monitor.sync(active);
+                    self.monitor.sync(self.monitor_target(active));
                 }
                 self.monitor.receive(id, request, result);
                 Navigation::Stay
@@ -676,6 +809,22 @@ impl Terminals {
             return active.map_or(Navigation::Stay, Navigation::Select);
         }
         Navigation::Stay
+    }
+
+    pub(crate) fn apply_highlights(&mut self, plan: super::terminal_highlights::Plan) {
+        self.highlights = std::sync::Arc::new(plan);
+        for session in &mut self.sessions {
+            session.terminal.set_highlighter(Self::highlighter(&self.highlights, session.ssh.is_some()));
+        }
+    }
+
+    fn highlighter(
+        plan: &std::sync::Arc<super::terminal_highlights::Plan>, remote: bool,
+    ) -> Option<iced_term::Highlighter> {
+        (!plan.is_empty()).then(|| {
+            let plan = plan.clone();
+            std::sync::Arc::new(move |line: &str| plan.spans(line, remote)) as iced_term::Highlighter
+        })
     }
 
     pub(crate) fn set_theme(&mut self, light: bool) {
@@ -754,6 +903,7 @@ impl Terminals {
         light: bool,
     ) -> u64 {
         let id = terminal.id;
+        terminal.set_highlighter(Self::highlighter(&self.highlights, ssh.is_some()));
         if light {
             terminal.handle(Command::ChangeTheme(Box::new(color_palette(true))));
         }
@@ -860,11 +1010,21 @@ impl Terminals {
         }
     }
 
+    pub(crate) fn refresh_monitor_if_changed(&mut self, active: Option<u64>) -> Task<Message> {
+        if self.monitor.target() != self.monitor_target(active) {
+            self.refresh_monitor(active)
+        } else {
+            Task::none()
+        }
+    }
+
     pub(crate) fn refresh_monitor(&mut self, active: Option<u64>) -> Task<Message> {
-        let active =
-            active.filter(|_| self.monitor_visibility.value() && self.ssh_prompt.is_none());
-        self.monitor.sync(active);
-        let Some(id) = active else {
+        if !self.monitor_visibility.value() || self.ssh_prompt.is_some() {
+            return Task::none();
+        }
+        let target_id = self.monitor_target(active);
+        self.monitor.sync(target_id);
+        let Some(id) = target_id else {
             return Task::none();
         };
         let Some(session) = self.sessions.iter().find(|s| s.terminal.id == id) else {
@@ -939,39 +1099,67 @@ impl Terminals {
         ))
     }
 
-    pub(crate) fn view(&self, id: u64, commands: &Commands) -> Option<Element<'_, Message>> {
-        let session = self
-            .sessions
+    fn visible_ids(&self, id: u64) -> Vec<u64> {
+        self.layout
+            .visible(self.sessions.iter().map(|session| session.terminal.id), id)
+    }
+
+    fn monitor_target(&self, active: Option<u64>) -> Option<u64> {
+        let id = active?;
+        if self.layout == SplitLayout::Single {
+            Some(id)
+        } else {
+            self.sessions.first().map(|session| session.terminal.id)
+        }
+    }
+
+    pub(crate) fn view(
+        &self,
+        id: u64,
+        commands: &Commands,
+        shortcuts: iced_term::TerminalShortcuts,
+    ) -> Option<Element<'_, Message>> {
+        self.sessions
             .iter()
             .find(|session| session.terminal.id == id)?;
-        let terminal = if self.ssh_prompt.is_some() {
-            Space::new().width(Fill).height(Fill).into()
-        } else {
-            self.terminal_with_completion(session, commands)
-        };
-        // The inset keeps the terminal's rectangular background inside the curved panel.
-        let terminal = style::panel::continuous(
-            container(terminal)
-                .padding(8)
-                .width(Fill)
+        let visible = self.visible_ids(id);
+        let panes = visible.iter().filter_map(|pane| {
+            let session = self.sessions.iter().find(|s| s.terminal.id == *pane)?;
+            Some((
+                *pane,
+                self.render_pane(session, id == *pane, visible.len() > 1, commands, shortcuts),
+            ))
+        });
+        let panes: Element<'_, Message> = if self.layout == SplitLayout::Stacked {
+            iced::widget::keyed_column(panes)
+                .spacing(6)
                 .height(Fill)
-                .clip(true)
-                .into(),
-            style::TERMINAL_CANVAS,
-        );
+                .width(Fill)
+                .into()
+        } else {
+            row(panes.map(|(_, pane)| pane))
+                .spacing(6)
+                .height(Fill)
+                .width(Fill)
+                .into()
+        };
         let progress = self
             .monitor_visibility
             .interpolate(0.0_f32, 1.0, self.monitor_frame)
             .clamp(0.0, 1.0);
-        let mut workspace = row![terminal].height(Fill);
-        if progress > 0.0 {
-            let label = session
-                .ssh
-                .as_ref()
-                .map_or("本机", |_| session.title.as_str());
+        let mut workspace = row![panes].height(Fill);
+        if progress > 0.0
+            && let Some(target) = self.monitor_target(Some(id))
+            && let Some(session) = self.sessions.iter().find(|s| s.terminal.id == target)
+        {
+            let label = if self.layout == SplitLayout::Single && session.ssh.is_none() {
+                "本机"
+            } else {
+                session.title.as_str()
+            };
             // Like the host details drawer, reveal the fixed-width content
             // from the right without relaying out the monitor cards.
-            let drawer = scrollable(self.monitor.view(id, label))
+            let drawer = scrollable(self.monitor.view(target, label))
                 .direction(scrollable::Direction::Horizontal(
                     scrollable::Scrollbar::hidden(),
                 ))
@@ -985,6 +1173,7 @@ impl Terminals {
                     container(
                         row![
                             self.tabs(id),
+                            self.split_controls(),
                             terminal_icon_button(
                                 Icon::ArrowDownToLine,
                                 "回到底部",
@@ -1010,6 +1199,81 @@ impl Terminals {
                 .push(workspace)
                 .into(),
         )
+    }
+
+    fn render_pane<'a>(
+        &self,
+        session: &'a Session,
+        active: bool,
+        split: bool,
+        commands: &Commands,
+        shortcuts: iced_term::TerminalShortcuts,
+    ) -> Element<'a, Message> {
+        let terminal = if self.ssh_prompt.is_some() {
+            Space::new().width(Fill).height(Fill).into()
+        } else if active {
+            self.terminal_with_completion(session, commands, shortcuts)
+        } else {
+            self.terminal_view(&session.terminal, false, false, false, shortcuts)
+        };
+        let mut body = column![].width(Fill).height(Fill);
+        if split {
+            let id = session.terminal.id;
+            body = body.push(
+                button(style::caption(session.title.clone()).wrapping(Wrapping::WordOrGlyph))
+                    .width(Fill)
+                    .padding([2, 6])
+                    .style(if active { selected } else { quiet })
+                    .on_press(Message::Select(id)),
+            );
+        }
+        style::panel::continuous(
+            container(body.push(terminal))
+                .padding(8)
+                .width(Fill)
+                .height(Fill)
+                .clip(true)
+                .into(),
+            style::TERMINAL_CANVAS,
+        )
+    }
+
+    fn split_controls(&self) -> Element<'static, Message> {
+        row![
+            terminal_icon_button(
+                Icon::Terminal,
+                "单屏",
+                Message::Split(SplitLayout::Single),
+                self.layout == SplitLayout::Single
+            ),
+            terminal_icon_button(
+                Icon::Split,
+                "左右分屏",
+                Message::Split(SplitLayout::SideBySide),
+                self.layout == SplitLayout::SideBySide
+            ),
+            tooltip(
+                button(style::caption("上下"))
+                    .style(if self.layout == SplitLayout::Stacked {
+                        selected
+                    } else {
+                        quiet
+                    })
+                    .padding([5, 6])
+                    .on_press(Message::Split(SplitLayout::Stacked)),
+                container(style::caption("上下分屏")).padding(5),
+                tooltip::Position::Bottom,
+            ),
+            terminal_icon_button(
+                Icon::Grid,
+                "多栏分屏",
+                Message::Split(SplitLayout::Columns),
+                self.layout == SplitLayout::Columns
+            ),
+        ]
+        .spacing(2)
+        .align_y(iced::Center)
+        .into()
     }
 
     fn tabs(&self, active: u64) -> Element<'_, Message> {
@@ -1059,6 +1323,7 @@ impl Terminals {
         &self,
         session: &'a Session,
         commands: &Commands,
+        shortcuts: iced_term::TerminalShortcuts,
     ) -> Element<'a, Message> {
         let id = session.terminal.id;
         if let Some((_, point, bounds)) = self
@@ -1089,7 +1354,7 @@ impl Terminals {
             .padding(4)
             .style(|t| style::card(t, style::PANEL, 8));
             return stack![
-                self.terminal_view(&session.terminal, false, false, true),
+                self.terminal_view(&session.terminal, false, false, true, shortcuts),
                 pin(menu)
                     .x(point.x.min((bounds.width - width).max(0.0)))
                     .y(point.y.min((bounds.height - 110.0).max(0.0))),
@@ -1110,6 +1375,7 @@ impl Terminals {
             !items.is_empty() && anchor.is_some(),
             session.line.choice.is_some(),
             false,
+            shortcuts,
         )];
         let Some((point, viewport, cell)) = anchor else {
             return terminal.into();
@@ -1177,12 +1443,19 @@ impl Terminals {
         completion: bool,
         selected: bool,
         menu_open: bool,
+        shortcuts: iced_term::TerminalShortcuts,
     ) -> Element<'a, Message> {
         let id = terminal.id;
         // The widget can retain its last layout size across a tab switch.
         sensor(
-            TerminalView::show_with_context_menu(terminal, completion, selected, Some(menu_open))
-                .map(Message::TerminalEvent),
+            TerminalView::show_with_shortcuts(
+                terminal,
+                completion,
+                selected,
+                Some(menu_open),
+                Some(shortcuts),
+            )
+            .map(Message::TerminalEvent),
         )
         .key(id)
         .on_show(move |size| Message::SurfaceReady(id, size))
@@ -1219,4 +1492,64 @@ fn terminal_icon_button(
 // notification. This never sends an escape sequence or key to the user's shell.
 fn latest(terminal: &mut Terminal) {
     terminal.handle(Command::ProxyToBackend(BackendCommand::Write(Vec::new())));
+}
+
+#[cfg(test)]
+#[test]
+fn split_layout_keeps_first_tab_visible_and_never_duplicates_active() {
+    let ordered = || 1..=6;
+    assert_eq!(SplitLayout::Single.visible(ordered(), 5), [5]);
+    assert_eq!(SplitLayout::SideBySide.visible(ordered(), 2), [1, 2]);
+    assert_eq!(SplitLayout::Stacked.visible(ordered(), 6), [1, 6]);
+    assert_eq!(SplitLayout::Columns.visible(ordered(), 3), [1, 2, 3, 4]);
+    assert_eq!(SplitLayout::Columns.visible(ordered(), 5), [1, 2, 3, 5]);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+#[ignore = "requires isolated HOME and real local PTYs"]
+fn split_workspace_keeps_real_sessions_and_monitors_first_tab() {
+    assert!(
+        std::env::var("HOME")
+            .unwrap_or_default()
+            .starts_with("/tmp/oshell-split-pty.")
+    );
+    let mut terminals = Terminals::new();
+    let mut hosts = Library::new();
+    let commands = Commands::new();
+    let Navigation::Select(first) = terminals.open_local(false) else {
+        panic!("could not start PTY")
+    };
+    for (layout, expected) in [
+        (SplitLayout::SideBySide, 2),
+        (SplitLayout::Stacked, 2),
+        (SplitLayout::Columns, 3),
+    ] {
+        let (nav, _) = terminals.update(
+            Message::Split(layout),
+            Some(first),
+            false,
+            &mut hosts,
+            &commands,
+        );
+        assert!(matches!(nav, Navigation::Select(id) if id == first));
+        let ids = terminals.visible_ids(first);
+        assert_eq!(ids.len(), expected);
+        assert_eq!(ids[0], first);
+        let other = ids[1];
+        assert!(matches!(terminals.update(
+            Message::TerminalEvent(Event::PaneFocused(other)), Some(first), false, &mut hosts, &commands
+        ).0, Navigation::Select(id) if id == other));
+        assert_eq!(terminals.monitor_target(Some(other)), Some(first));
+    }
+    let sessions = terminals.count();
+    let _ = terminals.update(
+        Message::Split(SplitLayout::Single),
+        Some(first),
+        false,
+        &mut hosts,
+        &commands,
+    );
+    assert_eq!(terminals.count(), sessions);
+    assert_eq!(terminals.visible_ids(first), [first]);
 }

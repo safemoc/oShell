@@ -254,6 +254,43 @@ fn save_at(
     Ok(())
 }
 
+// Shortcut choices are per-machine and not part of portable preferences.
+pub(crate) fn shortcut_bindings() -> crate::shortcuts::Bindings {
+    config_path()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|source| source.parse::<toml::Table>().ok())
+        .and_then(|table| table.get("shortcuts").cloned())
+        .and_then(|value| value.try_into::<crate::shortcuts::Bindings>().ok())
+        .and_then(|bindings| bindings.validated().ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_shortcut_bindings(bindings: &crate::shortcuts::Bindings) -> Result<(), Box<dyn Error>> {
+    let table = toml::Table::try_from(bindings.validated().map_err(io::Error::other)?)?;
+    save("shortcuts", |values| *values = table)
+}
+
+pub(crate) fn terminal_highlights() -> Vec<crate::business::terminal_highlights::Rule> {
+    let rules = config_path()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|source| source.parse::<toml::Table>().ok())
+        .and_then(|table| table.get("terminal_highlights").cloned())
+        .and_then(|value| value.try_into::<crate::business::terminal_highlights::Stored>().ok())
+        .map(|stored| stored.rules);
+    rules
+        .filter(|rules| crate::business::terminal_highlights::Plan::compile(rules).is_ok())
+        .unwrap_or_else(crate::business::terminal_highlights::presets)
+}
+
+pub(crate) fn save_terminal_highlights(
+    rules: &[crate::business::terminal_highlights::Rule],
+) -> Result<(), Box<dyn Error>> {
+    let table = toml::Table::try_from(crate::business::terminal_highlights::Stored {
+        rules: rules.to_vec(),
+    })?;
+    save("terminal_highlights", |values| *values = table)
+}
+
 // Wallpaper is local-only and intentionally excluded from the portable Config.
 pub(crate) fn background() -> crate::system::background::Preferences {
     config_path()
@@ -318,6 +355,7 @@ fn replace_preferences_inner(path: &Path, config: Config, reset: bool) -> Result
     };
     if reset {
         current.remove("background");
+        current.remove("shortcuts");
     }
     let incoming: toml::Table = toml::to_string(&config)?.parse()?;
     for section in ["appearance", "font", "terminal", "window"] {
@@ -438,6 +476,24 @@ fn validate_font(font: &Typography) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn highlight_rule_toml_roundtrip_does_not_replace_other_preferences() {
+        use crate::business::terminal_highlights::{Plan, Stored, presets};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[external]\nkeep = true\n").unwrap();
+        let mut rules = presets();
+        rules[0].enabled = false;
+        save_at(&path, "terminal_highlights", |values| {
+            *values = toml::Table::try_from(Stored { rules: rules.clone() }).unwrap()
+        }).unwrap();
+        let table = fs::read_to_string(&path).unwrap().parse::<toml::Table>().unwrap();
+        assert_eq!(table["external"]["keep"].as_bool(), Some(true));
+        let stored: Stored = table["terminal_highlights"].clone().try_into().unwrap();
+        assert_eq!(stored.rules, rules);
+        assert!(Plan::compile(&stored.rules).is_ok());
+    }
 
     #[test]
     fn appearance_round_trip_and_reset_preserves_other_toml_values() {
