@@ -1,3 +1,4 @@
+use crate::style::control::animated as animated_button;
 use iced::{
     Border, ContentFit, Element, Fill, Length, Size, Task, Theme, color, mouse,
     widget::{
@@ -121,7 +122,7 @@ pub(super) fn titlebar(page: Page, shortcut: &str) -> Element<'static, Message> 
                 .style(|theme| surface(theme, SIDEBAR, 4)),
         );
     }
-    let search = button(search_content.align_y(iced::Center).spacing(8))
+    let search = animated_button(search_content.align_y(iced::Center).spacing(8))
         .padding([4, 8])
         .width(308)
         .style(quiet)
@@ -181,7 +182,7 @@ fn window_button(
         quiet
     };
     tooltip(
-        button(icon(glyph, MUTED, 16))
+        animated_button(icon(glyph, MUTED, 16))
             .padding([6, 9])
             .on_press(Message::Window(action))
             .style(style),
@@ -311,7 +312,7 @@ pub(super) fn navigation(
 
 fn quick_open(shortcut: Option<&str>) -> Element<'static, Message> {
     container(
-        button(
+        animated_button(
             row![
                 icon(Icon::Search, MUTED, 16),
                 caption("快速打开").width(Fill),
@@ -366,7 +367,7 @@ fn navigation_button(
     if progress == 1.0 {
         content = content.push(caption(label));
     }
-    let entry = button(content)
+    let entry = animated_button(content)
         .width(Fill)
         .padding(padding)
         .style(move |theme, status| {
@@ -435,7 +436,7 @@ fn theme_button(light: bool) -> Element<'static, Message> {
         (Icon::Bulb, MUTED, "切换到浅色模式")
     };
     tooltip(
-        button(icon(glyph, color, 18))
+        animated_button(icon(glyph, color, 18))
             .padding(iced::Padding {
                 left: 7.0,
                 right: 4.0,

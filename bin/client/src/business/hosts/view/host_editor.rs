@@ -1,7 +1,8 @@
+use crate::style::control::animated as animated_button;
 use iced::{
     Fill, Length, Padding, Theme, color,
     widget::{
-        Space, button, checkbox, column, container, opaque, responsive, row, scrollable,
+        Space, checkbox, column, container, opaque, responsive, row, scrollable,
         stack, text, text_input,
     },
 };
@@ -55,7 +56,7 @@ impl Library {
                     ]
                     .spacing(4)
                     .width(Fill),
-                    button(icon(Icon::Close, MUTED, 15))
+                    animated_button(icon(Icon::Close, MUTED, 15))
                         .padding(6)
                         .style(quiet)
                         .on_press_maybe((!editor.saving).then_some(Message(Event::CloseDialog))),
@@ -106,7 +107,7 @@ impl Library {
             footer = footer.push(
                 container(
                     row![
-                        button(
+                        animated_button(
                             row![indicator.view(), test_label]
                                 .spacing(6)
                                 .align_y(iced::Center),
@@ -115,13 +116,13 @@ impl Library {
                         .padding([6, 12])
                         .on_press_maybe((enabled && !connecting).then_some(Message(Event::Test))),
                         Space::new().width(Fill),
-                        button(ui_text("取消"))
+                        animated_button(ui_text("取消"))
                             .style(quiet)
                             .padding([6, 10])
                             .on_press_maybe(
                                 (!editor.saving).then_some(Message(Event::CloseDialog))
                             ),
-                        button(ui_text(if editor.saving {
+                        animated_button(ui_text(if editor.saving {
                             "保存中…"
                         } else if creating {
                             "创建主机"
@@ -201,7 +202,7 @@ impl Library {
         if has_command {
             command = command.push(
                 container(
-                    button(ui_text("填充"))
+                    animated_button(ui_text("填充"))
                         .style(secondary)
                         .padding([3, 10])
                         .on_press(Message(Event::Import)),
@@ -215,7 +216,7 @@ impl Library {
         let basic = column![
             self.host_basic(editor),
             divider(),
-            button(
+            animated_button(
                 row![
                     icon(Icon::Split, MUTED, 15),
                     column![
@@ -265,7 +266,7 @@ impl Library {
 
         let mut tag_entry = row![
             entry(Field::NewTag, "添加标签", &draft.new_tag).on_submit(Message(Event::AddTag)),
-            button(icon(Icon::Plus, MUTED, 14))
+            animated_button(icon(Icon::Plus, MUTED, 14))
                 .style(secondary)
                 .padding(6)
                 .on_press(Message(Event::AddTag)),
@@ -274,7 +275,7 @@ impl Library {
         .align_y(iced::Center);
         if !self.inventory.tags.is_empty() {
             tag_entry = tag_entry.push(
-                button(icon(
+                animated_button(icon(
                     if editor.tags_expanded {
                         Icon::ChevronDown
                     } else {
@@ -302,7 +303,7 @@ impl Library {
                     .tags
                     .iter()
                     .any(|chosen| chosen.eq_ignore_ascii_case(tag));
-                button(
+                animated_button(
                     ui_text(format!("{} {tag}", if active { "✓" } else { "#" }))
                         .wrapping(text::Wrapping::WordOrGlyph),
                 )
@@ -423,7 +424,7 @@ impl Library {
                 ));
                 if saved {
                     clear_password = Some(
-                        button(ui_text(if draft.clear_password {
+                        animated_button(ui_text(if draft.clear_password {
                             "撤销移除"
                         } else if key {
                             "移除已保存口令"
@@ -565,14 +566,14 @@ fn route<'a>(library: &'a Library, editor: &'a Editor) -> View<'a> {
                 ui_text(label)
                     .width(Fill)
                     .wrapping(text::Wrapping::WordOrGlyph),
-                button(ui_text("↑")).style(quiet).on_press_maybe(
+                animated_button(ui_text("↑")).style(quiet).on_press_maybe(
                     (active && index > 0).then_some(Message(Event::MoveHop(index, false)))
                 ),
-                button(ui_text("↓")).style(quiet).on_press_maybe(
+                animated_button(ui_text("↓")).style(quiet).on_press_maybe(
                     (active && index + 1 < draft.jump_ids.len())
                         .then_some(Message(Event::MoveHop(index, true)))
                 ),
-                button(ui_text("移除"))
+                animated_button(ui_text("移除"))
                     .style(quiet)
                     .on_press_maybe(active.then_some(Message(Event::RemoveHop(index)))),
             ]
@@ -614,7 +615,7 @@ fn route<'a>(library: &'a Library, editor: &'a Editor) -> View<'a> {
 fn tab(label: &'static str, tab: EditorTab, current: EditorTab) -> View<'static> {
     let active = tab == current;
     column![
-        button(ui_text(label).style(if active { TEXT } else { MUTED }.text_style()))
+        animated_button(ui_text(label).style(if active { TEXT } else { MUTED }.text_style()))
             .style(quiet)
             .padding([9, 0])
             .on_press(Message(Event::SelectEditorTab(tab))),
