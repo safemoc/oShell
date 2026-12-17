@@ -8,13 +8,15 @@ use iced::{
         graphics::geometry::Renderer as _,
         layout, overlay, renderer,
         renderer::Renderer as _,
-        widget::{Operation, Tree},
+        widget::{Operation, Tree, tree},
     },
-    mouse,
+    mouse, touch,
     widget::{button as native, canvas},
+    window,
 };
 
-use super::{panel, secondary};
+use super::motion::{self, AnimationState};
+use super::{ACCENT, panel, secondary};
 
 type Skin<'a> = Rc<dyn Fn(&Theme, native::Status) -> native::Style + 'a>;
 
@@ -26,6 +28,22 @@ pub(crate) fn button<'a, Message: Clone + 'a>(
         skin: Rc::new(secondary),
         enabled: false,
         minimum: 32.0,
+        shaped: true,
+        motion: true,
+    }
+}
+
+/// Attach motion without changing existing native dimensions, padding or skin.
+pub(crate) fn animated<'a, Message: Clone + 'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> Button<'a, Message> {
+    Button {
+        native: native(content),
+        skin: Rc::new(native::primary),
+        enabled: false,
+        minimum: 0.0,
+        shaped: false,
+        motion: true,
     }
 }
 
@@ -34,6 +52,8 @@ pub(crate) struct Button<'a, Message> {
     skin: Skin<'a>,
     enabled: bool,
     minimum: f32,
+    shaped: bool,
+    motion: bool,
 }
 
 impl<'a, Message: Clone + 'a> Button<'a, Message> {
@@ -42,14 +62,28 @@ impl<'a, Message: Clone + 'a> Button<'a, Message> {
         self
     }
 
+    pub(crate) fn height(mut self, height: impl Into<Length>) -> Self {
+        self.native = self.native.height(height);
+        self
+    }
+
     pub(crate) fn padding(mut self, padding: impl Into<Padding>) -> Self {
         let padding = padding.into();
+        if !self.shaped {
+            self.native = self.native.padding(padding);
+            return self;
+        }
         self.native = self.native.padding(Padding {
             top: snap(padding.top),
             bottom: snap(padding.bottom),
             left: snap(padding.left),
             right: snap(padding.right),
         });
+        self
+    }
+
+    pub(crate) fn without_motion(mut self) -> Self {
+        self.motion = false;
         self
     }
 
@@ -82,15 +116,23 @@ impl<'a, Message: Clone + 'a> Button<'a, Message> {
 impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message> {
     fn from(button: Button<'a, Message>) -> Self {
         let text_style = button.skin.clone();
-        let content = button.native.style(move |theme, status| native::Style {
-            text_color: text_style(theme, status).text_color,
-            ..native::Style::default()
-        });
+        let content = if button.shaped {
+            button.native.style(move |theme, status| native::Style {
+                text_color: text_style(theme, status).text_color,
+                ..native::Style::default()
+            })
+        } else {
+            button
+                .native
+                .style(move |theme, status| text_style(theme, status))
+        };
         Element::new(Painted {
             content: content.into(),
             skin: button.skin,
             enabled: button.enabled,
             minimum: button.minimum,
+            shaped: button.shaped,
+            motion: button.motion,
         })
     }
 }
@@ -107,11 +149,21 @@ struct Painted<'a, Message> {
     skin: Skin<'a>,
     enabled: bool,
     minimum: f32,
+    shaped: bool,
+    motion: bool,
 }
 
 impl<Message> Widget<Message, Theme, Renderer> for Painted<'_, Message> {
     fn size(&self) -> Size<Length> {
         self.content.as_widget().size()
+    }
+
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<AnimationState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(AnimationState::default())
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -163,7 +215,8 @@ impl<Message> Widget<Message, Theme, Renderer> for Painted<'_, Message> {
             Some(Background::Color(color)) => Some(color),
             _ => None,
         };
-        if bounds.width >= 1.0
+        if self.shaped
+            && bounds.width >= 1.0
             && bounds.height >= 1.0
             && (background.is_some() || skin.border.width > 0.0)
         {
@@ -181,15 +234,41 @@ impl<Message> Widget<Message, Theme, Renderer> for Painted<'_, Message> {
                 renderer.draw_geometry(frame.into_geometry());
             });
         }
-        self.content.as_widget().draw(
-            &tree.children[0],
-            renderer,
-            theme,
-            style,
-            layout,
-            cursor,
-            viewport,
-        );
+        let motion = if self.enabled && self.motion {
+            tree.state
+                .downcast_ref::<AnimationState>()
+                .frame(std::time::Instant::now())
+        } else {
+            motion::Frame::default()
+        };
+        motion::with_frame(motion, || {
+            self.content.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                layout,
+                cursor,
+                viewport,
+            );
+        });
+
+        let wash = motion.hover * 0.04 + motion.click_bump() * 0.075;
+        if wash > 0.0 && bounds.width >= 2.0 && bounds.height >= 2.0 {
+            // No layer or animation is drawn while this button is idle.
+            renderer.with_translation(Vector::new(bounds.x, bounds.y), |renderer| {
+                let mut frame = canvas::Frame::new(renderer, bounds.size());
+                panel::paint(
+                    &mut frame,
+                    bounds.size(),
+                    6.0,
+                    Some(ACCENT.resolve(theme).scale_alpha(wash)),
+                    iced::Color::TRANSPARENT,
+                    0.0,
+                );
+                renderer.draw_geometry(frame.into_geometry());
+            });
+        }
     }
 
     fn operate(
@@ -215,6 +294,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Painted<'_, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        let empty = shell.is_empty();
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -225,6 +305,41 @@ impl<Message> Widget<Message, Theme, Renderer> for Painted<'_, Message> {
             shell,
             viewport,
         );
+        let animation = tree.state.downcast_mut::<AnimationState>();
+        if !self.enabled || !self.motion {
+            *animation = AnimationState::default();
+            return;
+        }
+        let now = match event {
+            Event::Window(window::Event::RedrawRequested(now)) => *now,
+            _ => std::time::Instant::now(),
+        };
+        let bounds = layout.bounds();
+        let visible = bounds.intersection(viewport);
+        let hovered = visible.is_some_and(|hit| cursor.is_over(hit))
+            && !matches!(
+                event,
+                Event::Mouse(mouse::Event::CursorLeft) | Event::Window(window::Event::Unfocused)
+            );
+        let hover_changed = animation.set_hover(now, hovered);
+        // Playback follows a real native release, never a cancelled or disabled press.
+        let clicked = empty
+            && !shell.is_empty()
+            && hovered
+            && matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                    | Event::Touch(touch::Event::FingerLifted { .. })
+            );
+        if clicked {
+            animation.replay(now);
+        }
+        if hover_changed || clicked {
+            shell.request_redraw();
+        }
+        if visible.is_some() && animation.is_animating(now) {
+            shell.request_redraw_at(now + motion::FRAME_INTERVAL);
+        }
     }
 
     fn mouse_interaction(

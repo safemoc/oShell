@@ -1,6 +1,7 @@
+use crate::style::control::animated as animated_button;
 use iced::{
     Element, Fill,
-    widget::{Space, button, column, container, opaque, row, text},
+    widget::{Space, column, container, opaque, row, text},
 };
 
 use crate::{
@@ -109,11 +110,11 @@ impl Pending {
         };
         let footer = row![
             Space::new().width(Fill),
-            button(ui_text("取消"))
+            animated_button(ui_text("取消"))
                 .style(quiet)
                 .padding([8, 12])
                 .on_press(cancel),
-            button(ui_text(action))
+            animated_button(ui_text(action))
                 .style(primary)
                 .padding([8, 13])
                 .on_press_maybe(self.can_confirm().then_some(confirm)),

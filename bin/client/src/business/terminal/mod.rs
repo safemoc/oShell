@@ -1,3 +1,4 @@
+use crate::style::control::animated as animated_button;
 mod completion;
 mod completion_catalog;
 mod monitor;
@@ -1074,7 +1075,7 @@ impl Terminals {
             container(
                 row![
                     ui_text(error).style(RED.text_style()).width(Fill),
-                    button(ui_text("关闭"))
+                    animated_button(ui_text("关闭"))
                         .style(button::text)
                         .on_press(Message::DismissTerminalError),
                 ]
@@ -1220,7 +1221,7 @@ impl Terminals {
         if split {
             let id = session.terminal.id;
             body = body.push(
-                button(style::caption(session.title.clone()).wrapping(Wrapping::WordOrGlyph))
+                animated_button(style::caption(session.title.clone()).wrapping(Wrapping::WordOrGlyph))
                     .width(Fill)
                     .padding([2, 6])
                     .style(if active { selected } else { quiet })
@@ -1253,7 +1254,7 @@ impl Terminals {
                 self.layout == SplitLayout::SideBySide
             ),
             tooltip(
-                button(style::caption("上下"))
+                animated_button(style::caption("上下"))
                     .style(if self.layout == SplitLayout::Stacked {
                         selected
                     } else {
@@ -1289,10 +1290,10 @@ impl Terminals {
                 }
                 tabs.push(
                     row![
-                        button(ui_text(label))
+                        animated_button(ui_text(label))
                             .style(style)
                             .on_press(Message::Select(id)),
-                        button(ui_text("×"))
+                        animated_button(ui_text("×"))
                             .style(button::text)
                             .padding([4, 6])
                             .on_press(Message::Close(id)),
@@ -1335,15 +1336,15 @@ impl Terminals {
             let width = bounds.width.min(130.0);
             let menu = container(
                 column![
-                    button(ui_text("复制"))
+                    animated_button(ui_text("复制"))
                         .width(Fill)
                         .style(quiet)
                         .on_press_maybe(can_copy.then_some(Message::ContextCopy(id))),
-                    button(ui_text("粘贴"))
+                    animated_button(ui_text("粘贴"))
                         .width(Fill)
                         .style(quiet)
                         .on_press(Message::ContextPaste(id)),
-                    button(ui_text("清除选区"))
+                    animated_button(ui_text("清除选区"))
                         .width(Fill)
                         .style(quiet)
                         .on_press_maybe(can_copy.then_some(Message::ContextClear(id))),
@@ -1418,7 +1419,7 @@ impl Terminals {
             .spacing(6)
             .align_y(iced::Center);
             options = options.push(
-                button(container(content).clip(true))
+                animated_button(container(content).clip(true))
                     .height(25)
                     .width(Fill)
                     .padding([4, 7])
@@ -1476,7 +1477,7 @@ fn terminal_icon_button(
     active: bool,
 ) -> Element<'static, Message> {
     tooltip(
-        button(icon(symbol, if active { TEXT } else { MUTED }, 15))
+        animated_button(icon(symbol, if active { TEXT } else { MUTED }, 15))
             .style(if active { selected } else { quiet })
             .padding(6)
             .on_press(message),

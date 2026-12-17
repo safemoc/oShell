@@ -6,11 +6,12 @@ use std::{
 use iced::{
     Element, Fill, Point, Rectangle, Renderer, Task, Theme, mouse,
     widget::{
-        button, canvas, column, container, progress_bar, row, scrollable, text::Wrapping, tooltip,
+        canvas, column, container, progress_bar, row, scrollable, text::Wrapping, tooltip,
     },
 };
 
 use super::Message;
+use crate::style::control::animated as animated_button;
 use crate::{
     style::{
         ACCENT, BORDER, Icon, LARGE_PANEL, MUTED, RED, SUCCESS, TERMINAL_MONITOR_PANEL, UiColor,
@@ -250,7 +251,8 @@ impl Monitor {
         let header = row![
             caption("系统监控").width(Fill),
             tooltip(
-                button(mark)
+                animated_button(mark)
+                    .without_motion()
                     .style(quiet)
                     .padding([4, 6])
                     .on_press(Message::SampleMonitorNow),
@@ -558,7 +560,7 @@ fn sort_button(
     sort: ProcessSort,
     active: ProcessSort,
 ) -> Element<'static, Message> {
-    button(container(caption(title)).center_x(Fill))
+    animated_button(container(caption(title)).center_x(Fill))
         .padding([3, 5])
         .width(Fill)
         .style(move |theme, status| {
@@ -622,7 +624,7 @@ fn storage_card(data: Option<&Sample>) -> Element<'static, Message> {
 }
 
 fn tab_button(title: &'static str, tab: Tab, active: Tab) -> Element<'static, Message> {
-    button(container(ui_text(title)).center_x(Fill))
+    animated_button(container(ui_text(title)).center_x(Fill))
         .width(Fill)
         .padding([4, 5])
         .style(move |theme, status| {

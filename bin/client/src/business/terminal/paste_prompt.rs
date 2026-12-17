@@ -1,6 +1,7 @@
+use crate::style::control::animated as animated_button;
 use iced::{
     Element, Fill,
-    widget::{Space, button, checkbox, column, container, opaque, row},
+    widget::{Space, checkbox, column, container, opaque, row},
 };
 
 use super::Message;
@@ -29,11 +30,11 @@ impl Pending {
     pub(super) fn view(&self) -> Element<'_, Message> {
         let footer = row![
             Space::new().width(Fill),
-            button(ui_text("取消"))
+            animated_button(ui_text("取消"))
                 .style(quiet)
                 .padding([8, 12])
                 .on_press(Message::ResolvePaste(false)),
-            button(ui_text("粘贴"))
+            animated_button(ui_text("粘贴"))
                 .style(primary)
                 .padding([8, 13])
                 .on_press(Message::ResolvePaste(true)),

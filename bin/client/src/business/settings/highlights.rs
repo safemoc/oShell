@@ -1,7 +1,8 @@
+use crate::style::control::animated as animated_button;
 use iced::{
     Color, Element, Fill, Length,
     widget::{
-        Space, button, column, container, pick_list, rich_text, row, scrollable, span, text_editor,
+        Space, column, container, pick_list, rich_text, row, scrollable, span, text_editor,
         toggler,
     },
 };
@@ -349,7 +350,7 @@ impl Editor {
             .collect::<Vec<_>>();
         let count = self.rules.iter().filter(|rule| rule.enabled).count();
         let list = column(visible.iter().map(|&(index, rule)| {
-            button(
+            animated_button(
                 column![
                     ui_text(format!(
                         "{} {}",
@@ -537,16 +538,16 @@ impl Editor {
         .ok();
         let footer = row![
             action("合并导入", Some(ShowImport)),
-            button(ui_text("复制 JSON").size(13))
+            animated_button(ui_text("复制 JSON").size(13))
                 .style(secondary)
                 .padding([4, 7])
                 .on_press_maybe(copy.map(SettingsMessage::Copy)),
             Space::new().width(Fill),
-            button(ui_text("取消").size(13))
+            animated_button(ui_text("取消").size(13))
                 .style(secondary)
                 .padding([4, 8])
                 .on_press(SettingsMessage::Back),
-            button(ui_text("保存并应用").size(13))
+            animated_button(ui_text("保存并应用").size(13))
                 .style(primary)
                 .padding([4, 8])
                 .on_press(wrap(Save)),
@@ -659,7 +660,7 @@ fn wrap(message: Message) -> SettingsMessage {
 }
 
 fn action<'a>(label: &'static str, message: Option<Message>) -> Element<'a, SettingsMessage> {
-    button(ui_text(label).size(13))
+    animated_button(ui_text(label).size(13))
         .style(secondary)
         .padding([4, 7])
         .on_press_maybe(message.map(wrap))

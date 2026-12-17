@@ -1,3 +1,4 @@
+use crate::style::control::animated as animated_button;
 use std::fmt;
 
 mod host_editor;
@@ -9,7 +10,7 @@ use iced::{
     Border, Color, Element, Fill, Length, Padding, Point, Rectangle, Renderer, Shadow, Shrink,
     Theme, Vector, color, keyboard, mouse, touch,
     widget::{
-        Space, button, canvas, checkbox, column, container, grid, hover, mouse_area, opaque,
+        Space, canvas, checkbox, column, container, grid, hover, mouse_area, opaque,
         pick_list, pin, responsive, row, rule, scrollable, stack, text, tooltip,
     },
 };
@@ -289,7 +290,7 @@ impl Library {
         if let Some(count) = count {
             content = content.push(caption(count.to_string()));
         }
-        button(content)
+        animated_button(content)
             .padding([8, if compact { 5 } else { 11 }])
             .width(Fill)
             .style(if active { selected } else { quiet })
@@ -325,7 +326,7 @@ impl Library {
                 "⌄"
             };
             items = items.push(
-                button(ui_text(mark).align_x(iced::Center).width(Fill))
+                animated_button(ui_text(mark).align_x(iced::Center).width(Fill))
                     .style(quiet)
                     .padding([2, 0])
                     .width(14)
@@ -334,7 +335,7 @@ impl Library {
         }
         items
             .push(
-                button(
+                animated_button(
                     row![
                         container(dot(group_color(group.color))).center_x(15),
                         caption(group.name.clone())
@@ -409,7 +410,7 @@ impl Library {
             container(
                 row![
                     tooltip(
-                        button(icon(Icon::More, TEXT, 18))
+                        animated_button(icon(Icon::More, TEXT, 18))
                             .padding([0, 10])
                             .height(ACTION_HEIGHT)
                             .style(if matches!(self.dialog, Some(Dialog::HostActions)) {
@@ -423,7 +424,7 @@ impl Library {
                             .style(|theme| card(theme, SIDEBAR, 5)),
                         tooltip::Position::Top,
                     ),
-                    button(
+                    animated_button(
                         container(add_host)
                             .height(ACTION_HEIGHT)
                             .center_y(ACTION_HEIGHT),
@@ -463,7 +464,7 @@ impl Library {
                 column![
                     heading("没有匹配的主机"),
                     caption("试试其他名称、地址或标签。"),
-                    button(ui_text("清除筛选"))
+                    animated_button(ui_text("清除筛选"))
                         .style(secondary)
                         .on_press(Message(Event::ClearFilters))
                 ]
@@ -472,7 +473,7 @@ impl Library {
                     Collection::All => column![
                         heading("这里还没有主机"),
                         caption("添加一台 SSH 主机，开始管理连接。"),
-                        button(labeled(Icon::Plus, "新建第一台主机", ACCENT))
+                        animated_button(labeled(Icon::Plus, "新建第一台主机", ACCENT))
                             .style(secondary)
                             .padding([8, 12])
                             .on_press(Message(Event::OpenHost(None)))
@@ -635,7 +636,7 @@ impl Library {
         let mut content = column![toolbar].spacing(8);
         if let Some(group) = self.scope.group() {
             content = content.push(
-                button(
+                animated_button(
                     row![
                         icon(Icon::Close, MUTED, 12),
                         caption(self.inventory.path(group)).wrapping(text::Wrapping::WordOrGlyph),
@@ -650,7 +651,7 @@ impl Library {
         }
         if let Some(tag) = self.scope.tag() {
             content = content.push(
-                button(
+                animated_button(
                     row![
                         icon(Icon::Close, MUTED, 12),
                         caption(format!("标签：{tag}"))
@@ -686,7 +687,7 @@ impl Library {
         .spacing(7)
         .align_y(iced::Center);
         let header: View<'a> = if collapsible {
-            button(
+            animated_button(
                 row![
                     icon(
                         if collapsed {
@@ -770,7 +771,7 @@ impl Library {
                 .map(|(index, &(name, color))| {
                     let active = usize::from(editor.color) == index;
                     iced::widget::tooltip(
-                        button(
+                        animated_button(
                             container(Space::new())
                                 .width(13)
                                 .height(13)
@@ -819,11 +820,11 @@ impl Library {
         }
         let footer = row![
             Space::new().width(Fill),
-            button(ui_text("取消"))
+            animated_button(ui_text("取消"))
                 .style(quiet)
                 .padding([8, 12])
                 .on_press(Message(Event::CloseDialog)),
-            button(ui_text("创建"))
+            animated_button(ui_text("创建"))
                 .style(primary)
                 .padding([8, 12])
                 .on_press(Message(Event::SaveCategory)),
@@ -879,7 +880,7 @@ fn credentials_page<'a>(
 ) -> View<'a> {
     let header = row![
         workspace_heading("凭证库").width(Fill),
-        button(labeled(Icon::Plus, "新增凭证", ON_PRIMARY.into()))
+        animated_button(labeled(Icon::Plus, "新增凭证", ON_PRIMARY.into()))
             .style(primary)
             .padding([8, 14])
             .on_press(Message(Event::OpenCredentialForm)),
@@ -963,7 +964,7 @@ fn credential_row(credential: &SavedCredential) -> View<'_> {
 
 fn credential_form(draft: &CredentialDraft) -> View<'_> {
     let kind_button = |kind, label| {
-        button(container(ui_text(label)).center_x(Fill))
+        animated_button(container(ui_text(label)).center_x(Fill))
             .width(Fill)
             .padding([7, 10])
             .style(if draft.kind == kind {
@@ -1040,11 +1041,11 @@ fn credential_form(draft: &CredentialDraft) -> View<'_> {
     .spacing(12);
     let actions = row![
         Space::new().width(Fill),
-        button(ui_text("取消"))
+        animated_button(ui_text("取消"))
             .style(quiet)
             .padding([8, 12])
             .on_press_maybe((!draft.saving).then_some(Message(Event::CloseDialog))),
-        button(ui_text(if draft.saving {
+        animated_button(ui_text(if draft.saving {
             "保存中…"
         } else {
             "保存"
@@ -1201,11 +1202,11 @@ fn host_list_row(host: &Host, alternate: bool, active: bool, checked: bool, stat
         .align_y(iced::Center)
         .spacing(8);
         let actions = row![
-            button(caption("编辑"))
+            animated_button(caption("编辑"))
                 .style(quiet)
                 .padding([4, 6])
                 .on_press(Message(Event::OpenHost(Some(host.id)))),
-            button(ui_text("连接").style(ACCENT.text_style()))
+            animated_button(ui_text("连接").style(ACCENT.text_style()))
                 .style(quiet)
                 .padding([4, 6])
                 .on_press(Message(Event::Connect(host.id))),
@@ -1290,7 +1291,7 @@ fn host_selection_bar(
         (Icon::Trash, "删除", RED, Event::Noop),
     ] {
         actions = actions.push(
-            button(labeled(glyph, label, color))
+            animated_button(labeled(glyph, label, color))
                 .padding([4, 5])
                 .style(quiet)
                 .on_press(Message(action)),
@@ -1298,7 +1299,7 @@ fn host_selection_bar(
     }
     let actions = actions
         .push(
-            button(labeled(
+            animated_button(labeled(
                 Icon::Tasks,
                 if all_selected {
                     "取消全选"
@@ -1312,7 +1313,7 @@ fn host_selection_bar(
             .on_press(Message(Event::ToggleAllHosts(ids))),
         )
         .push(
-            button(labeled(Icon::Close, "取消", MUTED))
+            animated_button(labeled(Icon::Close, "取消", MUTED))
                 .padding([4, 5])
                 .style(quiet)
                 .on_press(Message(Event::ClearHostSelection)),
@@ -1363,7 +1364,7 @@ fn host_card(host: &Host, active: bool, checked: bool, status_elapsed: f32) -> V
                 status_light(host.status).dot(status_elapsed),
                 caption(host.status.label()),
                 Space::new().width(Fill),
-                button(caption("连接").style(ACCENT.text_style()))
+                animated_button(caption("连接").style(ACCENT.text_style()))
                     .padding([3, 10])
                     .style(|theme, status| {
                         let mut style = secondary(theme, status);
@@ -1538,7 +1539,7 @@ fn host_detail_actions(id: i64, position: Point, can_probe: bool) -> View<'stati
                 (Icon::Notebook, "查看笔记", Some(Event::ViewHostNotes(id))),
             ];
             let menu = column(items.into_iter().map(|(glyph, label, event)| {
-                button(labeled(glyph, label, TEXT))
+                animated_button(labeled(glyph, label, TEXT))
                     .padding([5, 8])
                     .width(Fill)
                     .style(quiet)
@@ -1597,7 +1598,7 @@ fn host_context_menu(id: i64, favorite: bool, width: f32, height: f32) -> View<'
             TEXT
         };
         menu = menu.push(
-            button(
+            animated_button(
                 row![
                     labeled(glyph, label, color),
                     Space::new().width(Fill),
@@ -1661,7 +1662,7 @@ fn host_actions_menu(can_refresh: bool) -> View<'static> {
             menu = menu.push(container(rule::horizontal(1)).padding([4, 3]));
         }
         menu = menu.push(
-            button(labeled(glyph, label, TEXT))
+            animated_button(labeled(glyph, label, TEXT))
                 .padding([6, 8])
                 .width(Fill)
                 .style(quiet)
@@ -1682,7 +1683,7 @@ fn control_icon(glyph: Icon, label: &'static str, action: Event, active: bool) -
     .into()
 }
 
-fn icon_button(glyph: Icon, action: Event, active: bool) -> button::Button<'static, Message> {
+fn icon_button(glyph: Icon, action: Event, active: bool) -> crate::style::control::Button<'static, Message> {
     let tint = if matches!(glyph, Icon::StarFilled) {
         FAVORITE_BLUE
     } else if active {
@@ -1690,7 +1691,7 @@ fn icon_button(glyph: Icon, action: Event, active: bool) -> button::Button<'stat
     } else {
         MUTED
     };
-    button(icon(glyph, tint, 15))
+    animated_button(icon(glyph, tint, 15))
         .padding([5, 7])
         .style(if active { selected } else { quiet })
         .on_press(Message(action))
@@ -1699,7 +1700,7 @@ fn icon_button(glyph: Icon, action: Event, active: bool) -> button::Button<'stat
 fn section_title(label: &'static str, kind: Category, enabled: bool) -> View<'static> {
     let mut title = row![
         section_heading(label).width(Fill),
-        button(icon(Icon::Plus, MUTED, 14))
+        animated_button(icon(Icon::Plus, MUTED, 14))
             .style(quiet)
             .padding(5)
             .on_press(Message(if enabled {
@@ -1736,7 +1737,7 @@ fn host_notes_dialog(host: &Host) -> View<'_> {
         .spacing(8)
         .into(),
         container(
-            button(ui_text("关闭"))
+            animated_button(ui_text("关闭"))
                 .style(secondary)
                 .padding([6, 12])
                 .on_press(Message(Event::CloseDialog)),
@@ -1757,7 +1758,7 @@ fn dialog<'a>(
 ) -> View<'a> {
     let heading = row![
         heading(title).width(Fill),
-        button(icon(Icon::Close, MUTED, 16))
+        animated_button(icon(Icon::Close, MUTED, 16))
             .style(quiet)
             .padding(6)
             .on_press(Message(Event::CloseDialog))
