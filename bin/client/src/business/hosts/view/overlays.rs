@@ -1,8 +1,7 @@
-use crate::style::control::animated as animated_button;
 use iced::{
     Fill, Length, Padding, Shrink,
     widget::{
-        Space, column, container, mouse_area, opaque, pick_list, pin, responsive, row,
+        Space, button, column, container, mouse_area, opaque, pick_list, pin, responsive, row,
         scrollable, stack, text,
     },
 };
@@ -29,7 +28,7 @@ impl Library {
         let tabs = row([("分组", Category::Group), ("标签", Category::Tag)].map(
             |(label, kind)| {
                 let active = manager.kind == kind;
-                animated_button(container(ui_text(label)).center_x(Fill))
+                button(container(ui_text(label)).center_x(Fill))
                     .width(Fill)
                     .padding([3, 8])
                     .style(if active { secondary } else { quiet })
@@ -157,7 +156,7 @@ impl Library {
                 .style(|theme| surface(theme, SIDEBAR, 7)),
             panels,
             container(
-                animated_button(labeled(Icon::Check, "完成", ON_PRIMARY.into()))
+                button(labeled(Icon::Check, "完成", ON_PRIMARY.into()))
                     .style(primary)
                     .padding([6, 10])
                     .on_press(Message(Event::CloseDialog))
@@ -217,7 +216,7 @@ impl Library {
             .cloned();
         let swatches = row(GROUP_COLORS.iter().enumerate().map(|(index, &(_, color))| {
             let active = usize::from(draft.color) == index;
-            animated_button(
+            button(
                 container(Space::new().width(15).height(15))
                     .style(move |theme| surface(theme, color, 5)),
             )
@@ -407,7 +406,7 @@ impl Library {
         let new_tag = editor.new_tag(&self.inventory.tags);
         if let Some(name) = new_tag {
             choices = choices.push(
-                animated_button(
+                button(
                     row![
                         icon(Icon::Plus, ACCENT, 14),
                         ui_text(format!("新建「{name}」")).wrapping(text::Wrapping::WordOrGlyph)
@@ -464,11 +463,11 @@ impl Library {
         };
         let footer = row![
             status.width(Fill).wrapping(text::Wrapping::WordOrGlyph),
-            animated_button(ui_text("取消"))
+            button(ui_text("取消"))
                 .style(quiet)
                 .padding([6, 8])
                 .on_press(Message(Event::CloseDialog)),
-            animated_button(ui_text("应用"))
+            button(ui_text("应用"))
                 .style(primary)
                 .padding([6, 12])
                 .on_press_maybe(changed.then_some(Message(Event::ApplyHostTags))),
@@ -527,16 +526,16 @@ impl Library {
                 .align_y(iced::Center)
                 .spacing(6),
             row![
-                animated_button(ui_text("打开终端").color(ON_PRIMARY))
+                button(ui_text("打开终端").color(ON_PRIMARY))
                     .style(primary)
                     .padding([5, 9])
                     .on_press(Message(Event::Connect(id))),
-                animated_button(ui_text("文件"))
+                button(ui_text("文件"))
                     .style(secondary)
                     .padding([5, 9])
                     .on_press(Message(Event::Noop)),
                 outline_action(Icon::Star, "", TEXT, Event::Noop),
-                animated_button(icon(Icon::More, TEXT, 17))
+                button(icon(Icon::More, TEXT, 17))
                     .style(if actions_open { selected } else { secondary })
                     .padding([4, 7])
                     .on_press(Message(Event::OpenHostDetailActions(id))),
@@ -660,7 +659,7 @@ fn category_row<'a>(
     active: bool,
     event: Event,
 ) -> View<'a> {
-    animated_button(
+    button(
         row![
             Space::new().width((depth.min(6) * 11) as u32),
             dot(color),
@@ -706,7 +705,7 @@ fn outline_action(glyph: Icon, label: &'static str, color: UiColor, event: Event
     } else {
         labeled(glyph, label, color)
     };
-    animated_button(content)
+    button(content)
         .style(|theme, status| {
             let mut style = secondary(theme, status);
             style.border.width = 1.0;

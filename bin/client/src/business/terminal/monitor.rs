@@ -11,7 +11,6 @@ use iced::{
 };
 
 use super::{Message, collection_glow};
-use crate::style::control::animated as animated_button;
 use crate::{
     style::{
         ACCENT, BORDER, Icon, LARGE_PANEL, MUTED, RED, SUCCESS, TERMINAL_MONITOR_PANEL, UiColor,
@@ -557,7 +556,7 @@ fn sort_button(
     sort: ProcessSort,
     active: ProcessSort,
 ) -> Element<'static, Message> {
-    animated_button(container(caption(title)).center_x(Fill))
+    button(container(caption(title)).center_x(Fill))
         .padding([3, 5])
         .width(Fill)
         .style(move |theme, status| {
@@ -621,7 +620,7 @@ fn storage_card(data: Option<&Sample>) -> Element<'static, Message> {
 }
 
 fn tab_button(title: &'static str, tab: Tab, active: Tab) -> Element<'static, Message> {
-    animated_button(container(ui_text(title)).center_x(Fill))
+    button(container(ui_text(title)).center_x(Fill))
         .width(Fill)
         .padding([4, 5])
         .style(move |theme, status| {
@@ -847,8 +846,7 @@ fn collection_button(
     } else {
         icon(Icon::Refresh, MUTED, 15).into()
     };
-    let control = animated_button(container(mark).center_x(16).center_y(16))
-        .without_motion()
+    let control = button(container(mark).center_x(16).center_y(16))
         .style(move |theme, status| collection_style(theme, status, enabled))
         .padding([4, 6])
         .on_press(Message::ToggleMonitorCollection);

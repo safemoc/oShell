@@ -1,5 +1,4 @@
 pub(crate) mod control;
-mod motion;
 pub(crate) mod panel;
 pub(crate) mod status_dot;
 
@@ -603,11 +602,6 @@ pub(crate) fn icon<'a, M: 'a>(kind: Icon, color: impl Into<UiColor>, size: u32) 
     } else {
         ""
     };
-    let (path, moving_part) = match kind {
-        Icon::Trash => ("M6 7l1 13h10l1-13M10 10v7m4-7v7", Some("M4 7h16M9 7V4h6v3")),
-        Icon::Copy => ("M16 4H4v12", Some("M8 8h12v12H8z")),
-        _ => (path, None),
-    };
     let markup = if matches!(kind, Icon::Plus) {
         // A filled cross avoids subpixel loss of one arm at small icon sizes.
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="white" d="M10.5 4h3v6.5H20v3h-6.5V20h-3v-6.5H4v-3h6.5z"/></svg>"#.to_owned()
@@ -620,14 +614,13 @@ pub(crate) fn icon<'a, M: 'a>(kind: Icon, color: impl Into<UiColor>, size: u32) 
             r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{path}{rays}" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
         )
     };
-    let moving_part = moving_part.map(|path| {
-        svg::Handle::from_memory(format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{path}" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
-        ).into_bytes())
-    });
-    Element::new(motion::Glyph::new(
-        kind, svg::Handle::from_memory(markup.into_bytes()), moving_part, color, size,
-    ))
+    svg(svg::Handle::from_memory(markup.into_bytes()))
+        .width(size)
+        .height(size)
+        .style(move |theme, _| svg::Style {
+            color: Some(color.resolve(theme)),
+        })
+        .into()
 }
 
 #[cfg(test)]
