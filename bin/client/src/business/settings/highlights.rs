@@ -1,7 +1,7 @@
 use iced::{
     Color, Element, Fill, Length,
     widget::{
-        Space, button, column, container, pick_list, rich_text, row, scrollable, span, text_editor,
+        Space, column, container, responsive, rich_text, row, scrollable, span, text_editor,
         toggler,
     },
 };
@@ -13,8 +13,10 @@ use crate::{
     },
     config,
     style::{
-        self, PANEL, RED, TEXT, caption, heading, input, primary, quiet, secondary, selected,
-        surface, ui_input, ui_text,
+        self, ACCENT, ACCENT_SURFACE, FIELD, HOSTS_PANEL, Icon, LARGE_PANEL, MUTED, PANEL, RED,
+        SPACE_LG, SPACE_MD, SPACE_SM, TEXT, Type, caption, control::button, heading, icon, input,
+        line_height, primary, quiet, secondary, selected, type_size, ui_editor, ui_input,
+        ui_pick_list, ui_text,
     },
 };
 
@@ -335,6 +337,14 @@ impl Editor {
     }
 
     pub(super) fn view(&self) -> Element<'_, SettingsMessage> {
+        responsive(move |size| {
+            let layout = EditorLayout::for_width(size.width);
+            style::panel::workspace(row![self.rule_panel(layout), self.workspace_panel(layout),])
+        })
+        .into()
+    }
+
+    fn rule_panel(&self, layout: EditorLayout) -> Element<'_, SettingsMessage> {
         use Message::*;
         let query = self.filter.trim().to_lowercase();
         let visible = self
@@ -349,258 +359,361 @@ impl Editor {
             .collect::<Vec<_>>();
         let count = self.rules.iter().filter(|rule| rule.enabled).count();
         let list = column(visible.iter().map(|&(index, rule)| {
+            let active = self.selected == Some(index);
             button(
-                column![
-                    ui_text(format!(
-                        "{} {}",
-                        if rule.enabled { "✓" } else { "○" },
-                        rule.name
-                    ))
-                    .size(13),
-                    caption(format!(
-                        "{} · {} · {}",
-                        if rule.preset.is_some() {
-                            "预设"
+                row![
+                    style::leading_icon(
+                        if rule.enabled {
+                            Icon::Check
                         } else {
-                            "自定义"
+                            Icon::Code
                         },
-                        if rule.enabled { "已启用" } else { "停用" },
-                        rule.kind
-                    )),
+                        if rule.enabled && active {
+                            ACCENT
+                        } else {
+                            MUTED
+                        },
+                    ),
+                    column![
+                        ui_text(&rule.name).wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                        caption(format!(
+                            "{} · {} · {}",
+                            if rule.preset.is_some() {
+                                "预设"
+                            } else {
+                                "自定义"
+                            },
+                            if rule.enabled { "已启用" } else { "停用" },
+                            rule.kind,
+                        ))
+                        .size(type_size(Type::Small)),
+                    ]
+                    .spacing(2)
+                    .width(Fill),
                 ]
-                .spacing(3),
+                .align_y(iced::Alignment::Start)
+                .spacing(u32::from(SPACE_SM)),
             )
+            .padding([SPACE_SM, SPACE_SM])
             .width(Fill)
-            .padding([5, 8])
-            .style(if self.selected == Some(index) {
-                selected
-            } else {
-                quiet
-            })
+            .style(if active { selected } else { quiet })
             .on_press(wrap(Select(index)))
             .into()
         }))
         .spacing(2);
-        let left = column![
-            ui_text("查找高亮规则"),
-            field_input("搜索规则名称或内容", &self.filter, Filter),
-            caption(format!(
-                "{} / {} 条规则 · {count} 条启用",
-                visible.len(),
-                self.rules.len()
-            )),
-            scrollable(list).height(Fill),
-            row![
-                action("＋ 新建", (self.rules.len() < MAX_RULES).then_some(Add)),
-                action(
-                    "复制",
-                    (self.selected.is_some() && self.rules.len() < MAX_RULES).then_some(Duplicate)
-                ),
-                action("删除", self.selected.map(|_| Delete)),
-            ]
-            .spacing(4)
-            .wrap(),
-            action("＋ 补回缺失预设", Some(RestorePresets)),
-            caption("保留已有规则的修改与停用状态"),
-        ]
-        .spacing(7)
-        .height(Fill);
-        let form: Element<'_, SettingsMessage> = if let Some(rule) =
-            self.selected.and_then(|i| self.rules.get(i))
-        {
-            column![
+        let search = style::panel::card(
+            container(
                 row![
-                    field("规则名称", field_input("名称", &rule.name, Name)),
-                    field(
-                        "匹配内容",
-                        field_input("正则或普通文本", &rule.pattern, Pattern)
-                    )
+                    icon(Icon::Search, MUTED, 14),
+                    ui_input("搜索规则", &self.filter)
+                        .style(style::inline_input)
+                        .padding([6, 4])
+                        .on_input(|value| wrap(Filter(value))),
                 ]
-                .spacing(7),
-                row![
-                    field(
-                        "匹配方式",
-                        pick_list(self::Kind::ALL, Some(rule.kind), |v| wrap(Kind(v))).width(Fill)
-                    ),
-                    field(
-                        "高亮范围",
-                        pick_list(self::Coverage::ALL, Some(rule.coverage), |v| wrap(
-                            Coverage(v)
-                        ))
-                        .width(Fill)
-                    ),
-                    field(
-                        "应用范围",
-                        pick_list(self::Scope::ALL, Some(rule.scope), |v| wrap(Scope(v)))
-                            .width(Fill)
-                    ),
-                ]
-                .spacing(7),
-                caption("普通终端生效；Vim、top 等备用屏幕保留原样。"),
-                row![
-                    field("优先级", field_input("0", &rule.priority, Priority)),
-                    field(
-                        "文字颜色",
-                        field_input("保留原色 / #RRGGBB", &rule.foreground, Foreground)
-                    ),
-                    field(
-                        "背景颜色",
-                        field_input("保留原色 / #RRGGBB", &rule.background, Background)
-                    ),
-                ]
-                .spacing(7),
-                row![
-                    caption("常用颜色").width(Fill),
-                    pick_list(Swatch::ALL, None::<Swatch>, |v: Swatch| wrap(Foreground(
-                        v.value()
-                    )))
-                    .placeholder("文字颜色")
-                    .width(Fill),
-                    pick_list(Swatch::ALL, None::<Swatch>, |v: Swatch| wrap(Background(
-                        v.value()
-                    )))
-                    .placeholder("背景颜色")
-                    .width(Fill),
-                ]
-                .spacing(7)
                 .align_y(iced::Center)
-                .wrap(),
-                caption("优先级越大越先匹配；颜色留空则保留终端原色。"),
-                row![
-                    column![
-                        switch("启用", rule.enabled, Enabled),
-                        switch("粗体", rule.bold, Bold)
-                    ]
-                    .width(Fill)
-                    .spacing(5),
-                    column![
-                        switch("区分大小写", rule.case_sensitive, Case),
-                        switch("下划线", rule.underline, Underline)
-                    ]
-                    .width(Fill)
-                    .spacing(5),
-                ]
-                .spacing(8),
-            ]
-            .spacing(8)
+                .spacing(4),
+            )
+            .padding([0, SPACE_SM])
+            .width(Fill),
+            FIELD,
+            8.0,
+        );
+        let listing: Element<'_, _> = if visible.is_empty() {
+            caption(if self.rules.is_empty() {
+                "暂无规则"
+            } else {
+                "没有匹配的规则"
+            })
             .into()
         } else {
-            caption("还没有规则。可以新建或补回预设。").into()
+            list.into()
         };
+        container(style::panel::continuous(
+            container(
+                column![
+                    row![
+                        heading("高亮规则")
+                            .size(type_size(Type::Section))
+                            .width(Fill),
+                        command(
+                            Icon::Plus,
+                            "新建",
+                            (self.rules.len() < MAX_RULES).then_some(wrap(Add)),
+                            false
+                        ),
+                    ]
+                    .spacing(4)
+                    .align_y(iced::Center),
+                    search,
+                    caption(format!(
+                        "{} / {} 条 · {count} 条启用",
+                        visible.len(),
+                        self.rules.len()
+                    ))
+                    .size(type_size(Type::Small)),
+                    scrollable(listing).height(Fill).width(Fill),
+                    row![
+                        command(
+                            Icon::Copy,
+                            "复制",
+                            (self.selected.is_some() && self.rules.len() < MAX_RULES)
+                                .then_some(wrap(Duplicate)),
+                            false
+                        ),
+                        command(
+                            Icon::Trash,
+                            "删除",
+                            self.selected.map(|_| wrap(Delete)),
+                            false
+                        ),
+                    ]
+                    .spacing(4)
+                    .wrap(),
+                    command(
+                        Icon::Plus,
+                        "补回缺失预设",
+                        Some(wrap(RestorePresets)),
+                        false
+                    ),
+                    caption("不会覆盖已编辑或停用的规则").size(type_size(Type::Small)),
+                ]
+                .spacing(u32::from(SPACE_SM))
+                .height(Fill),
+            )
+            .padding(layout.inset)
+            .width(Fill)
+            .height(Fill)
+            .into(),
+            HOSTS_PANEL,
+        ))
+        .width(Length::Fixed(layout.sidebar))
+        .height(Fill)
+        .into()
+    }
+
+    fn workspace_panel(&self, layout: EditorLayout) -> Element<'_, SettingsMessage> {
+        use Message::*;
+        let form: Element<'_, SettingsMessage> =
+            if let Some(rule) = self.selected.and_then(|i| self.rules.get(i)) {
+                let name = field("规则名称", field_input("名称", &rule.name, Name));
+                let pattern = field(
+                    "匹配内容",
+                    field_input("正则或普通文本", &rule.pattern, Pattern),
+                );
+                let kind = field(
+                    "匹配方式",
+                    ui_pick_list(self::Kind::ALL, Some(rule.kind), |v| wrap(Kind(v))),
+                );
+                let coverage = field(
+                    "高亮范围",
+                    ui_pick_list(self::Coverage::ALL, Some(rule.coverage), |v| {
+                        wrap(Coverage(v))
+                    }),
+                );
+                let scope = field(
+                    "应用范围",
+                    ui_pick_list(self::Scope::ALL, Some(rule.scope), |v| wrap(Scope(v))),
+                );
+                let match_fields = if layout.compact {
+                    column![
+                        row![name, kind].spacing(u32::from(SPACE_SM)),
+                        pattern,
+                        row![coverage, scope].spacing(u32::from(SPACE_SM))
+                    ]
+                } else {
+                    column![
+                        row![name, pattern].spacing(u32::from(SPACE_SM)),
+                        row![kind, coverage, scope].spacing(u32::from(SPACE_SM))
+                    ]
+                };
+                let priority = field("优先级", field_input("0", &rule.priority, Priority));
+                let fg = field(
+                    "文字颜色",
+                    column![
+                        field_input("保留原色 / #RRGGBB", &rule.foreground, Foreground),
+                        ui_pick_list(Swatch::ALL, None::<Swatch>, |v| wrap(Foreground(v.value())))
+                            .placeholder("常用文字颜色"),
+                    ]
+                    .spacing(4),
+                );
+                let bg = field(
+                    "背景颜色",
+                    column![
+                        field_input("保留原色 / #RRGGBB", &rule.background, Background),
+                        ui_pick_list(Swatch::ALL, None::<Swatch>, |v| wrap(Background(v.value())))
+                            .placeholder("常用背景颜色"),
+                    ]
+                    .spacing(4),
+                );
+                let color_fields = if layout.compact {
+                    column![priority, row![fg, bg].spacing(u32::from(SPACE_SM))]
+                        .spacing(u32::from(SPACE_SM))
+                } else {
+                    column![row![priority, fg, bg].spacing(u32::from(SPACE_SM))]
+                };
+                column![
+                    section(
+                        Icon::Search,
+                        "匹配规则",
+                        match_fields
+                            .spacing(u32::from(SPACE_SM))
+                            .push(caption("适用于普通终端；Vim、top 等备用屏幕保留原样。"))
+                    ),
+                    section(
+                        Icon::Pencil,
+                        "高亮样式",
+                        column![
+                            color_fields,
+                            caption("优先级越大越先匹配，留空保留终端原色。"),
+                            row![
+                                column![
+                                    switch("启用", rule.enabled, Enabled),
+                                    switch("粗体", rule.bold, Bold)
+                                ]
+                                .width(Fill)
+                                .spacing(u32::from(SPACE_SM)),
+                                column![
+                                    switch("区分大小写", rule.case_sensitive, Case),
+                                    switch("下划线", rule.underline, Underline)
+                                ]
+                                .width(Fill)
+                                .spacing(u32::from(SPACE_SM)),
+                            ]
+                            .spacing(u32::from(SPACE_SM)),
+                        ]
+                        .spacing(u32::from(SPACE_SM))
+                    ),
+                ]
+                .spacing(u32::from(SPACE_MD))
+                .into()
+            } else {
+                section(
+                    Icon::Search,
+                    "匹配规则",
+                    caption("还没有规则。可以新建或补回预设。"),
+                )
+            };
         let (preview, matches) = self.preview();
-        let mut right = column![
-            form,
-            heading("测试文本").size(15),
-            caption("仅预览，不发送到终端"),
-            text_editor(&self.preview_text)
-                .height(91)
-                .on_action(|a| wrap(PreviewEdit(a))),
-            heading("实时效果预览").size(15),
-            row![
-                pick_list(self::PreviewMode::ALL, Some(self.preview_mode), |m| wrap(
-                    PreviewMode(m)
-                ))
-                .width(Fill),
-                pick_list(self::PreviewTheme::ALL, Some(self.preview_theme), |m| wrap(
-                    PreviewTheme(m)
-                ))
-                .width(Fill),
-                pick_list(self::PreviewTarget::ALL, Some(self.preview_target), |m| {
-                    wrap(PreviewTarget(m))
-                })
-                .width(Fill),
+        let preview_mode = ui_pick_list(self::PreviewMode::ALL, Some(self.preview_mode), |m| {
+            wrap(PreviewMode(m))
+        });
+        let preview_theme = ui_pick_list(self::PreviewTheme::ALL, Some(self.preview_theme), |m| {
+            wrap(PreviewTheme(m))
+        });
+        let preview_target =
+            ui_pick_list(self::PreviewTarget::ALL, Some(self.preview_target), |m| {
+                wrap(PreviewTarget(m))
+            });
+        let preview_controls: Element<'_, _> = if layout.compact {
+            column![
+                row![preview_mode, preview_theme].spacing(u32::from(SPACE_SM)),
+                preview_target
             ]
-            .spacing(5)
-            .wrap(),
-            preview,
-            caption(format!("可见样例命中 {matches} 处 · 保存后应用到终端")),
+            .spacing(u32::from(SPACE_SM))
+            .into()
+        } else {
+            row![preview_mode, preview_theme, preview_target]
+                .spacing(u32::from(SPACE_SM))
+                .into()
+        };
+        let mut body = column![
+            form,
+            section(
+                Icon::Terminal,
+                "实时预览",
+                column![
+                    caption("测试文本仅用于预览，不会发送到终端。"),
+                    ui_editor(&self.preview_text)
+                        .height(94)
+                        .on_action(|a| wrap(PreviewEdit(a))),
+                    preview_controls,
+                    preview,
+                    caption(format!("样例命中 {matches} 处 · 保存后应用到终端"))
+                        .size(type_size(Type::Small)),
+                ]
+                .spacing(u32::from(SPACE_SM))
+            ),
         ]
-        .spacing(8);
+        .spacing(u32::from(SPACE_MD));
         if let Err(error) = &self.preview_plan {
-            right = right.push(ui_text(error).style(RED.text_style()));
+            body = body.push(ui_text(error).style(RED.text_style()));
         }
         if let Some(import) = &self.import_text {
-            right = right.push(
+            body = body.push(section(
+                Icon::Download,
+                "合并导入",
                 column![
-                    caption("粘贴导出的规则 JSON；保留现有规则"),
-                    text_editor(import)
+                    caption("粘贴导出的规则 JSON；保留现有规则。"),
+                    ui_editor(import)
                         .height(100)
                         .on_action(|a| wrap(ImportEdit(a))),
-                    action("合并到草稿", Some(MergeImport)),
+                    command(Icon::Plus, "合并到草稿", Some(wrap(MergeImport)), false),
                 ]
-                .spacing(6),
-            );
+                .spacing(u32::from(SPACE_SM)),
+            ));
         }
         let copy = serde_json::to_string_pretty(&Stored {
             rules: self.rules.clone(),
         })
         .ok();
         let footer = row![
-            action("合并导入", Some(ShowImport)),
-            button(ui_text("复制 JSON").size(13))
-                .style(secondary)
-                .padding([4, 7])
-                .on_press_maybe(copy.map(SettingsMessage::Copy)),
-            Space::new().width(Fill),
-            button(ui_text("取消").size(13))
-                .style(secondary)
-                .padding([4, 8])
-                .on_press(SettingsMessage::Back),
-            button(ui_text("保存并应用").size(13))
-                .style(primary)
-                .padding([4, 8])
-                .on_press(wrap(Save)),
-        ]
-        .spacing(6)
-        .align_y(iced::Center)
-        .wrap();
-        let mut page = column![
-            heading("终端自定义高亮"),
-            caption("选择规则、调整样式并预览。保存后才会改变终端输出。"),
             row![
-                style::panel::card(
-                    container(left)
-                        .padding(9)
-                        .width(Length::Fixed(217.0))
-                        .height(Fill),
-                    PANEL,
-                    9.0
-                ),
-                style::panel::card(
-                    container(scrollable(right).height(Fill))
-                        .padding(10)
-                        .width(Fill)
-                        .height(Fill),
-                    PANEL,
-                    9.0
+                command(Icon::Download, "合并导入", Some(wrap(ShowImport)), false),
+                command(
+                    Icon::Copy,
+                    "复制 JSON",
+                    copy.map(SettingsMessage::Copy),
+                    false
                 ),
             ]
-            .spacing(8)
-            .height(Fill),
-            footer,
+            .spacing(4),
+            Space::new().width(Fill),
+            row![
+                command(Icon::Close, "取消", Some(SettingsMessage::Back), false),
+                command(Icon::Check, "保存并应用", Some(wrap(Save)), true),
+            ]
+            .spacing(4),
         ]
-        .spacing(8);
+        .spacing(4)
+        .align_y(iced::Center);
+        let header = row![
+            style::panel::card(
+                container(icon(Icon::Code, ACCENT, 21)).padding(9),
+                ACCENT_SURFACE,
+                9.0
+            ),
+            column![
+                caption("设置 / 终端").size(type_size(Type::Small)),
+                heading("终端自定义高亮").size(type_size(Type::Title)),
+            ]
+            .spacing(3)
+            .width(Fill),
+        ]
+        .spacing(u32::from(SPACE_MD))
+        .align_y(iced::Center);
+        let mut page = column![header, scrollable(body).height(Fill).width(Fill), footer,]
+            .spacing(u32::from(SPACE_MD))
+            .height(Fill);
         if let Some(notice) = &self.notice {
             page = page.push(caption(notice));
         }
-        style::panel::card(
-            container(page).width(Fill).height(Fill).padding(12),
-            PANEL,
-            12.0,
+        style::panel::continuous(
+            container(page)
+                .padding(layout.inset)
+                .width(Fill)
+                .height(Fill)
+                .into(),
+            LARGE_PANEL,
         )
     }
 
     fn preview(&self) -> (Element<'_, SettingsMessage>, usize) {
         let sample = self.preview_text.text();
         let font = config::typography().font();
-        let (background, fg) = if self.preview_theme == PreviewTheme::Dark {
-            (Color::from_rgb8(9, 16, 25), Color::from_rgb8(217, 225, 236))
-        } else {
-            (
-                Color::from_rgb8(240, 244, 249),
-                Color::from_rgb8(36, 48, 62),
-            )
-        };
+        let palette =
+            crate::system::terminal::color_palette(self.preview_theme == PreviewTheme::Light);
+        let background = preview_color(&palette.background, Color::BLACK);
+        let fg = preview_color(&palette.foreground, Color::WHITE);
         let mut count = 0;
         let lines = sample
             .lines()
@@ -640,30 +753,111 @@ impl Editor {
                     );
                 }
                 chunks.push(span(line[bytes..].to_owned()).font(font).color(fg));
-                rich_text::<(), _, _, _>(chunks).size(13).into()
+                rich_text::<(), _, _, _>(chunks)
+                    .size(type_size(Type::Body))
+                    .line_height(line_height())
+                    .into()
             })
             .collect::<Vec<Element<'_, SettingsMessage>>>();
         (
-            container(scrollable(column(lines).spacing(1)).height(112))
-                .padding(8)
-                .width(Fill)
-                .style(move |theme| surface(theme, background, 5))
-                .into(),
+            style::panel::card(
+                container(
+                    scrollable(column(lines).spacing(1).width(Fill))
+                        .height(116)
+                        .width(Fill),
+                )
+                .padding(SPACE_SM)
+                .width(Fill),
+                background.into(),
+                8.0,
+            ),
             count,
         )
     }
+}
+
+fn preview_color(hex: &str, fallback: Color) -> Color {
+    hex.strip_prefix('#')
+        .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+        .map_or(fallback, |rgb| {
+            Color::from_rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+        })
 }
 
 fn wrap(message: Message) -> SettingsMessage {
     SettingsMessage::Highlight(message)
 }
 
-fn action<'a>(label: &'static str, message: Option<Message>) -> Element<'a, SettingsMessage> {
-    button(ui_text(label).size(13))
-        .style(secondary)
-        .padding([4, 7])
-        .on_press_maybe(message.map(wrap))
-        .into()
+#[derive(Clone, Copy)]
+struct EditorLayout {
+    compact: bool,
+    inset: u16,
+    sidebar: f32,
+}
+
+impl EditorLayout {
+    fn for_width(width: f32) -> Self {
+        let compact = width < 840.0;
+        Self {
+            compact,
+            inset: if compact { SPACE_MD } else { SPACE_LG },
+            sidebar: if compact { 166.0 } else { 220.0 },
+        }
+    }
+}
+
+fn section<'a>(
+    glyph: Icon,
+    title: &'static str,
+    body: impl Into<Element<'a, SettingsMessage>>,
+) -> Element<'a, SettingsMessage> {
+    style::panel::card(
+        container(
+            column![
+                row![
+                    icon(glyph, ACCENT, 16),
+                    heading(title).size(type_size(Type::Section))
+                ]
+                .align_y(iced::Center)
+                .spacing(u32::from(SPACE_SM)),
+                body.into(),
+            ]
+            .spacing(u32::from(SPACE_MD)),
+        )
+        .padding(SPACE_MD)
+        .width(Fill),
+        PANEL,
+        10.0,
+    )
+}
+
+fn command<'a>(
+    glyph: Icon,
+    label: &'static str,
+    message: Option<SettingsMessage>,
+    emphasis: bool,
+) -> Element<'a, SettingsMessage> {
+    button(
+        row![
+            icon(
+                glyph,
+                if emphasis {
+                    style::ON_PRIMARY.into()
+                } else {
+                    MUTED
+                },
+                13
+            ),
+            ui_text(label).size(type_size(Type::Body)),
+        ]
+        .align_y(iced::Center)
+        .spacing(4),
+    )
+    .compact()
+    .style(if emphasis { primary } else { secondary })
+    .padding([4, SPACE_SM])
+    .on_press_maybe(message)
+    .into()
 }
 
 fn field_input<'a>(
@@ -672,7 +866,7 @@ fn field_input<'a>(
     on_input: impl Fn(String) -> Message + 'a,
 ) -> Element<'a, SettingsMessage> {
     ui_input(placeholder, value)
-        .padding(6)
+        .padding([6, SPACE_SM])
         .style(input)
         .width(Fill)
         .on_input(move |value| wrap(on_input(value)))
@@ -697,7 +891,10 @@ fn switch<'a>(
     toggler(value)
         .label(label)
         .size(16)
-        .text_size(13)
+        .font(config::typography().font())
+        .text_size(type_size(Type::Body))
+        .text_line_height(line_height())
+        .text_shaping(iced::widget::text::Shaping::Advanced)
         .on_toggle(move |value| wrap(on_toggle(value)))
         .into()
 }
