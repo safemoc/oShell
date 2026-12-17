@@ -1,3 +1,4 @@
+mod collection_glow;
 mod completion;
 mod completion_catalog;
 mod monitor;
@@ -136,7 +137,7 @@ pub(crate) enum Message {
     CancelSshPrompt,
     ToggleMonitor,
     RefreshMonitor,
-    SampleMonitorNow,
+    ToggleMonitorCollection,
     SelectMonitorTab(monitor::Tab),
     SortMonitorProcesses(monitor::ProcessSort),
     MonitorSample {
@@ -728,10 +729,10 @@ impl Terminals {
                 self.monitor_frame = Instant::now();
                 self.monitor_visibility.go_mut(open, self.monitor_frame);
                 if open {
-                    return (Navigation::Stay, self.refresh_monitor(active));
+                    self.monitor.sync(self.monitor_target(active));
+                } else {
+                    self.monitor.set_collecting(false);
                 }
-                // Stop sampling now; retain the last image through the closing slide.
-                self.monitor.discard_pending();
                 Navigation::Stay
             }
             Message::SelectMonitorTab(tab) => {
@@ -746,12 +747,13 @@ impl Terminals {
                 return (Navigation::Stay, self.refresh_monitor(active));
             }
             Message::RefreshMonitor => Navigation::Stay,
-            Message::SampleMonitorNow => {
-                if self.monitor_visibility.value() {
-                    let target = self.monitor_target(active);
-                    self.monitor.sync(target);
-                    self.monitor.request_manual();
-                    return (Navigation::Stay, self.refresh_monitor(active));
+            Message::ToggleMonitorCollection => {
+                if self.monitor_visibility.value() && active.is_some() {
+                    let enable = !self.monitor.collecting();
+                    self.monitor.set_collecting(enable);
+                    if enable {
+                        return (Navigation::Stay, self.refresh_monitor(active));
+                    }
                 }
                 Navigation::Stay
             }
@@ -760,10 +762,17 @@ impl Terminals {
                 request,
                 result,
             } => {
-                if self.monitor_visibility.value() {
+                let visible = self.monitor_visibility.value()
+                    && active.is_some()
+                    && self.ssh_prompt.is_none();
+                if visible {
                     self.monitor.sync(self.monitor_target(active));
+                } else {
+                    self.monitor.discard_pending();
                 }
-                self.monitor.receive(id, request, result);
+                if self.monitor.receive(id, request, result) && visible {
+                    return (Navigation::Stay, self.refresh_monitor(active));
+                }
                 Navigation::Stay
             }
             Message::DismissTerminalError => {
@@ -814,16 +823,20 @@ impl Terminals {
     pub(crate) fn apply_highlights(&mut self, plan: super::terminal_highlights::Plan) {
         self.highlights = std::sync::Arc::new(plan);
         for session in &mut self.sessions {
-            session.terminal.set_highlighter(Self::highlighter(&self.highlights, session.ssh.is_some()));
+            session
+                .terminal
+                .set_highlighter(Self::highlighter(&self.highlights, session.ssh.is_some()));
         }
     }
 
     fn highlighter(
-        plan: &std::sync::Arc<super::terminal_highlights::Plan>, remote: bool,
+        plan: &std::sync::Arc<super::terminal_highlights::Plan>,
+        remote: bool,
     ) -> Option<iced_term::Highlighter> {
         (!plan.is_empty()).then(|| {
             let plan = plan.clone();
-            std::sync::Arc::new(move |line: &str| plan.spans(line, remote)) as iced_term::Highlighter
+            std::sync::Arc::new(move |line: &str| plan.spans(line, remote))
+                as iced_term::Highlighter
         })
     }
 
@@ -1005,9 +1018,6 @@ impl Terminals {
 
     pub(crate) fn advance_monitor_animation(&mut self, at: Instant) {
         self.monitor_frame = self.monitor_frame.max(at);
-        if !self.monitor_visibility.value() && !self.monitor_animating() {
-            self.monitor.sync(None);
-        }
     }
 
     pub(crate) fn refresh_monitor_if_changed(&mut self, active: Option<u64>) -> Task<Message> {
@@ -1024,6 +1034,9 @@ impl Terminals {
         }
         let target_id = self.monitor_target(active);
         self.monitor.sync(target_id);
+        if !self.monitor.collecting() {
+            return Task::none();
+        }
         let Some(id) = target_id else {
             return Task::none();
         };
@@ -1061,7 +1074,11 @@ impl Terminals {
                 iced::time::every(Duration::from_millis(200)).map(|_| Message::CheckConnections),
             );
         }
-        if self.monitor_visibility.value() && active.is_some() && self.ssh_prompt.is_none() {
+        if self.monitor.collecting()
+            && self.monitor_visibility.value()
+            && active.is_some()
+            && self.ssh_prompt.is_none()
+        {
             subscriptions
                 .push(iced::time::every(monitor::SAMPLE_INTERVAL).map(|_| Message::RefreshMonitor));
         }
