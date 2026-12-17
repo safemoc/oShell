@@ -6,11 +6,11 @@ use std::{
 use iced::{
     Element, Fill, Point, Rectangle, Renderer, Task, Theme, mouse,
     widget::{
-        canvas, column, container, progress_bar, row, scrollable, text::Wrapping, tooltip,
+        button, canvas, column, container, progress_bar, row, scrollable, text::Wrapping, tooltip,
     },
 };
 
-use super::Message;
+use super::{Message, collection_glow};
 use crate::style::control::animated as animated_button;
 use crate::{
     style::{
@@ -50,8 +50,8 @@ pub(super) struct Monitor {
     request: u64,
     active: Option<u64>,
     waiting: bool,
-    manual_requested: bool,
-    manual_ready: bool,
+    collecting: bool,
+    collection_glow: Option<collection_glow::Motion>,
     discard_inflight: bool,
     snapshot: Option<(Sample, Instant)>,
     cpu: Option<f32>,
@@ -69,8 +69,6 @@ impl Monitor {
     pub(super) fn reset(&mut self, active: Option<u64>) {
         self.discard_pending();
         self.active = active;
-        self.manual_requested = false;
-        self.manual_ready = false;
         self.snapshot = None;
         self.cpu = None;
         self.cpu_parts = None;
@@ -83,15 +81,24 @@ impl Monitor {
 
     pub(super) fn discard_pending(&mut self) {
         self.discard_inflight |= self.waiting;
-        self.manual_requested = false;
     }
 
     pub(super) fn target(&self) -> Option<u64> {
         self.active
     }
 
-    pub(super) fn request_manual(&mut self) {
-        self.manual_requested = true;
+    pub(super) fn collecting(&self) -> bool {
+        self.collecting
+    }
+
+    pub(super) fn set_collecting(&mut self, enable: bool) {
+        if self.collecting != enable {
+            self.collection_glow = enable.then(|| collection_glow::Motion::new(Instant::now()));
+        }
+        self.collecting = enable;
+        if !enable {
+            self.discard_pending();
+        }
     }
 
     pub(super) fn select(&mut self, tab: Tab) {
@@ -110,21 +117,22 @@ impl Monitor {
         target: Result<Option<Target>, &'static str>,
     ) -> Task<Message> {
         self.sync(Some(id));
+        if !self.collecting {
+            return Task::none();
+        }
         let target = match target {
             Ok(Some(target)) => target,
-            Ok(None) => {
-                self.manual_requested = false;
-                return Task::none();
-            }
+            Ok(None) => return Task::none(),
             Err(error) => {
-                self.manual_requested = false;
-                self.manual_ready = false;
                 self.error = Some(error.into());
                 return Task::none();
             }
         };
         if self.waiting {
             return Task::none();
+        }
+        if let Some(glow) = self.collection_glow.as_mut() {
+            glow.sample(Instant::now());
         }
         self.waiting = true;
         self.request = self.request.wrapping_add(1);
@@ -143,19 +151,27 @@ impl Monitor {
         )
     }
 
-    pub(super) fn receive(&mut self, id: u64, request: u64, result: Result<Sample, String>) {
+    pub(super) fn receive(
+        &mut self,
+        id: u64,
+        request: u64,
+        result: Result<Sample, String>,
+    ) -> bool {
         if request != self.request {
-            return;
+            return false;
         }
         self.waiting = false;
         if std::mem::take(&mut self.discard_inflight) || self.active != Some(id) {
-            return;
+            // If the user re-enabled collection while the old backend request
+            // was finishing, trigger a fresh request now (never overlap).
+            return self.collecting;
         }
-        let manual = std::mem::take(&mut self.manual_requested);
+        if !self.collecting {
+            return false;
+        }
         let ok = result.is_ok();
         match result {
             Ok(now) => {
-                self.manual_ready |= manual;
                 let at = Instant::now();
                 let old = self.snapshot.as_ref();
                 self.cpu = match (now.cpu, old.and_then(|(s, _)| s.cpu)) {
@@ -199,7 +215,6 @@ impl Monitor {
                 self.error = None;
             }
             Err(error) => {
-                self.manual_ready = false;
                 self.error = Some(error);
             }
         }
@@ -210,6 +225,7 @@ impl Monitor {
             cpu: ok.then_some(self.cpu).flatten(),
             speed: ok.then_some(self.speed).flatten(),
         });
+        false
     }
 
     pub(super) fn view(&self, id: u64, label: &str) -> Element<'static, Message> {
@@ -228,37 +244,18 @@ impl Monitor {
             .copied()
             .filter(|_| current)
             .collect::<Vec<_>>();
-        let (status, status_color) = if error.is_some() {
+        let (status, status_color) = if !self.collecting {
+            ("采集已关闭", MUTED)
+        } else if error.is_some() {
             ("采样异常", RED)
         } else if data.is_some() {
             ("采样正常", SUCCESS)
         } else {
             ("等待采样", MUTED)
         };
-        let mark: Element<'static, Message> = if current && self.manual_ready {
-            container(
-                caption(SAMPLE_INTERVAL.as_secs().to_string())
-                    .size(12)
-                    .color(crate::style::ON_PRIMARY),
-            )
-            .center_x(16)
-            .center_y(16)
-            .style(|theme| surface(theme, SUCCESS, 8))
-            .into()
-        } else {
-            icon(Icon::Refresh, MUTED, 15).into()
-        };
         let header = row![
             caption("系统监控").width(Fill),
-            tooltip(
-                animated_button(mark)
-                    .without_motion()
-                    .style(quiet)
-                    .padding([4, 6])
-                    .on_press(Message::SampleMonitorNow),
-                container(caption("立即采样，保留历史 · 每 3 秒自动更新")).padding(5),
-                tooltip::Position::Bottom,
-            ),
+            collection_button(self.collecting, self.collection_glow),
         ]
         .align_y(iced::Center)
         .spacing(4);
@@ -836,6 +833,71 @@ fn size(bytes: f64) -> String {
     }
 }
 
+fn collection_button(
+    enabled: bool,
+    glow: Option<collection_glow::Motion>,
+) -> Element<'static, Message> {
+    let mark: Element<'static, Message> = if enabled && glow.is_some() {
+        iced::widget::Space::new().into()
+    } else if enabled {
+        ui_text(SAMPLE_INTERVAL.as_secs().to_string())
+            .size(12)
+            .style(SUCCESS.text_style())
+            .into()
+    } else {
+        icon(Icon::Refresh, MUTED, 15).into()
+    };
+    let control = animated_button(container(mark).center_x(16).center_y(16))
+        .without_motion()
+        .style(move |theme, status| collection_style(theme, status, enabled))
+        .padding([4, 6])
+        .on_press(Message::ToggleMonitorCollection);
+    let control: Element<'static, Message> = if let Some(glow) = glow.filter(|_| enabled) {
+        iced::widget::stack![
+            control,
+            canvas(glow)
+                .width(collection_glow::WIDTH)
+                .height(collection_glow::HEIGHT),
+        ]
+        .into()
+    } else {
+        control.into()
+    };
+    tooltip(
+        control,
+        container(caption(if enabled {
+            "停止采集"
+        } else {
+            "开启采集 · 每 3 秒"
+        }))
+        .padding(5),
+        tooltip::Position::Bottom,
+    )
+    .into()
+}
+
+fn collection_style(theme: &Theme, status: button::Status, enabled: bool) -> button::Style {
+    let mut style = quiet(theme, status);
+    if enabled {
+        let base = TERMINAL_MONITOR_PANEL.resolve(theme);
+        let green = SUCCESS.resolve(theme);
+        let weight = if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+            0.25
+        } else {
+            0.16
+        };
+        style.background = Some(
+            iced::Color::from_rgb(
+                base.r + (green.r - base.r) * weight,
+                base.g + (green.g - base.g) * weight,
+                base.b + (green.b - base.b) * weight,
+            )
+            .into(),
+        );
+    }
+    style
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -844,6 +906,7 @@ mod tests {
         let mut model = Monitor {
             active: Some(1),
             request: 5,
+            collecting: true,
             ..Monitor::default()
         };
         model.receive(
@@ -886,6 +949,7 @@ mod tests {
         let mut monitor = Monitor {
             active: Some(1),
             request: 7,
+            collecting: true,
             ..Monitor::default()
         };
         monitor.select(Tab::Network);
@@ -916,7 +980,7 @@ mod tests {
     }
 
     #[test]
-    fn manual_sample_keeps_history_and_marks_three_second_status() {
+    fn collection_defaults_off_and_pause_ignores_old_results_without_clearing_data() {
         let mut monitor = Monitor {
             active: Some(1),
             request: 1,
@@ -928,18 +992,51 @@ mod tests {
                 ..Sample::default()
             })
         };
-        monitor.receive(1, 1, reading(20.0));
-        monitor.request_manual();
+        assert!(!monitor.collecting());
+        let _ = monitor.refresh(1, Ok(Some(Target::Local)));
+        assert!(!monitor.waiting);
+        monitor.receive(1, 1, reading(12.0));
+        assert!(monitor.history.is_empty());
+
+        monitor.set_collecting(true);
+        let _ = monitor.refresh(1, Ok(Some(Target::Local)));
+        assert!(monitor.waiting);
+        let first = monitor.request;
+        monitor.receive(1, first, reading(20.0));
+        let _ = monitor.refresh(1, Ok(Some(Target::Local)));
+        let old = monitor.request;
+        monitor.set_collecting(false);
+        assert!(!monitor.collecting());
         assert_eq!(monitor.history.len(), 1);
-        monitor.receive(1, 1, reading(40.0));
-        assert!(monitor.manual_ready);
+        monitor.set_collecting(true);
+        assert!(monitor.receive(1, old, reading(99.0)));
+        assert_eq!(monitor.cpu, Some(20.0));
+        assert_eq!(monitor.history.len(), 1);
+
+        let _ = monitor.refresh(1, Ok(Some(Target::Local)));
+        monitor.receive(1, monitor.request, reading(40.0));
         assert_eq!(
             monitor.history.iter().map(|p| p.cpu).collect::<Vec<_>>(),
             [Some(20.0), Some(40.0)]
         );
-        monitor.receive(1, 1, Err("unavailable".into()));
-        assert_eq!(monitor.cpu, Some(40.0));
-        assert_eq!(monitor.history.len(), 3);
+        monitor.set_collecting(false);
+        let _ = monitor.refresh(1, Ok(Some(Target::Local)));
+        assert!(!monitor.waiting);
+    }
+
+    #[test]
+    fn enabled_collection_uses_subtle_green_without_changing_button_outline() {
+        for theme in [Theme::Dark, Theme::Light] {
+            let off = collection_style(&theme, button::Status::Active, false);
+            let on = collection_style(&theme, button::Status::Active, true);
+            assert_eq!(off.border, on.border);
+            assert_eq!(off.shadow, on.shadow);
+            let Some(iced::Background::Color(tint)) = on.background else {
+                panic!("missing enabled tint");
+            };
+            let base = TERMINAL_MONITOR_PANEL.resolve(&theme);
+            assert!((tint.g - tint.r) > (base.g - base.r));
+        }
     }
 
     #[test]
@@ -947,6 +1044,7 @@ mod tests {
         let mut monitor = Monitor {
             active: Some(1),
             request: 1,
+            collecting: true,
             ..Monitor::default()
         };
         for i in 0..HISTORY_POINTS + 2 {
