@@ -1,7 +1,7 @@
 use iced::{
     Fill, Length, Padding, Theme, color,
     widget::{
-        Space, button, checkbox, column, container, opaque, responsive, row, scrollable,
+        Space, button, checkbox, column, container, mouse_area, opaque, responsive, row, scrollable,
         stack, text, text_input,
     },
 };
@@ -106,14 +106,18 @@ impl Library {
             footer = footer.push(
                 container(
                     row![
-                        button(
-                            row![indicator.view(), test_label]
-                                .spacing(6)
-                                .align_y(iced::Center),
+                        mouse_area(
+                            button(
+                                row![indicator.view(), test_label]
+                                    .spacing(6)
+                                    .align_y(iced::Center),
+                            )
+                            .style(secondary)
+                            .padding([6, 12])
+                            .on_press_maybe((enabled && !connecting).then_some(Message(Event::Test))),
                         )
-                        .style(secondary)
-                        .padding([6, 12])
-                        .on_press_maybe((enabled && !connecting).then_some(Message(Event::Test))),
+                        .on_enter(Message(Event::TestButtonHover(true)))
+                        .on_exit(Message(Event::TestButtonHover(false))),
                         Space::new().width(Fill),
                         button(ui_text("取消"))
                             .style(quiet)
