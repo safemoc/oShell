@@ -474,6 +474,9 @@ impl Settings {
     }
 
     pub(crate) fn view(&self, paste: MultilinePaste) -> Element<'_, Message> {
+        if self.entry == Some("高亮设置") {
+            return self.highlights.view();
+        }
         row![self.sidebar(), self.workspace(paste)]
             .height(Fill)
             .width(Fill)
@@ -590,10 +593,6 @@ impl Settings {
     }
 
     fn workspace(&self, paste: MultilinePaste) -> Element<'_, Message> {
-        if self.entry == Some("高亮设置") {
-            return container(self.highlights.view()).padding(8).width(Fill).height(Fill).into();
-        }
-
         let query = self.search.trim().to_lowercase();
         let title = if !query.is_empty() {
             "搜索设置".to_owned()
