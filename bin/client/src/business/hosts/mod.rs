@@ -256,7 +256,7 @@ struct Editor {
     draft: Draft,
     tab: EditorTab,
     tags_expanded: bool,
-    test_hover_started: Option<Instant>,
+    test_hover_motion: HoverMotion,
     error: Option<String>,
     test: Option<EditorTest>,
     saving: bool,
@@ -277,28 +277,51 @@ struct TestResult {
     endpoint: Endpoint,
     status: Status,
     error: Option<String>,
-    started: Instant,
     finished: Instant,
 }
 
 const HOST_EDITOR_SCROLL: &str = "host-editor-scroll";
 const TEST_INPUT_ID: &str = "host-test-ssh-input";
-const TEST_WAVE_MIN: Duration = Duration::from_millis(540);
-const NEW_HOST_ANIMATION: Duration = Duration::from_millis(260);
+// Verified against the bundled Lottie files (30 fps, 30/40 frames).
+const NEW_HOST_ANIMATION: Duration = Duration::from_secs(1);
 const TEST_HOVER_ANIMATION: Duration = Duration::from_millis(1334);
+const TEST_RESULT_DURATION: Duration = Duration::from_millis(1334);
+
+#[derive(Default)]
+struct HoverMotion {
+    edge: Option<Instant>,
+    from: Duration,
+    entered: bool,
+}
+
+impl HoverMotion {
+    fn position(&self, now: Instant) -> Duration {
+        let delta = self.edge.map_or(Duration::ZERO, |edge| now.saturating_duration_since(edge));
+        if self.entered {
+            (self.from + delta).min(TEST_HOVER_ANIMATION)
+        } else {
+            self.from.saturating_sub(delta)
+        }
+    }
+
+    fn set_entered(&mut self, entered: bool, now: Instant) {
+        if self.entered != entered {
+            self.from = self.position(now);
+            self.edge = Some(now);
+            self.entered = entered;
+        }
+    }
+
+    fn running(&self, now: Instant) -> bool {
+        let target = if self.entered { TEST_HOVER_ANIMATION } else { Duration::ZERO };
+        self.position(now) != target
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NewHostButton {
     Toolbar,
     EmptyState,
-}
-
-const TEST_RESULT_DURATION: Duration = Duration::from_millis(520);
-
-impl TestResult {
-    fn animation_start(&self) -> Instant {
-        self.finished.max(self.started + TEST_WAVE_MIN)
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -611,18 +634,14 @@ impl Library {
                 {
                     self.animation_frame = Instant::now();
                     self.new_host_animation = Some((button, self.animation_frame));
+                    return Effect::Ui(self.open_host_editor(None, "host-command"));
                 }
             }
             Event::TestButtonHover(hovered) => {
                 if let Some(Dialog::Host(editor)) = &mut self.dialog {
-                    if !hovered {
-                        editor.test_hover_started = None;
-                    } else if editor.test.is_none()
-                        && editor.current_test_result().is_none()
-                        && editor.test_hover_started.is_none()
-                    {
+                    if editor.test.is_none() && editor.current_test_result().is_none() {
                         self.animation_frame = Instant::now();
-                        editor.test_hover_started = Some(self.animation_frame);
+                        editor.test_hover_motion.set_entered(hovered, self.animation_frame);
                     }
                 }
             }
@@ -1108,18 +1127,6 @@ impl Library {
             .map(|(_, started)| self.animation_frame.saturating_duration_since(started))
     }
 
-    pub(crate) fn finish_new_host_animation(&mut self) -> Task<Message> {
-        if let Some((_, start)) = self.new_host_animation
-            && self.animation_frame.saturating_duration_since(start) >= NEW_HOST_ANIMATION
-        {
-            self.cancel_new_host_animation();
-            if self.dialog.is_none() && self.workspace_page == WorkspacePage::Hosts {
-                return self.open_host_editor(None, "host-command");
-            }
-        }
-        Task::none()
-    }
-
     pub(crate) fn animations_running(&self) -> bool {
         self.new_host_animation.is_some()
             || self.details_visibility.is_animating(self.animation_frame)
@@ -1127,14 +1134,18 @@ impl Library {
                 && self.batch_bar_entry.is_animating(self.animation_frame))
             || matches!(&self.dialog, Some(Dialog::Host(editor)) if
                 editor.test.is_some()
-                || (editor.current_test_result().is_none() && editor.test_hover_started.is_some_and(|start|
-                    self.animation_frame.saturating_duration_since(start) < TEST_HOVER_ANIMATION))
+                || (editor.current_test_result().is_none() && editor.test_hover_motion.running(self.animation_frame))
                 || editor.current_test_result().is_some_and(|result|
-                    self.animation_frame < result.animation_start() + TEST_RESULT_DURATION))
+                    self.animation_frame < result.finished + TEST_RESULT_DURATION))
     }
 
     pub(crate) fn advance_animations(&mut self, at: Instant) {
         self.animation_frame = self.animation_frame.max(at);
+        if self.new_host_animation.is_some_and(|(_, start)| {
+            self.animation_frame.saturating_duration_since(start) >= NEW_HOST_ANIMATION
+        }) {
+            self.cancel_new_host_animation();
+        }
     }
 
     fn show_popup(&mut self, dialog: Dialog) -> Effect {
@@ -1240,7 +1251,7 @@ impl Library {
             draft,
             tab: EditorTab::default(),
             tags_expanded: false,
-            test_hover_started: None,
+            test_hover_motion: HoverMotion::default(),
             error: None,
             test: None,
             saving: false,
@@ -1392,7 +1403,6 @@ impl Library {
                 endpoint: test.endpoint,
                 status,
                 error,
-                started: test.started,
                 finished,
             });
         }
@@ -1416,6 +1426,7 @@ impl Library {
             return Task::none();
         }
         editor.result = None;
+        editor.test_hover_motion = HoverMotion::default();
         let Some(endpoint) = editor.endpoint() else {
             return Task::none();
         };
@@ -2051,51 +2062,39 @@ mod tests {
     }
 
     #[test]
-    fn new_host_button_waits_for_its_animation_and_opens_only_once() -> rusqlite::Result<()> {
+    fn new_host_opens_immediately_and_only_clicked_button_animates() -> rusqlite::Result<()> {
         use super::{NEW_HOST_ANIMATION, NewHostButton};
         let mut library = Library::with_store(Ok(Store::in_memory()?));
         library.update(Message(Event::AnimateNewHost(NewHostButton::Toolbar)));
         let start = library.animation_frame;
+        assert!(matches!(library.dialog, Some(Dialog::Host(_))));
         library.update(Message(Event::AnimateNewHost(NewHostButton::EmptyState)));
         assert!(library.new_host_elapsed(NewHostButton::Toolbar).is_some());
         assert!(library.new_host_elapsed(NewHostButton::EmptyState).is_none());
-        assert!(library.animations_running());
-        assert!(library.dialog.is_none());
-        library.advance_animations(start + NEW_HOST_ANIMATION / 2);
-        let _ = library.finish_new_host_animation();
-        assert!(library.dialog.is_none());
         library.advance_animations(start + NEW_HOST_ANIMATION);
-        let _ = library.finish_new_host_animation();
+        assert!(!library.animations_running());
         assert!(matches!(library.dialog, Some(Dialog::Host(_))));
         library.dismiss();
-        let _ = library.finish_new_host_animation();
-        assert!(library.dialog.is_none());
-
-        library.update(Message(Event::AnimateNewHost(NewHostButton::EmptyState)));
-        let start = library.animation_frame;
-        library.cancel_new_host_animation();
-        library.advance_animations(start + NEW_HOST_ANIMATION);
-        let _ = library.finish_new_host_animation();
         assert!(library.dialog.is_none());
         Ok(())
     }
 
     #[test]
-    fn test_button_wave_starts_on_hover_and_stops_on_exit() -> rusqlite::Result<()> {
-        use super::TEST_HOVER_ANIMATION;
-        let mut library = Library::with_store(Ok(Store::in_memory()?));
-        library.update(Message(Event::OpenHost(None)));
-        assert!(!library.animations_running());
-        library.update(Message(Event::TestButtonHover(true)));
-        assert!(library.animations_running());
-        library.advance_animations(library.animation_frame + TEST_HOVER_ANIMATION);
-        assert!(!library.animations_running());
-        library.update(Message(Event::TestButtonHover(false)));
-        library.update(Message(Event::TestButtonHover(true)));
-        assert!(library.animations_running());
-        library.update(Message(Event::TestButtonHover(false)));
-        assert!(!library.animations_running());
-        Ok(())
+    fn test_button_hover_reverses_from_the_current_position() {
+        use super::{HoverMotion, TEST_HOVER_ANIMATION};
+        let start = std::time::Instant::now();
+        let mut motion = HoverMotion::default();
+        let quarter = TEST_HOVER_ANIMATION / 4;
+        motion.set_entered(true, start);
+        motion.set_entered(false, start + quarter * 2);
+        assert_eq!(motion.position(start + quarter * 2), quarter * 2);
+        assert_eq!(motion.position(start + quarter * 3), quarter);
+        motion.set_entered(true, start + quarter * 3);
+        assert_eq!(motion.position(start + quarter * 4), quarter * 2);
+        assert!(!motion.running(start + quarter * 7));
+        motion.set_entered(false, start + quarter * 7);
+        assert!(motion.running(start + quarter * 8));
+        assert!(!motion.running(start + quarter * 12));
     }
 
     #[test]
@@ -2148,7 +2147,7 @@ mod tests {
         let result = editor.current_test_result().expect("failed test result");
         assert_eq!(result.status, Status::Offline);
         assert_eq!(result.error.as_deref(), Some("Connection refused"));
-        let animation_end = result.animation_start() + super::TEST_RESULT_DURATION;
+        let animation_end = result.finished + super::TEST_RESULT_DURATION;
         assert!(library.animations_running());
         library.advance_animations(animation_end);
         assert!(!library.animations_running());

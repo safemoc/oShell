@@ -3,16 +3,14 @@ use std::{sync::LazyLock, time::Duration};
 use iced::widget::{svg, svg::Handle};
 use serde::Deserialize;
 
-use super::{
-    super::{NEW_HOST_ANIMATION, TEST_HOVER_ANIMATION},
-    View,
-};
-use crate::style::{GOLD, RED, SUCCESS, TEXT, UiColor};
+use super::View;
+use crate::style::{GOLD, Icon, RED, SUCCESS, TEXT, UiColor, icon};
 
-static PLUS: LazyLock<Handle> =
-    LazyLock::new(|| Handle::from_memory(include_bytes!("icons/plus.svg").as_slice()));
-static ACTIVITY: LazyLock<Handle> =
-    LazyLock::new(|| Handle::from_memory(include_bytes!("icons/activity.svg").as_slice()));
+// All five bundled compositions use 30 fps. Keep the source frame cadence
+// rather than stretching a sequence to fit the UI's state transitions.
+const SOURCE_FPS: u128 = 30;
+const TEST_ICON_SIZE: u32 = 20;
+
 static PLUS_TO_X: LazyLock<Animation> =
     LazyLock::new(|| Animation::load(include_str!("icons/plus-to-x.frames.json")));
 static ACTIVITY_MOTION: LazyLock<Animation> =
@@ -54,14 +52,16 @@ impl Animation {
         &self.artwork[self.order[frame]]
     }
 
-    fn loop_at(&self, elapsed: Duration) -> &Handle {
-        let frame = (elapsed.as_millis() * 30 / 1000) % self.order.len() as u128;
-        self.at(frame as usize)
+    fn source_frame(elapsed: Duration) -> u128 {
+        elapsed.as_nanos() * SOURCE_FPS / 1_000_000_000
     }
 
-    fn result_at(&self, elapsed: Duration, allotted: Duration) -> &Handle {
-        let ratio = (elapsed.as_secs_f64() / allotted.as_secs_f64()).clamp(0.0, 1.0);
-        self.at((ratio * (self.order.len() - 1) as f64) as usize)
+    fn loop_at(&self, elapsed: Duration) -> &Handle {
+        self.at((Self::source_frame(elapsed) % self.order.len() as u128) as usize)
+    }
+
+    fn once_at(&self, elapsed: Duration) -> &Handle {
+        self.at(Self::source_frame(elapsed).min((self.order.len() - 1) as u128) as usize)
     }
 }
 
@@ -76,35 +76,29 @@ fn paint(handle: &Handle, tint: UiColor, size: u32) -> View<'static> {
 }
 
 pub(super) fn add(tint: UiColor, size: u32, elapsed: Option<Duration>) -> View<'static> {
-    // The last frame stays visible briefly before the editor covers the button.
-    let handle = elapsed.map_or(&*PLUS, |elapsed| {
-        PLUS_TO_X.result_at(elapsed, NEW_HOST_ANIMATION - Duration::from_millis(36))
-    });
-    paint(handle, tint, size)
-}
-
-pub(super) fn idle(elapsed: Option<Duration>) -> View<'static> {
-    match elapsed {
-        Some(elapsed) => paint(
-            ACTIVITY_MOTION.result_at(elapsed, TEST_HOVER_ANIMATION),
-            TEXT,
-            19,
-        ),
-        None => paint(&ACTIVITY, TEXT, 14),
+    if let Some(elapsed) = elapsed.filter(|elapsed| Animation::source_frame(*elapsed) > 0) {
+        paint(PLUS_TO_X.once_at(elapsed), tint, size)
+    } else {
+        // At 15 px the original filled cross keeps both arms legible.
+        icon(Icon::Plus, tint, size)
     }
 }
 
-pub(super) fn pending(elapsed: Duration) -> View<'static> {
-    paint(PENDING.loop_at(elapsed), GOLD, 20)
+pub(super) fn idle(elapsed: Duration) -> View<'static> {
+    paint(ACTIVITY_MOTION.once_at(elapsed), TEXT, TEST_ICON_SIZE)
 }
 
-pub(super) fn result(success: bool, elapsed: Duration, allotted: Duration) -> View<'static> {
+pub(super) fn pending(elapsed: Duration) -> View<'static> {
+    paint(PENDING.loop_at(elapsed), GOLD, TEST_ICON_SIZE)
+}
+
+pub(super) fn result(success: bool, elapsed: Duration) -> View<'static> {
     let (animation, tint) = if success {
         (&*SUCCESSFUL, SUCCESS)
     } else {
         (&*FAILED, RED)
     };
-    paint(animation.result_at(elapsed, allotted), tint, 20)
+    paint(animation.once_at(elapsed), tint, TEST_ICON_SIZE)
 }
 
 #[cfg(test)]
@@ -126,6 +120,19 @@ mod tests {
     }
 
     #[test]
+    fn pending_keeps_the_original_eased_intermediate_frames() {
+        assert_eq!(PENDING.order.len(), 40);
+        // A stepped export had only six poses and sat still for its first six frames.
+        assert_eq!(PENDING.artwork.len(), 20);
+        for i in 0..20 {
+            assert_ne!(PENDING.at(i), PENDING.at(i + 1));
+        }
+        assert_eq!(PENDING.at(20), PENDING.at(0));
+        assert_eq!(PENDING.at(39), PENDING.at(0));
+        assert_eq!(PENDING.loop_at(Duration::from_millis(1334)), PENDING.at(0));
+    }
+
+    #[test]
     fn waiting_loops_and_results_hold_their_last_frame() {
         assert_eq!(
             PENDING.loop_at(Duration::ZERO),
@@ -135,14 +142,13 @@ mod tests {
             PENDING.loop_at(Duration::ZERO),
             PENDING.loop_at(Duration::from_millis(240))
         );
-        let allotted = Duration::from_millis(520);
         for animation in [&*SUCCESSFUL, &*FAILED] {
             assert_ne!(
-                animation.result_at(Duration::from_millis(180), allotted),
-                animation.result_at(allotted, allotted)
+                animation.once_at(Duration::from_millis(180)),
+                animation.once_at(Duration::from_secs(2))
             );
             assert_eq!(
-                animation.result_at(allotted * 2, allotted),
+                animation.once_at(Duration::from_secs(4)),
                 animation.at(animation.order.len() - 1)
             );
         }
