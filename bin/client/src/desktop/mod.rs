@@ -187,6 +187,9 @@ impl Desktop {
                 };
             }
             Message::ShowPage(page) => {
+                if page != Page::Hosts {
+                    self.hosts.cancel_new_host_animation();
+                }
                 if self.page == Page::Settings && page != Page::Settings {
                     self.settings.leave();
                 }
