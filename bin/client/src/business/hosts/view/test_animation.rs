@@ -4,7 +4,7 @@ use iced::{
 };
 
 use super::{
-    super::{Editor, Status, TEST_RESULT_DURATION, TestResult},
+    super::{Editor, Status, TEST_HOVER_ANIMATION, TEST_RESULT_DURATION, TestResult},
     View, connection_icons,
 };
 
@@ -12,7 +12,7 @@ const WIDTH: u32 = 26;
 const HEIGHT: u32 = 20;
 
 enum TestState {
-    Idle,
+    Idle(Option<Duration>),
     Wave(Duration),
     Result { outcome: Outcome, elapsed: Duration },
 }
@@ -30,13 +30,17 @@ impl TestIndicator {
         if let Some(test) = &editor.test {
             return Self(TestState::Wave(now.saturating_duration_since(test.started)));
         }
+        let hover = editor
+            .test_hover_started
+            .map(|start| now.saturating_duration_since(start))
+            .filter(|elapsed| *elapsed < TEST_HOVER_ANIMATION);
         let Some(result) = result else {
-            return Self(TestState::Idle);
+            return Self(TestState::Idle(hover));
         };
         let outcome = match result.status {
             Status::Online => Outcome::Success,
             Status::Offline => Outcome::Failure,
-            Status::Unknown => return Self(TestState::Idle),
+            Status::Unknown => return Self(TestState::Idle(hover)),
         };
         let start = result.animation_start();
         if now < start {
@@ -56,8 +60,8 @@ impl TestIndicator {
 
     pub(super) fn label(&self) -> &'static str {
         match self.0 {
-            TestState::Idle => "测试连接",
-            TestState::Wave(_) => "连接中…",
+            TestState::Idle(_) => "测试连接",
+            TestState::Wave(_) => "连接中",
             TestState::Result {
                 outcome: Outcome::Success,
                 ..
@@ -71,7 +75,7 @@ impl TestIndicator {
 
     pub(super) fn view(self) -> View<'static> {
         let display = match self.0 {
-            TestState::Idle => connection_icons::idle(),
+            TestState::Idle(elapsed) => connection_icons::idle(elapsed),
             TestState::Wave(elapsed) => connection_icons::pending(elapsed),
             TestState::Result { outcome, elapsed } => connection_icons::result(
                 matches!(outcome, Outcome::Success),

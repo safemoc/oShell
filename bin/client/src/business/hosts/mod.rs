@@ -49,6 +49,7 @@ pub(crate) struct Library {
     details_visibility: Animation<bool>,
     batch_bar_entry: Animation<bool>,
     animation_frame: Instant,
+    new_host_animation: Option<(NewHostButton, Instant)>,
     context_position: Point,
 }
 
@@ -255,6 +256,7 @@ struct Editor {
     draft: Draft,
     tab: EditorTab,
     tags_expanded: bool,
+    test_hover_started: Option<Instant>,
     error: Option<String>,
     test: Option<EditorTest>,
     saving: bool,
@@ -282,6 +284,15 @@ struct TestResult {
 const HOST_EDITOR_SCROLL: &str = "host-editor-scroll";
 const TEST_INPUT_ID: &str = "host-test-ssh-input";
 const TEST_WAVE_MIN: Duration = Duration::from_millis(540);
+const NEW_HOST_ANIMATION: Duration = Duration::from_millis(260);
+const TEST_HOVER_ANIMATION: Duration = Duration::from_millis(1334);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NewHostButton {
+    Toolbar,
+    EmptyState,
+}
+
 const TEST_RESULT_DURATION: Duration = Duration::from_millis(520);
 
 impl TestResult {
@@ -353,6 +364,8 @@ enum Event {
     Search(String),
     ClearFilters,
     OpenHost(Option<i64>),
+    AnimateNewHost(NewHostButton),
+    TestButtonHover(bool),
     SelectEditorTab(EditorTab),
     AddHop(i64),
     RemoveHop(usize),
@@ -472,6 +485,7 @@ impl Library {
             details_visibility: sidebar_animation(),
             batch_bar_entry: Animation::new(false),
             animation_frame: Instant::now(),
+            new_host_animation: None,
             context_position: Point::ORIGIN,
         };
         match store {
@@ -507,6 +521,7 @@ impl Library {
         match event {
             Event::Noop => {}
             Event::ShowCredentials => {
+                self.cancel_new_host_animation();
                 self.dialog = None;
                 self.workspace_page = WorkspacePage::Credentials;
             }
@@ -588,7 +603,31 @@ impl Library {
                 self.search.clear();
                 self.clear_host_selection();
             }
+            Event::AnimateNewHost(button) => {
+                if self.new_host_animation.is_none()
+                    && self.workspace_page == WorkspacePage::Hosts
+                    && self.dialog.is_none()
+                    && self.store.is_some()
+                {
+                    self.animation_frame = Instant::now();
+                    self.new_host_animation = Some((button, self.animation_frame));
+                }
+            }
+            Event::TestButtonHover(hovered) => {
+                if let Some(Dialog::Host(editor)) = &mut self.dialog {
+                    if !hovered {
+                        editor.test_hover_started = None;
+                    } else if editor.test.is_none()
+                        && editor.current_test_result().is_none()
+                        && editor.test_hover_started.is_none()
+                    {
+                        self.animation_frame = Instant::now();
+                        editor.test_hover_started = Some(self.animation_frame);
+                    }
+                }
+            }
             Event::OpenHost(id) => {
+                self.cancel_new_host_animation();
                 let focus = if id.is_some() {
                     "host-name"
                 } else {
@@ -1007,6 +1046,7 @@ impl Library {
     }
 
     pub(crate) fn dismiss(&mut self) {
+        self.cancel_new_host_animation();
         if self.cancel_test_prompt() {
             return;
         }
@@ -1058,12 +1098,38 @@ impl Library {
         self.details_visibility.value()
     }
 
+    pub(crate) fn cancel_new_host_animation(&mut self) {
+        self.new_host_animation = None;
+    }
+
+    fn new_host_elapsed(&self, button: NewHostButton) -> Option<Duration> {
+        self.new_host_animation
+            .filter(|(pending, _)| *pending == button)
+            .map(|(_, started)| self.animation_frame.saturating_duration_since(started))
+    }
+
+    pub(crate) fn finish_new_host_animation(&mut self) -> Task<Message> {
+        if let Some((_, start)) = self.new_host_animation
+            && self.animation_frame.saturating_duration_since(start) >= NEW_HOST_ANIMATION
+        {
+            self.cancel_new_host_animation();
+            if self.dialog.is_none() && self.workspace_page == WorkspacePage::Hosts {
+                return self.open_host_editor(None, "host-command");
+            }
+        }
+        Task::none()
+    }
+
     pub(crate) fn animations_running(&self) -> bool {
-        self.details_visibility.is_animating(self.animation_frame)
+        self.new_host_animation.is_some()
+            || self.details_visibility.is_animating(self.animation_frame)
             || (!self.checked_hosts.is_empty()
                 && self.batch_bar_entry.is_animating(self.animation_frame))
             || matches!(&self.dialog, Some(Dialog::Host(editor)) if
-                editor.test.is_some() || editor.current_test_result().is_some_and(|result|
+                editor.test.is_some()
+                || (editor.current_test_result().is_none() && editor.test_hover_started.is_some_and(|start|
+                    self.animation_frame.saturating_duration_since(start) < TEST_HOVER_ANIMATION))
+                || editor.current_test_result().is_some_and(|result|
                     self.animation_frame < result.animation_start() + TEST_RESULT_DURATION))
     }
 
@@ -1174,6 +1240,7 @@ impl Library {
             draft,
             tab: EditorTab::default(),
             tags_expanded: false,
+            test_hover_started: None,
             error: None,
             test: None,
             saving: false,
@@ -1980,6 +2047,54 @@ mod tests {
         let Dialog::CategoryManager(manager) = library.dialog.as_ref().unwrap() else { panic!("manager closed") };
         assert_eq!(manager.group.as_ref().unwrap().color, 6);
         assert!(manager.group_color_error.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn new_host_button_waits_for_its_animation_and_opens_only_once() -> rusqlite::Result<()> {
+        use super::{NEW_HOST_ANIMATION, NewHostButton};
+        let mut library = Library::with_store(Ok(Store::in_memory()?));
+        library.update(Message(Event::AnimateNewHost(NewHostButton::Toolbar)));
+        let start = library.animation_frame;
+        library.update(Message(Event::AnimateNewHost(NewHostButton::EmptyState)));
+        assert!(library.new_host_elapsed(NewHostButton::Toolbar).is_some());
+        assert!(library.new_host_elapsed(NewHostButton::EmptyState).is_none());
+        assert!(library.animations_running());
+        assert!(library.dialog.is_none());
+        library.advance_animations(start + NEW_HOST_ANIMATION / 2);
+        let _ = library.finish_new_host_animation();
+        assert!(library.dialog.is_none());
+        library.advance_animations(start + NEW_HOST_ANIMATION);
+        let _ = library.finish_new_host_animation();
+        assert!(matches!(library.dialog, Some(Dialog::Host(_))));
+        library.dismiss();
+        let _ = library.finish_new_host_animation();
+        assert!(library.dialog.is_none());
+
+        library.update(Message(Event::AnimateNewHost(NewHostButton::EmptyState)));
+        let start = library.animation_frame;
+        library.cancel_new_host_animation();
+        library.advance_animations(start + NEW_HOST_ANIMATION);
+        let _ = library.finish_new_host_animation();
+        assert!(library.dialog.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_button_wave_starts_on_hover_and_stops_on_exit() -> rusqlite::Result<()> {
+        use super::TEST_HOVER_ANIMATION;
+        let mut library = Library::with_store(Ok(Store::in_memory()?));
+        library.update(Message(Event::OpenHost(None)));
+        assert!(!library.animations_running());
+        library.update(Message(Event::TestButtonHover(true)));
+        assert!(library.animations_running());
+        library.advance_animations(library.animation_frame + TEST_HOVER_ANIMATION);
+        assert!(!library.animations_running());
+        library.update(Message(Event::TestButtonHover(false)));
+        library.update(Message(Event::TestButtonHover(true)));
+        assert!(library.animations_running());
+        library.update(Message(Event::TestButtonHover(false)));
+        assert!(!library.animations_running());
         Ok(())
     }
 

@@ -187,6 +187,9 @@ impl Desktop {
                 };
             }
             Message::ShowPage(page) => {
+                if page != Page::Hosts {
+                    self.hosts.cancel_new_host_animation();
+                }
                 if self.page == Page::Settings && page != Page::Settings {
                     self.settings.leave();
                 }
@@ -415,6 +418,10 @@ impl Desktop {
                 self.navigation_frame = self.navigation_frame.max(at);
                 self.hosts.advance_animations(at);
                 self.terminals.advance_monitor_animation(at);
+                if self.page == Page::Hosts {
+                    return self.hosts.finish_new_host_animation().map(Message::Hosts);
+                }
+                self.hosts.cancel_new_host_animation();
             }
             Message::FooterPulse(at) => {
                 let (start, _) = self.footer_pulse.get_or_insert((at, 0.0));

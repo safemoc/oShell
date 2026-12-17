@@ -17,7 +17,7 @@ use iced::{
 
 use super::{
     Category, CategoryEditor, Collection, CredentialDraft, CredentialEdit, CredentialKind, Dialog,
-    Event, Group, Host, HostDisplay, Library, Message, Scope, Status, WorkspacePage,
+    Event, Group, Host, HostDisplay, Library, Message, NewHostButton, Scope, Status, WorkspacePage,
     model::host_address, panel,
 };
 use crate::{
@@ -398,10 +398,11 @@ impl Library {
         } else {
             format!("{} 台主机", scoped.len())
         };
+        let add_elapsed = self.new_host_elapsed(NewHostButton::Toolbar);
         let add_host = if compact {
-            connection_icons::add(ON_PRIMARY.into(), 18)
+            connection_icons::add(ON_PRIMARY.into(), 18, add_elapsed)
         } else {
-            add_host_label("新建主机", ON_PRIMARY.into())
+            add_host_label("新建主机", ON_PRIMARY.into(), add_elapsed)
         };
         let header = row![
             column![workspace_heading(self.collection.title()), caption(summary)]
@@ -432,7 +433,7 @@ impl Library {
                     .padding([0, if compact { 10 } else { 14 }])
                     .style(primary)
                     .on_press(Message(if self.store.is_some() {
-                        Event::OpenHost(None)
+                        Event::AnimateNewHost(NewHostButton::Toolbar)
                     } else {
                         Event::Noop
                     })),
@@ -473,10 +474,14 @@ impl Library {
                     Collection::All => column![
                         heading("这里还没有主机"),
                         caption("添加一台 SSH 主机，开始管理连接。"),
-                        button(add_host_label("新建第一台主机", ACCENT))
+                        button(add_host_label(
+                            "新建第一台主机",
+                            ACCENT,
+                            self.new_host_elapsed(NewHostButton::EmptyState),
+                        ))
                             .style(secondary)
                             .padding([8, 12])
-                            .on_press(Message(Event::OpenHost(None)))
+                            .on_press(Message(Event::AnimateNewHost(NewHostButton::EmptyState)))
                     ],
                     Collection::Favorites => column![heading("暂无收藏的主机")],
                     Collection::Recent => column![heading("暂无最近使用的主机")],
@@ -1809,9 +1814,9 @@ fn status_light(status: Status) -> Light {
     }
 }
 
-fn add_host_label(label: &'static str, color: UiColor) -> View<'static> {
+fn add_host_label(label: &'static str, color: UiColor, elapsed: Option<iced::time::Duration>) -> View<'static> {
     row![
-        connection_icons::add(color, 15),
+        connection_icons::add(color, 15, elapsed),
         ui_text(label).style(color.text_style())
     ]
     .spacing(6)

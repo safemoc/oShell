@@ -3,19 +3,26 @@ use std::{sync::LazyLock, time::Duration};
 use iced::widget::{svg, svg::Handle};
 use serde::Deserialize;
 
-use super::View;
+use super::{
+    super::{NEW_HOST_ANIMATION, TEST_HOVER_ANIMATION},
+    View,
+};
 use crate::style::{GOLD, RED, SUCCESS, TEXT, UiColor};
 
 static PLUS: LazyLock<Handle> =
     LazyLock::new(|| Handle::from_memory(include_bytes!("icons/plus.svg").as_slice()));
 static ACTIVITY: LazyLock<Handle> =
     LazyLock::new(|| Handle::from_memory(include_bytes!("icons/activity.svg").as_slice()));
+static PLUS_TO_X: LazyLock<Animation> =
+    LazyLock::new(|| Animation::load(include_str!("icons/plus-to-x.frames.json")));
+static ACTIVITY_MOTION: LazyLock<Animation> =
+    LazyLock::new(|| Animation::load(include_str!("icons/activity.frames.json")));
 static PENDING: LazyLock<Animation> =
     LazyLock::new(|| Animation::load(include_str!("icons/more-horizontal.frames.json")));
 static SUCCESSFUL: LazyLock<Animation> =
     LazyLock::new(|| Animation::load(include_str!("icons/check-circle.frames.json")));
 static FAILED: LazyLock<Animation> =
-    LazyLock::new(|| Animation::load(include_str!("icons/x-square.frames.json")));
+    LazyLock::new(|| Animation::load(include_str!("icons/x-octagon.frames.json")));
 
 #[derive(Deserialize)]
 struct Frames {
@@ -68,12 +75,23 @@ fn paint(handle: &Handle, tint: UiColor, size: u32) -> View<'static> {
         .into()
 }
 
-pub(super) fn add(tint: UiColor, size: u32) -> View<'static> {
-    paint(&PLUS, tint, size)
+pub(super) fn add(tint: UiColor, size: u32, elapsed: Option<Duration>) -> View<'static> {
+    // The last frame stays visible briefly before the editor covers the button.
+    let handle = elapsed.map_or(&*PLUS, |elapsed| {
+        PLUS_TO_X.result_at(elapsed, NEW_HOST_ANIMATION - Duration::from_millis(36))
+    });
+    paint(handle, tint, size)
 }
 
-pub(super) fn idle() -> View<'static> {
-    paint(&ACTIVITY, TEXT, 14)
+pub(super) fn idle(elapsed: Option<Duration>) -> View<'static> {
+    match elapsed {
+        Some(elapsed) => paint(
+            ACTIVITY_MOTION.result_at(elapsed, TEST_HOVER_ANIMATION),
+            TEXT,
+            19,
+        ),
+        None => paint(&ACTIVITY, TEXT, 14),
+    }
 }
 
 pub(super) fn pending(elapsed: Duration) -> View<'static> {
@@ -95,7 +113,13 @@ mod tests {
 
     #[test]
     fn provided_animations_decode_and_change_frames() {
-        for (animation, count) in [(&*PENDING, 40), (&*SUCCESSFUL, 40), (&*FAILED, 34)] {
+        for (animation, count) in [
+            (&*PLUS_TO_X, 30),
+            (&*ACTIVITY_MOTION, 40),
+            (&*PENDING, 40),
+            (&*SUCCESSFUL, 40),
+            (&*FAILED, 34),
+        ] {
             assert_eq!(animation.order.len(), count);
             assert!(animation.artwork.len() > 4);
         }
