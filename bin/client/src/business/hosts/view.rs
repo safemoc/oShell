@@ -1,5 +1,6 @@
 use std::fmt;
 
+mod connection_icons;
 mod host_editor;
 mod overlays;
 mod slide_in;
@@ -398,9 +399,9 @@ impl Library {
             format!("{} 台主机", scoped.len())
         };
         let add_host = if compact {
-            icon(Icon::Plus, ON_PRIMARY, 18)
+            connection_icons::add(ON_PRIMARY.into(), 18)
         } else {
-            labeled(Icon::Plus, "新建主机", ON_PRIMARY.into())
+            add_host_label("新建主机", ON_PRIMARY.into())
         };
         let header = row![
             column![workspace_heading(self.collection.title()), caption(summary)]
@@ -472,7 +473,7 @@ impl Library {
                     Collection::All => column![
                         heading("这里还没有主机"),
                         caption("添加一台 SSH 主机，开始管理连接。"),
-                        button(labeled(Icon::Plus, "新建第一台主机", ACCENT))
+                        button(add_host_label("新建第一台主机", ACCENT))
                             .style(secondary)
                             .padding([8, 12])
                             .on_press(Message(Event::OpenHost(None)))
@@ -1806,6 +1807,17 @@ fn status_light(status: Status) -> Light {
         Status::Offline => Light::Offline,
         Status::Unknown => Light::Neutral,
     }
+}
+
+fn add_host_label(label: &'static str, color: UiColor) -> View<'static> {
+    row![
+        connection_icons::add(color, 15),
+        ui_text(label).style(color.text_style())
+    ]
+    .spacing(6)
+    .align_y(iced::Center)
+    .width(Shrink)
+    .into()
 }
 
 fn labeled(kind: Icon, label: &'static str, color: UiColor) -> View<'static> {

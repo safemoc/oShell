@@ -75,3 +75,5 @@
 - 接通标签目录删除，并修复分组与标签互相覆盖的问题。
 
 - 接通分组颜色持久化，主机未知状态的黄点改灰点。
+
+- 2026-12-17：用 Plus / Activity / More Horizontal / X Square / Check Circle 替换新建主机和连接测试图标。
