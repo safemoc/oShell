@@ -938,7 +938,7 @@ fn credential_row(credential: &SavedCredential) -> View<'_> {
         details = details.push(caption(&credential.username).wrapping(text::Wrapping::WordOrGlyph));
     }
     let (glyph, kind) = if let Some(path) = &credential.key_path {
-        details = details.push(caption(path).wrapping(text::Wrapping::WordOrGlyph));
+        details = details.push(caption(if super::identity::managed(path) { "由 oShell 管理" } else { "旧版文件引用" }));
         (
             Icon::Key,
             if credential.secret_id.is_some() {
@@ -1010,15 +1010,7 @@ fn credential_form(draft: &CredentialDraft) -> View<'_> {
     let secret_field = match draft.kind {
         CredentialKind::Password => entry("密码", "输入密码", false),
         CredentialKind::SshKey => column![
-            field(
-                "私钥文件路径",
-                ui_input("例如 ~/.ssh/id_ed25519", &draft.key_path)
-                    .style(input)
-                    .padding(8)
-                    .on_input(
-                        |value| Message(Event::EditCredential(CredentialEdit::KeyPath(value)))
-                    ),
-            ),
+            field("私钥", private_key_input(if draft.private_key.is_some() { "已选私钥" } else { "尚未选择私钥" }, !draft.saving)),
             entry("私钥口令", "可选", true),
         ]
         .spacing(12)
@@ -1071,6 +1063,18 @@ fn credential_form(draft: &CredentialDraft) -> View<'_> {
     }
     let footer = footer.push(actions);
     dialog("新增凭证", body.into(), footer.into(), 450, 342)
+}
+
+fn private_key_input(label: &str, enabled: bool) -> View<'_> {
+    column![
+        row![
+            button(ui_text("选择文件")).style(secondary).padding([7, 10])
+                .on_press_maybe(enabled.then_some(Message(Event::ChoosePrivateKey))),
+            button(ui_text("粘贴私钥")).style(secondary).padding([7, 10])
+                .on_press_maybe(enabled.then_some(Message(Event::PastePrivateKey))),
+        ].align_y(iced::Center).spacing(6),
+        caption(label),
+    ].spacing(4).into()
 }
 
 fn panel_scroll<'a>(

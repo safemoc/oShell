@@ -2,6 +2,8 @@
 use crate::style::control::button;
 mod protocol;
 mod snapshot_crypto;
+#[cfg(test)]
+pub(crate) use snapshot_crypto::{decrypt as test_decrypt_snapshot, encrypt as test_encrypt_snapshot};
 
 use crate::{
     config,
@@ -42,6 +44,7 @@ pub(crate) enum Pending {
         session: protocol::Session,
         revision: u64,
         count: usize,
+        credentials: usize,
         ciphertext: Vec<u8>,
     },
     Restore(Backup),
@@ -254,7 +257,7 @@ impl Settings {
                 button(ui_text("从服务器恢复")).style(secondary).padding([6,10])
                     .on_press_maybe(ready.then_some(Message::Prepare(false))),
             ].spacing(8),
-            caption("只同步主机、分组、标签和跳板关系。不包含凭据、私钥路径、主机备注或笔记。恢复只新增，不覆盖本机已有主机。"),
+            caption("同步主机、分组、标签、跳板关系及凭证库中的托管私钥（含已保存口令）。不包含密码凭证、旧版私钥路径、主机备注或笔记。恢复只新增，不覆盖本机已有主机。"),
             if protocol::endpoint(&self.endpoint).is_ok_and(|url| url.scheme() == "http") {
                 caption("HTTP 不隐藏请求元数据，也无法防止连接被阻断。建议使用 HTTPS；HTTP 请走可信内网、VPN 或 SSH 隧道。").style(RED.text_style())
             } else {
@@ -267,14 +270,14 @@ impl Settings {
         if let Some(pending) = &self.pending {
             let info = match pending.as_ref() {
                 Pending::Upload {
-                    revision, count, ..
+                    revision, count, credentials, ..
                 } if *revision > 0 => {
-                    format!("将用 {count} 台主机的加密备份替换服务器快照（当前版本 {revision}）。")
+                    format!("将用 {count} 台主机、{credentials} 条托管私钥凭证的加密备份替换服务器快照（当前版本 {revision}）。")
                 }
-                Pending::Upload { count, .. } => format!("将 {count} 台主机的配置加密后上传。"),
+                Pending::Upload { count, credentials, .. } => format!("将 {count} 台主机和 {credentials} 条托管私钥凭证加密后上传。"),
                 Pending::Restore(backup) => format!(
-                    "快照有 {} 台主机。确认后只新增本机缺少的记录。",
-                    backup.count()
+                    "快照有 {} 台主机和 {} 条托管私钥凭证。确认后只新增本机缺少的记录。",
+                    backup.count(), backup.credential_count()
                 ),
             };
             form = form.push(caption(info)).push(
@@ -317,14 +320,14 @@ async fn prepare(
     let session = protocol::Session::connect(endpoint, phrase.clone()).await?;
     let (revision, ciphertext) = session.download().await?;
     if upload {
-        let (count, ciphertext) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let (count, credentials, ciphertext) = tokio::task::spawn_blocking(move || -> Result<_, String> {
             let backup = Backup::capture().map_err(|_| "无法读取本机主机库。")?;
-            if backup.count() == 0 {
-                return Err("本机主机库为空，没有上传。".into());
+            if backup.count() == 0 && backup.credential_count() == 0 {
+                return Err("没有主机或托管私钥凭证可上传。".into());
             }
             let plain =
                 zeroize::Zeroizing::new(serde_json::to_vec(&backup).map_err(|_| "无法生成快照。")?);
-            Ok((backup.count(), snapshot_crypto::encrypt(&phrase, plain)?))
+            Ok((backup.count(), backup.credential_count(), snapshot_crypto::encrypt(&phrase, plain)?))
         })
         .await
         .map_err(|_| "加密备份未完成。")??;
@@ -332,6 +335,7 @@ async fn prepare(
             session,
             revision,
             count,
+            credentials,
             ciphertext,
         }))
     } else {
@@ -365,7 +369,7 @@ async fn transfer(pending: Arc<Pending>) -> Result<Transfer, String> {
                 .restore()
                 .map(|(added, existing)| Transfer::Restored(added, existing))
                 .map_err(|_| {
-                    "恢复失败：数据库不可写，或跳板关系与本机记录冲突。没有写入部分快照。".into()
+                    "恢复失败：请检查数据库、系统凭据库，或本地的跳板与凭证冲突。没有写入部分快照。".into()
                 })
         })
         .await

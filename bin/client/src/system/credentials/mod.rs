@@ -1,3 +1,4 @@
+pub(crate) mod identity;
 use std::fmt;
 
 use zeroize::Zeroizing;

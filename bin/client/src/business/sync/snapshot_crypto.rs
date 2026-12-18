@@ -24,7 +24,7 @@ fn key(phrase: &Secret, salt: &[u8]) -> Result<aead::LessSafeKey, String> {
     ))
 }
 
-pub(super) fn encrypt(phrase: &Secret, mut plain: Zeroizing<Vec<u8>>) -> Result<Vec<u8>, String> {
+pub(crate) fn encrypt(phrase: &Secret, mut plain: Zeroizing<Vec<u8>>) -> Result<Vec<u8>, String> {
     if plain.is_empty() || plain.len() > MAX_CIPHERTEXT - HEADER - TAG_LEN {
         return Err("快照大小不合法。".into());
     }
@@ -43,7 +43,7 @@ pub(super) fn encrypt(phrase: &Secret, mut plain: Zeroizing<Vec<u8>>) -> Result<
     Ok(output)
 }
 
-pub(super) fn decrypt(phrase: &Secret, input: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+pub(crate) fn decrypt(phrase: &Secret, input: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
     if input.len() <= HEADER + TAG_LEN || input.len() > MAX_CIPHERTEXT || !input.starts_with(MAGIC)
     {
         return Err("不支持的快照版本或大小。".into());

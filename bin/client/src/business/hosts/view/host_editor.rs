@@ -368,8 +368,8 @@ impl Library {
             fields.push(field("方式", ui_text(draft.auth.to_string())));
             if draft.auth == Auth::IdentityFile {
                 fields.push(field(
-                    "私钥路径",
-                    caption(&draft.key_path).wrapping(text::Wrapping::WordOrGlyph),
+                    "私钥",
+                    caption(if super::super::identity::managed(&draft.key_path) { "由 oShell 管理" } else { "旧版文件引用" }),
                 ));
             }
             return column![
@@ -394,8 +394,14 @@ impl Library {
                 let key = draft.auth == Auth::IdentityFile;
                 if key {
                     fields.push(field(
-                        "私钥路径",
-                        entry(Field::KeyPath, "~/.ssh/id_ed25519", &draft.key_path),
+                        "私钥",
+                        super::private_key_input(
+                            if draft.private_key.is_some() { "已选私钥" }
+                            else if super::super::identity::managed(&draft.key_path) { "由 oShell 管理" }
+                            else if !draft.key_path.is_empty() { "旧版文件引用" }
+                            else { "尚未选择私钥" },
+                            true
+                        ),
                     ));
                 }
                 let saved = draft.id.and_then(|id| self.host(id)).is_some_and(|host| {
