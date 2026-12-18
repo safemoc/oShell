@@ -1956,9 +1956,6 @@ impl Editor {
                 Field::Address => self.draft.address = value,
                 Field::Port => self.draft.port = value,
                 Field::User => {
-                    if self.draft.library_credential_id.is_some() && self.draft.user != value {
-                        self.draft.select_credential(None);
-                    }
                     self.draft.user = value;
                     self.result = None;
                 }
@@ -2405,12 +2402,12 @@ mod tests {
         let Some(Dialog::Host(editor)) = &library.dialog else {
             panic!("missing host editor");
         };
-        assert!(editor.draft.library_credential_id.is_none());
+        assert_eq!(editor.draft.user, "different");
+        assert_eq!(editor.draft.library_credential_id, Some(id));
         assert!(editor.draft.password.expose().is_empty());
-        assert!(
-            library
-                .library_secret(editor.draft.library_credential_id)
-                .is_none()
+        assert_eq!(
+            library.library_secret(editor.draft.library_credential_id).as_deref(),
+            Some("fake-reference"),
         );
         Ok(())
     }

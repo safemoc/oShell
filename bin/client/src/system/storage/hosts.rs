@@ -458,9 +458,9 @@ impl Store {
         let shared_secret: Option<String> = match library_id {
             Some(id) => tx.query_row(
                 "SELECT COALESCE(password_id, passphrase_id) FROM credentials
-                 WHERE id=?1 AND (username='' OR username=?2)
-                   AND ((?3=1 AND key_path IS NULL) OR (?3=3 AND key_path=?4))",
-                params![id, endpoint.user, endpoint.auth as i64, endpoint.key_path],
+                 WHERE id=?1
+                   AND ((?2=1 AND key_path IS NULL) OR (?2=3 AND key_path=?3))",
+                params![id, endpoint.auth as i64, endpoint.key_path],
                 |row| row.get(0),
             )?,
             None => None,
@@ -503,9 +503,9 @@ impl Store {
                          notes=?6, auth=?7, key_path=?8, credential_id=?10, library_credential_id=?12,
                          status=CASE WHEN address=?2 AND port=?3 AND username=?4 AND auth=?7 AND key_path=?8 AND credential_id IS ?10 AND library_credential_id IS ?12
                                      THEN status ELSE ?9 END,
-                         last_used_order=CASE WHEN address=?2 AND port=?3 AND username=?4 AND auth=?5 AND key_path=?8 AND credential_id IS ?10 AND library_credential_id IS ?12
+                         last_used_order=CASE WHEN address=?2 AND port=?3 AND username=?4 AND auth=?7 AND key_path=?8 AND credential_id IS ?10 AND library_credential_id IS ?12
                                               THEN last_used_order ELSE NULL END,
-                         attempt=CASE WHEN address=?2 AND port=?3 AND username=?4 AND auth=?5 AND key_path=?8 AND credential_id IS ?10 AND library_credential_id IS ?12
+                         attempt=CASE WHEN address=?2 AND port=?3 AND username=?4 AND auth=?7 AND key_path=?8 AND credential_id IS ?10 AND library_credential_id IS ?12
                                       THEN attempt ELSE attempt+1 END
                      WHERE id=?11 RETURNING id",
                     params![name, endpoint.address, endpoint.port, endpoint.user, draft.group_id,
