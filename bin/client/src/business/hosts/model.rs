@@ -118,6 +118,7 @@ pub(super) struct Draft {
     pub(super) jump_ids: Vec<i64>,
     pub(super) auth: Auth,
     pub(super) key_path: String,
+    pub(super) private_key: Option<crate::system::credentials::identity::PrivateKey>,
     pub(super) command: String,
     pub(super) password: Secret,
     pub(super) clear_password: bool,
@@ -140,6 +141,7 @@ impl Draft {
             jump_ids: Vec::new(),
             auth: Auth::Password,
             key_path: String::new(),
+            private_key: None,
             command: String::new(),
             password: Secret::default(),
             clear_password: false,
@@ -160,6 +162,7 @@ impl Draft {
             jump_ids: host.jump_ids.clone(),
             auth: host.endpoint.auth,
             key_path: host.endpoint.key_path.clone(),
+            private_key: None,
             library_credential_id: host.library_credential_id,
             ..Self::new(host.group.clone(), None)
         }
@@ -215,7 +218,7 @@ impl Draft {
             return Err("用户名含有无效字符。");
         }
         let key_path = if self.auth == Auth::IdentityFile {
-            self.key_path.trim()
+            if self.private_key.is_some() { crate::system::credentials::identity::DRAFT_IDENTITY } else { self.key_path.trim() }
         } else {
             ""
         };
@@ -237,6 +240,7 @@ impl Draft {
     }
 
     pub(super) fn select_credential(&mut self, choice: Option<&SavedCredential>) {
+        self.private_key = None;
         self.library_credential_id = choice.map(|credential| credential.id);
         self.credential_name = None;
         self.password = Secret::default();
@@ -267,6 +271,9 @@ impl Draft {
             Auth::Password if self.password.expose().is_empty() => {
                 Err("请输入要保存到凭证库的密码。")
             }
+            Auth::IdentityFile if self.private_key.is_none() => {
+                Err("保存到凭证库前，请选择私钥文件或粘贴私钥。")
+            }
             Auth::Password | Auth::IdentityFile => Ok(Some(name)),
             _ => Err("此认证方式不使用凭证库。"),
         }
@@ -288,6 +295,7 @@ impl Draft {
         }
         candidate.password = Secret::default();
         candidate.key_path.clear();
+        candidate.private_key = None;
         let mut destination = None;
         while let Some(word) = words.next() {
             match word {
@@ -295,7 +303,12 @@ impl Draft {
                 "-l" => candidate.user = words.next().ok_or("-l 后需要用户名。")?.to_owned(),
                 "-i" => {
                     candidate.auth = Auth::IdentityFile;
-                    candidate.key_path = words.next().ok_or("-i 后需要私钥路径。")?.to_owned();
+                    let path = words.next().ok_or("-i 后需要私钥路径。")?;
+                    if crate::system::credentials::identity::managed(path)
+                        || path == crate::system::credentials::identity::DRAFT_IDENTITY {
+                        return Err("-i 后需要外部私钥文件路径。");
+                    }
+                    candidate.key_path = path.to_owned();
                 }
                 _ if word.starts_with('-') || destination.is_some() => {
                     return Err("支持 ssh [用户@]地址，以及 -p、-l、-i 参数。");

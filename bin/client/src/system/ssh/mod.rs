@@ -62,6 +62,7 @@ pub(crate) struct SshSession {
     trace: TempPath,
     control: Option<TempDir>,
     _jump_config: Option<TempPath>,
+    _managed_keys: Vec<TempPath>,
     bridge: Option<Bridge>,
     pub(crate) pending: bool,
 }
@@ -73,7 +74,7 @@ impl SshSession {
         hops: &[Endpoint],
         credential: Source,
     ) -> io::Result<(Terminal, Self)> {
-        let (args, environment, ssh) = Self::prepare(endpoint, hops, credential, true)?;
+        let (args, environment, ssh) = Self::prepare(endpoint, hops, credential, true, None)?;
         let terminal = terminal::open(id, "ssh".into(), args, environment)
             .inspect_err(|_| logging::record_ssh(Event::SshFailed, ssh.attempt))?;
         Ok((terminal, ssh))
@@ -84,7 +85,23 @@ impl SshSession {
         hops: &[Endpoint],
         credential: Source,
         interactive: bool,
+        draft_key: Option<&super::credentials::identity::PrivateKey>,
     ) -> io::Result<(Vec<String>, HashMap<String, String>, Self)> {
+        let mut managed_keys = Vec::new();
+        let mut resolve = |ep: &Endpoint, draft| -> io::Result<Endpoint> {
+            let mut ep = ep.clone();
+            if ep.auth == Auth::IdentityFile {
+                if let Some(file) = super::credentials::identity::materialize(&ep.key_path, draft)? {
+                    ep.key_path = file.to_str().ok_or_else(|| io::Error::other("临时私钥路径不可用"))?.to_owned();
+                    managed_keys.push(file);
+                }
+            }
+            Ok(ep)
+        };
+        let target = resolve(endpoint, draft_key)?;
+        let resolved_hops = hops.iter().map(|hop| resolve(hop, None)).collect::<io::Result<Vec<_>>>()?;
+        let endpoint = &target;
+        let hops = resolved_hops.as_slice();
         let attempt = Uuid::new_v4();
         let trace = Builder::new()
             .prefix("oshell-ssh-")
@@ -204,6 +221,7 @@ impl SshSession {
                 trace,
                 control,
                 _jump_config: jump.map(|(path, _)| path),
+                _managed_keys: managed_keys,
                 bridge: Some(bridge),
                 pending: true,
             },
@@ -217,7 +235,7 @@ impl SshSession {
     pub(crate) fn sftp_command(
         endpoint: &Endpoint, hops: &[Endpoint], credential: Source,
     ) -> io::Result<(tokio::process::Command, Self)> {
-        let (mut args, environment, session) = Self::prepare(endpoint, hops, credential, false)?;
+        let (mut args, environment, session) = Self::prepare(endpoint, hops, credential, false, None)?;
         let mode = args.iter().position(|arg| arg == "-NT").ok_or_else(|| io::Error::other("missing SSH mode"))?;
         args[mode] = "-T".into();
         let end = args.len().checked_sub(2).ok_or_else(|| io::Error::other("missing SSH host"))?;
@@ -309,8 +327,9 @@ impl ConnectionTest {
         endpoint: &Endpoint,
         hops: &[Endpoint],
         credential: Source,
+        draft_key: Option<&super::credentials::identity::PrivateKey>,
     ) -> io::Result<Self> {
-        let (args, environment, ssh) = SshSession::prepare(endpoint, hops, credential, false)?;
+        let (args, environment, ssh) = SshSession::prepare(endpoint, hops, credential, false, draft_key)?;
         let mut command = tokio::process::Command::new("ssh");
         command
             .args(args)
