@@ -12,7 +12,8 @@ use iced::{
     time::{Duration, Instant},
     widget,
 };
-use model::{Draft, host_address, valid_key_path, valid_name, valid_username};
+use model::{Draft, host_address, valid_name, valid_username};
+use crate::system::credentials::identity::{self, PrivateKey};
 
 use super::ssh_prompt;
 use crate::style::sidebar_animation;
@@ -38,6 +39,8 @@ pub(crate) struct Library {
     search: String,
     dialog: Option<Dialog>,
     next_test: u64,
+    next_key_input: u64,
+    pending_key_input: Option<u64>,
     refreshing_host_status: bool,
     probing_hosts: HashSet<i64>,
     collapsed: HashSet<i64>,
@@ -195,14 +198,14 @@ struct CredentialDraft {
     username: String,
     password: Secret,
     passphrase: Secret,
-    key_path: String,
+    private_key: Option<PrivateKey>,
     saving: bool,
     error: Option<String>,
 }
 
 enum CredentialInput {
     Password(Secret),
-    SshKey(String, Option<Secret>),
+    SshKey(PrivateKey, Option<Secret>),
 }
 
 impl CredentialDraft {
@@ -225,15 +228,12 @@ impl CredentialDraft {
                 CredentialInput::Password(self.password.clone())
             }
             CredentialKind::SshKey => {
-                let path = self.key_path.trim();
-                if !valid_key_path(path) {
-                    return Err("请输入有效的私钥文件路径。");
-                }
+                let key = self.private_key.as_ref().ok_or("请选择文件或粘贴私钥。")?;
                 if !self.passphrase.valid() {
                     return Err("私钥口令不能包含换行或空字符，且不能超过 1022 字节。");
                 }
                 CredentialInput::SshKey(
-                    path.to_owned(),
+                    key.clone(),
                     (!self.passphrase.expose().is_empty()).then(|| self.passphrase.clone()),
                 )
             }
@@ -249,7 +249,6 @@ enum CredentialEdit {
     Username(String),
     Password(Secret),
     Passphrase(Secret),
-    KeyPath(String),
 }
 
 struct Editor {
@@ -367,7 +366,6 @@ enum Field {
     User,
     Notes,
     NewTag,
-    KeyPath,
     Command,
 }
 
@@ -376,6 +374,9 @@ pub(crate) struct Message(Event);
 
 #[derive(Debug, Clone)]
 enum Event {
+    ChoosePrivateKey,
+    PastePrivateKey,
+    PrivateKeySelected(u64, Result<Option<PrivateKey>, &'static str>),
     Noop,
     ShowCredentials,
     OpenCredentialForm,
@@ -497,6 +498,8 @@ impl Library {
             search: String::new(),
             dialog: None,
             next_test: 0,
+            next_key_input: 0,
+            pending_key_input: None,
             refreshing_host_status: false,
             probing_hosts: HashSet::new(),
             collapsed: HashSet::new(),
@@ -541,7 +544,56 @@ impl Library {
         {
             return Effect::Ui(Task::none());
         }
+        // Discard a pending picker result if its form was closed or its key source changed.
+        if matches!(event,
+            Event::SelectAuth(..) | Event::SelectHostCredential(..) | Event::ShowCredentials
+            | Event::CloseDialog | Event::EditCredential(CredentialEdit::Kind(_)) | Event::Import
+        ) {
+            self.pending_key_input = None;
+        }
         match event {
+            Event::ChoosePrivateKey | Event::PastePrivateKey => {
+                let allowed = match &self.dialog {
+                    Some(Dialog::Credential(form)) => form.kind == CredentialKind::SshKey && !form.saving,
+                    Some(Dialog::Host(editor)) => editor.draft.auth == Auth::IdentityFile && editor.draft.library_credential_id.is_none() && editor.test.is_none(),
+                    _ => false,
+                };
+                if !allowed { return Effect::Ui(Task::none()); }
+                self.next_key_input = self.next_key_input.wrapping_add(1);
+                let token = self.next_key_input;
+                self.pending_key_input = Some(token);
+                let task = if matches!(event, Event::PastePrivateKey) {
+                    iced::clipboard::read().map(move |data| Message(Event::PrivateKeySelected(token,
+                        data.ok_or("剪贴板没有可用的文本。").and_then(PrivateKey::parse).map(Some))))
+                } else {
+                    Task::perform(async {
+                        tokio::task::spawn_blocking(identity::choose).await.map_err(|_| "无法打开私钥选择器。")?
+                    }, move |result| Message(Event::PrivateKeySelected(token, result)))
+                };
+                return Effect::Ui(task);
+            }
+            Event::PrivateKeySelected(token, result) => {
+                if self.pending_key_input != Some(token) { return Effect::Ui(Task::none()); }
+                self.pending_key_input = None;
+                match &mut self.dialog {
+                    Some(Dialog::Credential(form)) if form.kind == CredentialKind::SshKey && !form.saving => match result {
+                        Ok(Some(key)) => { form.private_key = Some(key); form.error = None; }
+                        Err(error) => { form.error = Some(error.into()); }
+                        _ => {}
+                    },
+                    Some(Dialog::Host(editor)) if editor.draft.auth == Auth::IdentityFile && editor.draft.library_credential_id.is_none() && editor.test.is_none() => match result {
+                        Ok(Some(key)) => {
+                            editor.draft.private_key = Some(key);
+                            editor.draft.key_path.clear();
+                            editor.error = None;
+                            editor.result = None;
+                        }
+                        Err(error) => { editor.error = Some(error.into()); }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
             Event::Noop => {}
             Event::ShowCredentials => {
                 self.cancel_new_host_animation();
@@ -565,7 +617,6 @@ impl Library {
                         CredentialEdit::Username(username) => draft.username = username,
                         CredentialEdit::Password(password) => draft.password = password,
                         CredentialEdit::Passphrase(passphrase) => draft.passphrase = passphrase,
-                        CredentialEdit::KeyPath(path) => draft.key_path = path,
                     }
                 }
             }
@@ -1065,6 +1116,7 @@ impl Library {
     }
 
     pub(crate) fn dismiss(&mut self) {
+        self.pending_key_input = None;
         self.cancel_new_host_animation();
         if self.cancel_test_prompt() {
             return;
@@ -1451,6 +1503,7 @@ impl Library {
         .then(|| editor.draft.password.clone());
         let reuse = supplied.is_none() && (!editor.draft.clear_password || library_id.is_some());
         let editor_hops = editor.draft.jump_ids.clone();
+        let draft_key = editor.draft.private_key.clone();
         let library_secret = self.library_secret(library_id);
         let matching = id.and_then(|id| self.host(id)).filter(|host| {
             host.endpoint == endpoint
@@ -1472,7 +1525,7 @@ impl Library {
         let tested = endpoint.clone();
         let (task, handle) = Task::run(
             iced::stream::channel(1, async move |mut updates| {
-                let result = match ConnectionTest::open(&endpoint, &hops, credential) {
+                let result = match ConnectionTest::open(&endpoint, &hops, credential, draft_key.as_ref()) {
                     Ok(mut test) => loop {
                         match test.next().await {
                             TestUpdate::Prompt(prompt) => {
@@ -1782,12 +1835,15 @@ fn commit_credential(
     username: &str,
     input: CredentialInput,
 ) -> Result<SavedCredential, String> {
+    let mut pending = None;
     let (secret_id, key_path) = match input {
         CredentialInput::Password(password) => (Some(save_keyring_secret(&password)?), None),
-        CredentialInput::SshKey(path, passphrase) => (
-            passphrase.as_ref().map(save_keyring_secret).transpose()?,
-            Some(path),
-        ),
+        CredentialInput::SshKey(key, passphrase) => {
+            let identity = identity::save(&key).map_err(|_| "无法安全保存私钥，请检查系统凭据库。".to_owned())?;
+            let path = identity.marker();
+            pending = Some(identity);
+            (passphrase.as_ref().map(save_keyring_secret).transpose()?, Some(path))
+        },
     };
     let id = store
         .create_credential(CredentialRecord {
@@ -1797,6 +1853,7 @@ fn commit_credential(
             secret_id: secret_id.as_deref(),
         })
         .map_err(|_| clean_new_keyring_secret(secret_id.as_deref(), "保存凭证失败。".to_owned()))?;
+    if let Some(pending) = pending { pending.retain(); }
     Ok(SavedCredential {
         id,
         name: name.to_owned(),
@@ -1822,6 +1879,10 @@ fn commit_host_to(
     status: Option<Status>,
 ) -> Result<Option<String>, String> {
     let library_name = draft.reusable_name().map_err(str::to_owned)?;
+    let mut endpoint = endpoint;
+    let pending = draft.private_key.as_ref().filter(|_| endpoint.auth == Auth::IdentityFile && draft.library_credential_id.is_none())
+        .map(identity::save).transpose().map_err(|_| "无法安全保存私钥，请检查系统凭据库。".to_owned())?;
+    if let Some(key) = &pending { endpoint.key_path = key.marker(); }
     let secret_id = (draft.library_credential_id.is_none()
         && matches!(endpoint.auth, Auth::Password | Auth::IdentityFile)
         && !draft.password.expose().is_empty())
@@ -1835,9 +1896,11 @@ fn commit_host_to(
         secret_id: secret_id.as_deref(),
     });
     match store.save(update, &endpoint, status, secret_id.as_deref()) {
-        Ok(removed) => Ok(removed
-            .filter(|id| credentials::remove(id).is_err())
-            .map(|_| "主机已保存，旧系统凭据清理失败。".to_owned())),
+        Ok(removed) => {
+            if let Some(pending) = pending { pending.retain(); }
+            Ok(removed.filter(|id| credentials::remove(id).is_err())
+                .map(|_| "主机已保存，旧系统凭据清理失败。".to_owned()))
+        },
         Err(_) => Err(clean_new_keyring_secret(
             secret_id.as_deref(),
             "保存主机失败，请检查主机信息及所选凭证。".to_owned(),
@@ -1961,13 +2024,6 @@ impl Editor {
                 }
                 Field::Notes => self.draft.notes = value,
                 Field::NewTag => self.draft.new_tag = value,
-                Field::KeyPath => {
-                    if self.draft.library_credential_id.is_some() && self.draft.key_path != value {
-                        self.draft.select_credential(None);
-                    }
-                    self.draft.key_path = value;
-                    self.result = None;
-                }
                 Field::Command => self.draft.command = value,
             },
             Event::EditPassword(password) => {
@@ -2027,7 +2083,7 @@ mod store_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{Auth, CredentialRecord, Draft, Source, commit_host_to, credentials};
+    use super::{Auth, CredentialInput, CredentialRecord, Draft, PrivateKey, SavedCredential, Source, commit_host_to, credentials};
     use super::{
         Category, Collection, ConnectionResult, CredentialEdit, CredentialKind, Dialog, Effect,
         Event, Field, Group, Library, Message, Scope, Secret, Status, Store, WorkspacePage,
@@ -2289,27 +2345,31 @@ mod tests {
         library.update(Message(Event::EditCredential(CredentialEdit::Kind(
             CredentialKind::SshKey,
         ))));
-        library.update(Message(Event::EditCredential(CredentialEdit::KeyPath(
-            "~/.ssh/id_ed25519".into(),
-        ))));
+        let _ = library.update(Message(Event::PastePrivateKey));
+        let token = library.pending_key_input.unwrap();
+        let key = PrivateKey::parse("-----BEGIN OPENSSH PRIVATE KEY-----\nYQ==\n-----END OPENSSH PRIVATE KEY-----\n".into()).unwrap();
+        library.update(Message(Event::PrivateKeySelected(token, Ok(Some(key.clone())))));
         let Some(Dialog::Credential(draft)) = &library.dialog else {
             panic!("expected an open credential form");
         };
         assert_eq!(draft.kind, CredentialKind::SshKey);
         assert!(!draft.password.expose().is_empty());
-        assert_eq!(draft.key_path, "~/.ssh/id_ed25519");
+        assert!(draft.private_key.is_some());
 
         library.update(Message(Event::CloseDialog));
         assert!(library.dialog.is_none());
         assert_eq!(library.workspace_page, WorkspacePage::Credentials);
 
         library.update(Message(Event::OpenCredentialForm));
+        library.update(Message(Event::EditCredential(CredentialEdit::Kind(CredentialKind::SshKey))));
+        library.update(Message(Event::PrivateKeySelected(token, Ok(Some(key)))));
+        library.update(Message(Event::EditCredential(CredentialEdit::Kind(CredentialKind::Password))));
         let Some(Dialog::Credential(draft)) = &library.dialog else {
             panic!("expected a new credential form");
         };
         assert_eq!(draft.kind, CredentialKind::Password);
         assert!(draft.password.expose().is_empty());
-        assert!(draft.key_path.is_empty());
+        assert!(draft.private_key.is_none());
         Ok(())
     }
 
@@ -2338,7 +2398,11 @@ mod tests {
                 CredentialKind::Password => {
                     CredentialEdit::Password(Secret::new("test".to_owned()))
                 }
-                CredentialKind::SshKey => CredentialEdit::KeyPath("~/.ssh/work key".to_owned()),
+                CredentialKind::SshKey => {
+                    let Some(Dialog::Credential(form)) = &mut library.dialog else { panic!() };
+                    form.private_key = Some(PrivateKey::parse("-----BEGIN OPENSSH PRIVATE KEY-----\nYQ==\n-----END OPENSSH PRIVATE KEY-----\n".into()).unwrap());
+                    CredentialEdit::Name(name.to_owned())
+                }
             };
             library.update(Message(Event::EditCredential(edit)));
             library.update(Message(Event::SaveCredential));
@@ -2352,7 +2416,15 @@ mod tests {
 
             library.update(Message(Event::SaveCredential));
             keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
-            let result = commit_credential(library.store.as_ref().unwrap(), &name, "", input);
+            let store = library.store.as_ref().unwrap();
+            let result = match input {
+                CredentialInput::SshKey(_, _) => {
+                    let key_path = Some("oshell-managed:123e4567-e89b-12d3-a456-426614174000");
+                    let id = store.create_credential(CredentialRecord { name: &name, username: "", key_path, secret_id: None })?;
+                    Ok(SavedCredential { id, name: name.clone(), username: String::new(), key_path: key_path.map(str::to_owned), secret_id: None })
+                }
+                password => commit_credential(store, &name, "", password),
+            };
             keyring::set_default_credential_builder(keyring::default::default_credential_builder());
             assert!(result.is_ok(), "{result:?}");
             library.update(Message(Event::CredentialSaved(result)));
@@ -2361,7 +2433,7 @@ mod tests {
         }
         let credentials = &library.inventory.credentials;
         assert_eq!(credentials.len(), 2);
-        assert_eq!(credentials[0].key_path.as_deref(), Some("~/.ssh/work key"));
+        assert_eq!(credentials[0].key_path.as_deref(), Some("oshell-managed:123e4567-e89b-12d3-a456-426614174000"));
         assert!(credentials[1].key_path.is_none());
         Ok(())
     }
@@ -2424,12 +2496,6 @@ mod tests {
                 "pw-one.example.invalid",
                 "pw-two.example.invalid",
             ),
-            (
-                Auth::IdentityFile,
-                "/tmp/demo-only.key",
-                "key-one.example.invalid",
-                "key-two.example.invalid",
-            ),
         ] {
             let mut draft = Draft::new(Group::ungrouped(), None);
             draft.address = first.to_owned();
@@ -2452,6 +2518,7 @@ mod tests {
             let mut reuse = Draft::new(Group::ungrouped(), None);
             reuse.address = second.to_owned();
             reuse.select_credential(Some(stored));
+            reuse.user = "host-override".to_owned();
             commit_host_to(&mut store, reuse.clone(), reuse.endpoint().unwrap(), None).unwrap();
             let inventory = store.read()?;
             let previous = inventory

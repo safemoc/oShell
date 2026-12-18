@@ -185,6 +185,10 @@ impl Store {
                 password_id TEXT UNIQUE,
                 key_path TEXT,
                 CHECK ((password_id IS NULL) <> (key_path IS NULL))
+            );
+            CREATE TABLE IF NOT EXISTS managed_identity_sync (
+                cloud_id TEXT PRIMARY KEY,
+                credential_id INTEGER NOT NULL UNIQUE REFERENCES credentials(id) ON DELETE CASCADE
             );",
         )?;
         for (table, column, migration) in [
