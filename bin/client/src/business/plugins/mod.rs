@@ -2,7 +2,7 @@
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use iced::{
-    Element, Fill, Task,
+    Element, Fill, Shrink, Task,
     widget::{column, container, row, text_editor},
 };
 use sha2::{Digest, Sha256};
@@ -70,23 +70,18 @@ impl Tools {
     }
 
     pub(crate) fn view(&self) -> Element<'_, Message> {
-        let action = |label, op| {
-            button(ui_text(label))
-                .padding([4, 8])
-                .on_press(Message::Run(op))
-        };
+        let label_button = |label| button(container(ui_text(label)).center(Shrink)).padding([4, 8]);
+        let action = |label, op| label_button(label).on_press(Message::Run(op));
         let actions = iced::widget::Row::with_children(vec![
             action("格式化 JSON", Operation::JsonPretty).into(),
             action("压缩 JSON", Operation::JsonCompact).into(),
             action("Base64 编码", Operation::Encode).into(),
             action("Base64 解码", Operation::Decode).into(),
             action("SHA-256", Operation::Hash).into(),
-            button(ui_text("清空"))
-                .padding([4, 8])
-                .on_press(Message::Clear)
-                .into(),
+            label_button("清空").on_press(Message::Clear).into(),
         ])
         .spacing(6)
+        .align_y(iced::Center)
         .wrap();
         let notice = match &self.result {
             Some(Err(err)) => err.as_str(),
@@ -100,8 +95,7 @@ impl Tools {
                 .padding(8)
                 .on_action(on_action)
         };
-        let copy = button(ui_text("复制结果"))
-            .padding([4, 8])
+        let copy = label_button("复制结果")
             .on_press_maybe(matches!(self.result, Some(Ok(_))).then_some(Message::Copy));
         let main = column![
             heading("工具"),

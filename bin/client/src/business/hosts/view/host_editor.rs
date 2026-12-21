@@ -1,8 +1,8 @@
 use iced::{
     Fill, Length, Padding, Theme, color,
     widget::{
-        Space, button, checkbox, column, container, mouse_area, opaque, responsive, row, scrollable,
-        stack, text, text_input,
+        Space, button, checkbox, column, container, mouse_area, opaque, responsive, row,
+        scrollable, stack, text, text_input,
     },
 };
 
@@ -14,17 +14,18 @@ use super::{
 use crate::{
     config,
     style::{
-        ACCENT, BORDER, Icon, LARGE_PANEL, MUTED, PANEL, RED, SCRIM, TEXT, UiColor, caption, card,
-        heading, icon, input, primary, quiet, secondary, section_heading, selected, surface,
-        ui_input, ui_pick_list, ui_text,
+        ACCENT, Icon, LARGE_PANEL, MUTED, PANEL, RED, SCRIM, TEXT, UiColor, caption, card, heading,
+        icon, input, primary, quiet, secondary, section_heading, selected, surface, ui_input,
+        ui_pick_list, ui_text,
     },
     system::{credentials::Secret, ssh::Auth},
 };
 
-const INSET: f32 = 24.0;
+const INSET: f32 = 16.0;
 const MAX_WIDTH: f32 = 920.0;
 const MAX_HEIGHT: u32 = 580;
-const WINDOW_MARGIN: f32 = 16.0;
+const WINDOW_MARGIN: f32 = 8.0;
+const FIELD_PADDING: [u16; 2] = [4, 8];
 const EDITOR_FIELD: UiColor = UiColor::new(color!(0x303237), color!(0xf0f2f5));
 
 impl Library {
@@ -39,33 +40,34 @@ impl Library {
         let enabled = editor.test.is_none() && !editor.saving;
 
         let dialog = responsive(move |size| {
-            let width = (size.width - 2.0 * WINDOW_MARGIN).min(MAX_WIDTH);
-            let tabs = row![
+            let inset = if size.width < 620.0 { 12.0 } else { INSET };
+            let mut tabs = row![
                 tab("连接信息", EditorTab::Connection, editor.tab),
                 tab("连接链路", EditorTab::Route, editor.tab),
                 tab("高级选项", EditorTab::Advanced, editor.tab),
             ]
-            .spacing(24)
-            .padding(Padding::ZERO.left(INSET).right(INSET));
+            .spacing(16)
+            .align_y(iced::Center);
+            if editor.tab == EditorTab::Connection {
+                tabs = tabs.push(command_import(editor));
+            }
+            let tabs = tabs.padding(Padding::ZERO.left(inset).right(inset));
             let header = container(
                 row![
-                    column![
-                        heading(title).size(config::typography().size + 3.0),
-                        caption("连接配置保存在本地，密码和私钥口令由系统凭据库管理。"),
-                    ]
-                    .spacing(4)
-                    .width(Fill),
+                    heading(title).size(config::typography().size + 3.0),
+                    caption("连接配置保存在本地，密码和私钥口令由系统凭据库管理。").width(Fill),
                     button(icon(Icon::Close, MUTED, 15))
                         .padding(6)
                         .style(quiet)
                         .on_press_maybe((!editor.saving).then_some(Message(Event::CloseDialog))),
                 ]
-                .align_y(iced::Center),
+                .align_y(iced::Center)
+                .spacing(12),
             )
-            .padding(Padding::ZERO.top(16).bottom(10).left(INSET).right(INSET));
+            .padding(Padding::ZERO.top(10).bottom(4).left(inset).right(inset));
 
             let body = match editor.tab {
-                EditorTab::Connection => self.host_connection(editor, width < 740.0),
+                EditorTab::Connection => self.host_connection(editor),
                 EditorTab::Route => route(self, editor),
                 EditorTab::Advanced => container(self.host_auth(editor))
                     .width(Fill)
@@ -73,7 +75,7 @@ impl Library {
                     .into(),
             };
             let scroll = scrollable(
-                container(body).padding(Padding::ZERO.top(20).bottom(16).left(INSET).right(INSET)),
+                container(body).padding(Padding::ZERO.top(8).bottom(4).left(inset).right(inset)),
             )
             .id(HOST_EDITOR_SCROLL)
             .direction(scrollable::Direction::Vertical(
@@ -94,7 +96,7 @@ impl Library {
             if let Some(error) = editor.error.as_deref().or(test_error) {
                 footer = footer.push(
                     container(caption(error).style(RED.text_style()))
-                        .padding(Padding::ZERO.top(8).left(INSET).right(INSET)),
+                        .padding(Padding::ZERO.top(8).left(inset).right(inset)),
                 );
             }
             let typography = config::typography();
@@ -139,7 +141,7 @@ impl Library {
                     .spacing(8)
                     .align_y(iced::Center),
                 )
-                .padding([15.0, INSET]),
+                .padding([8.0, inset]),
             );
             let panel = container(column![header, tabs, divider(), scroll, footer])
                 .width(Fill)
@@ -174,63 +176,20 @@ impl Library {
         }
     }
 
-    fn host_connection<'a>(&'a self, editor: &'a Editor, compact: bool) -> View<'a> {
+    fn host_connection<'a>(&'a self, editor: &'a Editor) -> View<'a> {
         let draft = &editor.draft;
-        let has_command = !draft.command.trim().is_empty();
-        let mut command = stack![
-            entry(
-                Field::Command,
-                "粘贴 SSH 命令，例如 ssh deploy@10.0.0.5 -p 2222",
-                &draft.command
-            )
-            .id("host-command")
-            .padding(
-                Padding::ZERO
-                    .top(10)
-                    .bottom(10)
-                    .left(34)
-                    .right(if has_command { 72 } else { 10 })
-            )
-            .style(|theme, status| {
-                let mut style = input(theme, status);
-                style.background = LARGE_PANEL.resolve(theme).into();
-                style.border.radius = 8.0.into();
-                style
-            })
-            .on_submit(Message(Event::Import)),
-            container(icon(Icon::Clipboard, MUTED, 14))
-                .padding(Padding::ZERO.left(12))
-                .center_y(Fill),
-        ];
-        if has_command {
-            command = command.push(
-                container(
-                    button(ui_text("填充"))
-                        .style(secondary)
-                        .padding([3, 10])
-                        .on_press(Message(Event::Import)),
-                )
-                .padding(Padding::ZERO.right(6))
-                .align_right(Fill)
-                .center_y(Fill),
-            );
-        }
-
-        let basic = column![
-            self.host_basic(editor),
+        let authentication = column![
+            self.host_auth(editor),
             divider(),
             button(
                 row![
                     icon(Icon::Split, MUTED, 15),
-                    column![
-                        heading("连接链路"),
-                        caption(if draft.jump_ids.is_empty() {
-                            "直连".to_owned()
-                        } else {
-                            format!("经 {} 台跳板", draft.jump_ids.len())
-                        })
-                    ]
-                    .width(Fill),
+                    heading("连接链路").width(Fill),
+                    caption(if draft.jump_ids.is_empty() {
+                        "直连".to_owned()
+                    } else {
+                        format!("经 {} 台跳板", draft.jump_ids.len())
+                    }),
                     icon(Icon::Chevron, MUTED, 14),
                 ]
                 .spacing(9)
@@ -241,19 +200,14 @@ impl Library {
             .width(Fill)
             .on_press(Message(Event::SelectEditorTab(EditorTab::Route))),
         ]
-        .spacing(12);
-        let connection = column![ssh_endpoint(editor), self.host_auth(editor)].spacing(20);
-        let fields: View<'a> = if compact {
-            column![basic, connection].spacing(20).into()
-        } else {
-            row![
-                basic.width(Length::FillPortion(5)),
-                connection.width(Length::FillPortion(7)),
-            ]
-            .spacing(24)
-            .into()
-        };
-        column![command, fields].spacing(26).into()
+        .spacing(4);
+        let connection = column![ssh_endpoint(editor), self.host_basic(editor)].spacing(8);
+        row![
+            connection.width(Length::FillPortion(5)),
+            authentication.width(Length::FillPortion(6)),
+        ]
+        .spacing(12)
+        .into()
     }
 
     fn host_basic<'a>(&'a self, editor: &'a Editor) -> View<'a> {
@@ -265,7 +219,8 @@ impl Library {
             .cloned();
         let groups = ui_pick_list(groups, group, |choice| {
             Message(Event::SelectGroup(choice.group))
-        });
+        })
+        .padding(FIELD_PADDING);
 
         let mut tag_entry = row![
             entry(Field::NewTag, "添加标签", &draft.new_tag).on_submit(Message(Event::AddTag)),
@@ -308,14 +263,20 @@ impl Library {
                     .any(|chosen| chosen.eq_ignore_ascii_case(tag));
                 button(
                     ui_text(format!("{} {tag}", if active { "✓" } else { "#" }))
-                        .wrapping(text::Wrapping::WordOrGlyph),
+                        .wrapping(text::Wrapping::None),
                 )
-                .padding([3, 7])
+                .padding([2, 7])
                 .style(if active { selected } else { secondary })
                 .on_press(Message(Event::ToggleTag(tag.clone())))
                 .into()
             });
-            tags = tags.push(row(chips).spacing(4).wrap());
+            tags = tags.push(
+                scrollable(row(chips).spacing(4))
+                    .direction(scrollable::Direction::Horizontal(
+                        scrollable::Scrollbar::new().width(4).scroller_width(3),
+                    ))
+                    .width(Fill),
+            );
         }
         section(
             "基本信息",
@@ -362,7 +323,8 @@ impl Library {
             .cloned();
         let picker = ui_pick_list(choices, current, |choice| {
             Message(Event::SelectHostCredential(choice.id))
-        });
+        })
+        .padding(FIELD_PADDING);
         let mut fields = vec![field("凭证来源", picker)];
         if draft.library_credential_id.is_some() {
             fields.push(field("方式", ui_text(draft.auth.to_string())));
@@ -386,7 +348,8 @@ impl Library {
 
         let method = ui_pick_list(Auth::EDITOR_CHOICES, Some(draft.auth), |auth| {
             Message(Event::SelectAuth(auth))
-        });
+        })
+        .padding(FIELD_PADDING);
         fields.push(field("方式", method));
         let mut clear_password = None;
         let description = match draft.auth {
@@ -427,7 +390,7 @@ impl Library {
                     ui_input(placeholder, draft.password.expose())
                         .id("host-password")
                         .secure(true)
-                        .padding([6, 9])
+                        .padding(FIELD_PADDING)
                         .style(editor_input)
                         .on_input(|value| Message(Event::EditPassword(Secret::new(value)))),
                 ));
@@ -445,22 +408,23 @@ impl Library {
                         .on_press(Message(Event::ClearPassword)),
                     );
                 }
-                fields.push(field(
-                    "复用",
+                let mut reuse = row![
                     checkbox(draft.credential_name.is_some())
                         .label("保存到凭证库")
-                        .on_toggle(|save| Message(Event::SaveToCredentialLibrary(save))),
-                ));
+                        .on_toggle(|save| Message(Event::SaveToCredentialLibrary(save)))
+                ]
+                .spacing(8)
+                .align_y(iced::Center);
                 if let Some(name) = draft.credential_name.as_deref() {
-                    fields.push(field(
-                        "凭证名称",
-                        ui_input("如：公司服务器", name)
+                    reuse = reuse.push(
+                        ui_input("凭证名称", name)
                             .id("host-credential-name")
-                            .padding([6, 9])
+                            .padding(FIELD_PADDING)
                             .style(editor_input)
                             .on_input(|name| Message(Event::EditReusableCredentialName(name))),
-                    ));
+                    );
                 }
+                fields.push(field("复用", reuse));
                 if key {
                     "只保存本地私钥路径与可选口令，不复制私钥文件。"
                 } else if saved && !draft.clear_password {
@@ -485,6 +449,50 @@ impl Library {
     }
 }
 
+fn command_import(editor: &Editor) -> View<'_> {
+    let command = &editor.draft.command;
+    let has_command = !command.trim().is_empty();
+    let mut field = stack![
+        entry(
+            Field::Command,
+            "粘贴 SSH 命令，如 ssh deploy@10.0.0.5",
+            command
+        )
+        .id("host-command")
+        .padding(
+            Padding::ZERO
+                .top(6)
+                .bottom(6)
+                .left(34)
+                .right(if has_command { 72 } else { 10 })
+        )
+        .style(|theme, status| {
+            let mut style = input(theme, status);
+            style.background = LARGE_PANEL.resolve(theme).into();
+            style.border.radius = 8.0.into();
+            style
+        })
+        .on_submit(Message(Event::Import)),
+        container(icon(Icon::Clipboard, MUTED, 14))
+            .padding(Padding::ZERO.left(12))
+            .center_y(Fill),
+    ];
+    if has_command {
+        field = field.push(
+            container(
+                button(ui_text("填充"))
+                    .style(secondary)
+                    .padding([3, 10])
+                    .on_press(Message(Event::Import)),
+            )
+            .padding(Padding::ZERO.right(6))
+            .align_right(Fill)
+            .center_y(Fill),
+        );
+    }
+    field.width(Fill).into()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CredentialChoice {
     id: Option<i64>,
@@ -499,21 +507,9 @@ impl std::fmt::Display for CredentialChoice {
 
 fn ssh_endpoint(editor: &Editor) -> View<'_> {
     let draft = &editor.draft;
-    let protocol = container(
-        row![
-            container(heading("SSH"))
-                .style(|theme| surface(theme, BORDER, 4))
-                .padding([3, 9]),
-        ]
-        .spacing(10)
-        .align_y(iced::Center)
-        .padding(Padding::ZERO.top(2).bottom(2).left(2).right(10)),
-    )
-    .style(|theme| surface(theme, EDITOR_FIELD, 5));
     section(
-        "连接",
+        "SSH 连接",
         [
-            field("协议", protocol),
             field(
                 "地址",
                 row![
@@ -521,7 +517,7 @@ fn ssh_endpoint(editor: &Editor) -> View<'_> {
                     caption("端口"),
                     entry(Field::Port, "22", &draft.port)
                         .id("host-port")
-                        .width(72),
+                        .width(56),
                 ]
                 .spacing(9)
                 .align_y(iced::Center),
@@ -553,7 +549,7 @@ fn route<'a>(library: &'a Library, editor: &'a Editor) -> View<'a> {
         heading("连接链路"),
         caption("本机 → 按顺序连接下列跳板 → 目标主机")
     ]
-    .spacing(8);
+    .spacing(6);
     if draft.jump_ids.is_empty() {
         nodes = nodes.push(caption("当前为直连；选择已保存的主机作为跳板。"));
     }
@@ -575,15 +571,22 @@ fn route<'a>(library: &'a Library, editor: &'a Editor) -> View<'a> {
                 ui_text(label)
                     .width(Fill)
                     .wrapping(text::Wrapping::WordOrGlyph),
-                button(ui_text("↑")).style(quiet).on_press_maybe(
-                    (active && index > 0).then_some(Message(Event::MoveHop(index, false)))
-                ),
-                button(ui_text("↓")).style(quiet).on_press_maybe(
-                    (active && index + 1 < draft.jump_ids.len())
-                        .then_some(Message(Event::MoveHop(index, true)))
-                ),
+                button(ui_text("↑"))
+                    .style(quiet)
+                    .padding([4, 8])
+                    .on_press_maybe(
+                        (active && index > 0).then_some(Message(Event::MoveHop(index, false)))
+                    ),
+                button(ui_text("↓"))
+                    .style(quiet)
+                    .padding([4, 8])
+                    .on_press_maybe(
+                        (active && index + 1 < draft.jump_ids.len())
+                            .then_some(Message(Event::MoveHop(index, true)))
+                    ),
                 button(ui_text("移除"))
                     .style(quiet)
+                    .padding([4, 8])
                     .on_press_maybe(active.then_some(Message(Event::RemoveHop(index)))),
             ]
             .spacing(5)
@@ -626,7 +629,7 @@ fn tab(label: &'static str, tab: EditorTab, current: EditorTab) -> View<'static>
     column![
         button(ui_text(label).style(if active { TEXT } else { MUTED }.text_style()))
             .style(quiet)
-            .padding([9, 0])
+            .padding([6, 0])
             .on_press(Message(Event::SelectEditorTab(tab))),
         container(Space::new().height(2))
             .width(Fill)
@@ -664,7 +667,7 @@ fn section<'a>(title: &'static str, fields: impl IntoIterator<Item = View<'a>>) 
 fn field<'a>(title: &'static str, content: impl Into<View<'a>>) -> View<'a> {
     row![caption(title).width(63), content.into()]
         .spacing(4)
-        .padding([6, 9])
+        .padding([2, 8])
         .align_y(iced::Center)
         .width(Fill)
         .into()
@@ -672,7 +675,7 @@ fn field<'a>(title: &'static str, content: impl Into<View<'a>>) -> View<'a> {
 
 fn entry<'a>(field: Field, placeholder: &str, value: &str) -> text_input::TextInput<'a, Message> {
     ui_input(placeholder, value)
-        .padding([6, 9])
+        .padding(FIELD_PADDING)
         .style(editor_input)
         .on_input(move |value| Message(Event::EditField(field, value)))
 }
