@@ -14,7 +14,7 @@ use super::{Message, collection_glow};
 use crate::{
     style::{
         ACCENT, BORDER, Icon, LARGE_PANEL, MUTED, RED, SUCCESS, TERMINAL_MONITOR_PANEL, UiColor,
-        caption, heading, icon, panel, quiet, selected, surface, ui_text,
+        caption, heading, icon, panel, quiet, raw_heading, raw_text, selected, surface, ui_text,
     },
     system::terminal::metrics::{Cpu, Sample, Target, collect},
 };
@@ -262,7 +262,7 @@ impl Monitor {
             container(icon(Icon::Server, MUTED, 22))
                 .padding(10)
                 .style(|theme| surface(theme, TERMINAL_MONITOR_PANEL, 12)),
-            heading(label.to_owned())
+            raw_heading(label.to_owned())
                 .size(18)
                 .align_x(iced::Center)
                 .wrapping(Wrapping::WordOrGlyph),
@@ -431,7 +431,7 @@ impl Monitor {
             block = block.push(
                 row![
                     column![
-                        heading(process.name.clone()).wrapping(Wrapping::WordOrGlyph),
+                        raw_heading(process.name.clone()).wrapping(Wrapping::WordOrGlyph),
                         caption(format!("PID {}", process.pid))
                     ]
                     .width(Fill)
@@ -478,7 +478,7 @@ impl Monitor {
             list = list.push(
                 row![
                     column![
-                        ui_text(name.clone()).wrapping(Wrapping::WordOrGlyph),
+                        raw_text(name.clone()).wrapping(Wrapping::WordOrGlyph),
                         caption(if name == "lo" {
                             "回环接口"
                         } else {

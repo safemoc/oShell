@@ -117,7 +117,8 @@ pub(super) fn titlebar(page: Page, shortcut: &str) -> Element<'static, Message> 
     ];
     if page.terminal().is_none() {
         search_content = search_content.push(
-            container(caption(shortcut.to_owned())).padding([1, 5])
+            container(caption(shortcut.to_owned()))
+                .padding([1, 5])
                 .style(|theme| surface(theme, SIDEBAR, 4)),
         );
     }
@@ -307,7 +308,6 @@ pub(super) fn navigation(
         .height(Fill)
         .into()
 }
-
 
 fn quick_open(shortcut: Option<&str>) -> Element<'static, Message> {
     container(

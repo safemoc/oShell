@@ -76,6 +76,21 @@ pub(crate) struct QueryResult {
     pub(crate) affected: u64,
     pub(crate) truncated: bool,
 }
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Schema {
+    pub(crate) namespaces: Vec<SchemaNamespace>,
+    pub(crate) truncated: bool,
+}
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SchemaNamespace {
+    pub(crate) name: String,
+    pub(crate) tables: Vec<SchemaTable>,
+}
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SchemaTable {
+    pub(crate) name: String,
+    pub(crate) columns: Vec<String>,
+}
 #[derive(Clone)]
 pub(crate) struct Session {
     inner: Kind,
@@ -102,7 +117,9 @@ fn connection_error(e: SqlxError) -> String {
     match &e {
         SqlxError::Database(e) => format!(
             "数据库拒绝连接（{}）：{}",
-            e.code().as_deref().unwrap_or("未知错误"),
+            e.code()
+                .as_deref()
+                .map_or(crate::i18n::localize("未知错误"), str::to_owned),
             scrub(e.message())
         ),
         SqlxError::Io(e) => format!("无法连接数据库：{}", e.kind()),
@@ -268,6 +285,145 @@ impl Session {
             }
         }
     }
+
+    /// Reads the visible schema on demand through the existing authenticated
+    /// session. No statement is generated from user input here.
+    pub(crate) async fn schema(&self) -> Result<Schema, String> {
+        match &self.inner {
+            Kind::Pg(inner) => {
+                let mut guard = inner.lock().await;
+                let c = guard.as_mut().ok_or("连接已断开，请重新连接")?;
+                let result = tokio::time::timeout(
+                    QUERY_TIMEOUT,
+                    run_pg(
+                        c,
+                        "SELECT table_schema, table_name, column_name \
+                         FROM information_schema.columns \
+                         WHERE table_schema NOT IN ('pg_catalog', 'information_schema') \
+                         AND table_schema NOT LIKE 'pg_toast%' \
+                         ORDER BY table_schema, table_name, ordinal_position LIMIT 2000",
+                        true,
+                    ),
+                )
+                .await
+                .map_err(|_| "读取结构超时".to_owned())?
+                .map_err(|e| scrub(&e.to_string()))?;
+                Ok(schema_from_result(result))
+            }
+            Kind::My(inner) => {
+                let mut guard = inner.lock().await;
+                let c = guard.as_mut().ok_or("连接已断开，请重新连接")?;
+                let result = tokio::time::timeout(
+                    QUERY_TIMEOUT,
+                    run_my(
+                        c,
+                        "SELECT table_schema, table_name, column_name \
+                         FROM information_schema.columns \
+                         WHERE table_schema NOT IN \
+                         ('mysql', 'information_schema', 'performance_schema', 'sys') \
+                         ORDER BY table_schema, table_name, ordinal_position LIMIT 2000",
+                        true,
+                    ),
+                )
+                .await
+                .map_err(|_| "读取结构超时".to_owned())?
+                .map_err(|e| scrub(&e.to_string()))?;
+                Ok(schema_from_result(result))
+            }
+            Kind::Sqlite(inner) => {
+                let inner = inner.clone();
+                tokio::task::spawn_blocking(move || {
+                    let conn = inner.lock().map_err(|_| "SQLite 连接已失效")?;
+                    sqlite_schema(&conn)
+                })
+                .await
+                .map_err(|_| "SQLite 结构读取任务异常")?
+            }
+        }
+    }
+}
+
+fn schema_from_result(result: QueryResult) -> Schema {
+    let mut schema = Schema {
+        truncated: result.truncated,
+        ..Schema::default()
+    };
+    for mut row in result.rows {
+        if row.len() < 3 {
+            continue;
+        }
+        let column = row.pop().unwrap_or_default();
+        let table = row.pop().unwrap_or_default();
+        let namespace = row.pop().unwrap_or_default();
+        if table.is_empty() {
+            continue;
+        }
+        let ns = match schema.namespaces.last_mut() {
+            Some(ns) if ns.name == namespace => ns,
+            _ => {
+                schema.namespaces.push(SchemaNamespace {
+                    name: namespace,
+                    tables: Vec::new(),
+                });
+                schema.namespaces.last_mut().expect("just pushed")
+            }
+        };
+        let entry = match ns.tables.last_mut() {
+            Some(entry) if entry.name == table => entry,
+            _ => {
+                ns.tables.push(SchemaTable {
+                    name: table,
+                    columns: Vec::new(),
+                });
+                ns.tables.last_mut().expect("just pushed")
+            }
+        };
+        if !column.is_empty() {
+            entry.columns.push(column);
+        }
+    }
+    schema
+}
+
+fn sqlite_schema(conn: &rusqlite::Connection) -> Result<Schema, String> {
+    let err = |e: rusqlite::Error| scrub(&e.to_string());
+    let mut tables = conn
+        .prepare(
+            "SELECT name FROM sqlite_master \
+             WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' \
+             ORDER BY name LIMIT 201",
+        )
+        .map_err(err)?;
+    let names = tables
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(err)?;
+    let mut schema = Schema {
+        namespaces: vec![SchemaNamespace {
+            name: "main".into(),
+            tables: Vec::new(),
+        }],
+        truncated: false,
+    };
+    for (index, name) in names.into_iter().enumerate() {
+        if index == 200 {
+            schema.truncated = true;
+            break;
+        }
+        let mut stmt = conn
+            .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
+            .map_err(err)?;
+        let columns = stmt
+            .query_map([name.clone()], |row| row.get::<_, String>(0))
+            .map_err(err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(err)?;
+        schema.namespaces[0]
+            .tables
+            .push(SchemaTable { name, columns });
+    }
+    Ok(schema)
 }
 fn run_sqlite(conn: &rusqlite::Connection, sql: &str) -> Result<QueryResult, String> {
     use rusqlite::{Batch, fallible_iterator::FallibleIterator, types::ValueRef};
@@ -528,6 +684,38 @@ mod tests {
             let result=session.execute(sql.into()).await.unwrap();
             assert_eq!(result.rows.len(),ROWS);
             assert!(result.truncated);
+        });
+    }
+
+    #[test]
+    fn sqlite_schema_is_read_on_demand() {
+        runtime().block_on(async {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let session = connect(Options {
+                engine: Engine::Sqlite,
+                read_only: false,
+                sqlite_path: file.path().into(),
+                ..Options::default()
+            })
+            .await
+            .unwrap();
+            session
+                .execute("CREATE TABLE example (id INTEGER, title TEXT)".into())
+                .await
+                .unwrap();
+            session
+                .execute("CREATE VIEW titles AS SELECT title FROM example".into())
+                .await
+                .unwrap();
+            let schema = session.schema().await.unwrap();
+            assert_eq!(schema.namespaces.len(), 1);
+            assert_eq!(schema.namespaces[0].name, "main");
+            let tables = &schema.namespaces[0].tables;
+            let example = tables.iter().find(|t| t.name == "example").unwrap();
+            assert_eq!(example.columns, ["id", "title"]);
+            let view = tables.iter().find(|t| t.name == "titles").unwrap();
+            assert_eq!(view.columns, ["title"]);
+            assert!(!schema.truncated);
         });
     }
 

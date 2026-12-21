@@ -3,8 +3,9 @@
 mod business;
 mod config;
 mod desktop;
-mod style;
+mod i18n;
 mod shortcuts;
+mod style;
 mod system;
 
 fn main() -> iced::Result {
@@ -14,6 +15,8 @@ fn main() -> iced::Result {
             Err(_) => std::process::exit(1),
         };
     }
+    config::apply_gpu_mode();
+    i18n::set_language(config::language());
     #[cfg(target_os = "linux")]
     let _debian_installation = match system::debian::start() {
         Ok(guard) => guard,
@@ -22,7 +25,7 @@ fn main() -> iced::Result {
             std::process::exit(1);
         }
     };
-    #[cfg(any(windows,target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos"))]
     let _uninstall_guard = match system::uninstall::start() {
         Ok(guard) => guard,
         Err(error) => {

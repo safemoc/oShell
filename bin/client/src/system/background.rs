@@ -185,9 +185,12 @@ pub(crate) fn choose() -> Result<Option<PathBuf>, String> {
         let mut cmd = Command::new("zenity");
         cmd.args([
             "--file-selection",
-            "--title=选择背景图片",
-            "--file-filter=图片 | *.png *.PNG *.jpg *.JPG *.jpeg *.JPEG *.webp *.WEBP",
-            "--file-filter=所有文件 | *",
+            &format!("--title={}", crate::i18n::localize("选择背景图片")),
+            &format!(
+                "--file-filter={}",
+                crate::i18n::localize("图片 | *.png *.PNG *.jpg *.JPG *.jpeg *.JPEG *.webp *.WEBP")
+            ),
+            &format!("--file-filter={}", crate::i18n::localize("所有文件 | *")),
         ]);
         cmd
     };

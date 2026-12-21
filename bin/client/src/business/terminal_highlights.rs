@@ -26,11 +26,11 @@ impl Scope {
 
 impl std::fmt::Display for Scope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
+        f.write_str(&crate::i18n::localize(match self {
             Self::All => "所有终端",
             Self::Local => "本地终端",
             Self::Remote => "远程 SSH",
-        })
+        }))
     }
 }
 
@@ -48,10 +48,10 @@ impl Kind {
 
 impl std::fmt::Display for Kind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
+        f.write_str(&crate::i18n::localize(match self {
             Self::Regex => "正则",
             Self::Literal => "普通文本",
-        })
+        }))
     }
 }
 
@@ -69,10 +69,10 @@ impl Coverage {
 
 impl std::fmt::Display for Coverage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
+        f.write_str(&crate::i18n::localize(match self {
             Self::Match => "匹配文字",
             Self::Line => "整行",
-        })
+        }))
     }
 }
 

@@ -5,8 +5,8 @@ use iced::{
 
 use crate::{
     style::{
-        ACCENT, FIELD, PANEL, SCRIM, caption, card, heading, input, primary, quiet, surface,
-        ui_input, ui_text,
+        ACCENT, FIELD, PANEL, SCRIM, caption, card, heading, input, primary, quiet, raw_caption,
+        raw_text, surface, ui_input, ui_text,
     },
     system::{
         credentials::Secret,
@@ -74,11 +74,11 @@ impl Pending {
                 "信任主机",
                 column![
                     caption("首次连接。请核对服务器指纹后确认。"),
-                    ui_text(server).wrapping(text::Wrapping::WordOrGlyph),
+                    raw_text(server).wrapping(text::Wrapping::WordOrGlyph),
                     container(
                         column![
-                            caption(algorithm),
-                            ui_text(fingerprint)
+                            raw_caption(algorithm),
+                            raw_text(fingerprint)
                                 .style(ACCENT.text_style())
                                 .wrapping(text::Wrapping::WordOrGlyph)
                         ]
@@ -94,8 +94,8 @@ impl Pending {
                 "SSH 认证",
                 "继续",
                 column![
-                    ui_text(host).wrapping(text::Wrapping::WordOrGlyph),
-                    caption(prompt).wrapping(text::Wrapping::WordOrGlyph),
+                    raw_text(host).wrapping(text::Wrapping::WordOrGlyph),
+                    raw_caption(prompt).wrapping(text::Wrapping::WordOrGlyph),
                     ui_input("输入密码或认证回答", self.input.expose())
                         .id(input_id)
                         .secure(true)

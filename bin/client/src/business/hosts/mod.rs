@@ -4,6 +4,7 @@ mod view;
 
 use std::collections::HashSet;
 
+use crate::system::credentials::identity::{self, PrivateKey};
 use iced::{
     Element, Point, Task,
     animation::{Animation, Easing},
@@ -12,10 +13,10 @@ use iced::{
     time::{Duration, Instant},
     widget,
 };
-use model::{Draft, host_address, valid_name, valid_username};
-use crate::system::credentials::identity::{self, PrivateKey};
+use model::{Draft, host_address, ssh_command, valid_name, valid_username};
 
 use super::ssh_prompt;
+use crate::config::{self, HostPreferences, HostSortKey};
 use crate::style::sidebar_animation;
 use crate::system::{
     credentials::{self, Secret, Source},
@@ -33,6 +34,7 @@ pub(crate) struct Library {
     store: Option<Store>,
     inventory: Inventory,
     error: Option<String>,
+    notice: Option<String>,
     workspace_page: WorkspacePage,
     collection: Collection,
     scope: Scope,
@@ -54,6 +56,7 @@ pub(crate) struct Library {
     animation_frame: Instant,
     new_host_animation: Option<(NewHostButton, Instant)>,
     context_position: Point,
+    sort: HostPreferences,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,18 +81,19 @@ enum Collection {
 }
 
 impl Collection {
+    #[cfg(test)]
+    fn order(self, hosts: &mut [&Host]) {
+        if self == Self::Recent {
+            hosts.sort_by_key(|host| std::cmp::Reverse(host.last_used_order));
+        }
+    }
+
     fn title(self) -> &'static str {
         match self {
             Self::All => "全部主机",
             Self::Favorites => "收藏",
             Self::Recent => "最近使用",
             Self::Offline => "离线",
-        }
-    }
-
-    fn order(self, hosts: &mut [&Host]) {
-        if self == Self::Recent {
-            hosts.sort_by_key(|host| std::cmp::Reverse(host.last_used_order));
         }
     }
 
@@ -160,6 +164,20 @@ enum Dialog {
     HostTags(TagEditor),
     HostNotes(i64),
     CategoryManager(CategoryManager),
+    HostSort,
+    MoveHosts {
+        ids: Vec<i64>,
+        error: Option<String>,
+    },
+    DeleteHosts {
+        ids: Vec<i64>,
+        error: Option<String>,
+    },
+    BatchTags {
+        ids: Vec<i64>,
+        tag: String,
+        error: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -295,7 +313,9 @@ struct HoverMotion {
 
 impl HoverMotion {
     fn position(&self, now: Instant) -> Duration {
-        let delta = self.edge.map_or(Duration::ZERO, |edge| now.saturating_duration_since(edge));
+        let delta = self
+            .edge
+            .map_or(Duration::ZERO, |edge| now.saturating_duration_since(edge));
         if self.entered {
             (self.from + delta).min(TEST_HOVER_ANIMATION)
         } else {
@@ -312,7 +332,11 @@ impl HoverMotion {
     }
 
     fn running(&self, now: Instant) -> bool {
-        let target = if self.entered { TEST_HOVER_ANIMATION } else { Duration::ZERO };
+        let target = if self.entered {
+            TEST_HOVER_ANIMATION
+        } else {
+            Duration::ZERO
+        };
         self.position(now) != target
     }
 }
@@ -354,6 +378,7 @@ struct CategoryManager {
     tag: Option<String>,
     tag_name: String,
     confirming_tag_delete: bool,
+    confirming_group_delete: bool,
     delete_error: Option<String>,
     group_color_error: Option<String>,
 }
@@ -403,7 +428,15 @@ enum Event {
     ViewHostNotes(i64),
     OpenCategory(Category, Option<i64>),
     CloseDialog,
+    OpenSortMenu,
+    SetSortKey(HostSortKey),
+    SetSortDescending(bool),
     OpenHostActions,
+    ImportHosts,
+    ImportSshConfig,
+    ExportHosts,
+    HostsImported(Result<Option<String>, String>),
+    HostsExported(Result<Option<String>, String>),
     OpenSyncSettings,
     RefreshHostStatus,
     HostStatusesRefreshed(Vec<(i64, i64, Status)>),
@@ -423,6 +456,8 @@ enum Event {
     ManageTag(String),
     ConfirmTagDelete(bool),
     DeleteManagedTag(String),
+    ConfirmGroupDelete(bool),
+    DeleteManagedGroup(i64),
     ClearGroupFilter,
     ClearTagFilter,
     ViewGroupHosts(Group),
@@ -460,6 +495,18 @@ enum Event {
     CancelTestPrompt,
     TestFinished(u64, ConnectionResult),
     Connect(i64),
+    ConnectSelected,
+    ConnectSplit(i64),
+    OpenHostFiles(i64),
+    CopyHostSshCommand(i64),
+    DuplicateHost(i64),
+    OpenMoveHosts(Vec<i64>),
+    MoveHostsToGroup(Option<i64>),
+    RequestDeleteHosts(Vec<i64>),
+    ConfirmDeleteHosts,
+    OpenBatchTags(Vec<i64>),
+    BatchTagInput(String),
+    ApplyBatchTag,
 }
 
 pub(crate) struct Request {
@@ -479,10 +526,39 @@ impl Request {
 pub(crate) enum Effect {
     Ui(Task<Message>),
     Connect(Box<Request>),
+    ConnectSplit(Box<Request>),
+    ConnectAll(Vec<Box<Request>>),
+    OpenFiles(i64),
     OpenSyncSettings,
 }
 
 impl Library {
+    pub(crate) fn quick_open_items(&self) -> Vec<(i64, String, String)> {
+        self.inventory
+            .hosts
+            .iter()
+            .map(|host| {
+                (
+                    host.id,
+                    host.name.clone(),
+                    format!(
+                        "{}@{}:{}",
+                        host.endpoint.user, host.endpoint.address, host.endpoint.port
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    pub(crate) fn quick_open(&mut self, id: i64) {
+        self.dialog = None;
+        self.workspace_page = WorkspacePage::Hosts;
+        self.collection = Collection::All;
+        self.scope = Scope::All;
+        self.search.clear();
+        self.select_host(id);
+    }
+
     pub(crate) fn new() -> Self {
         Self::with_store(Store::open())
     }
@@ -492,6 +568,7 @@ impl Library {
             store: None,
             inventory: Inventory::default(),
             error: None,
+            notice: None,
             workspace_page: WorkspacePage::Hosts,
             collection: Collection::All,
             scope: Scope::All,
@@ -513,6 +590,7 @@ impl Library {
             animation_frame: Instant::now(),
             new_host_animation: None,
             context_position: Point::ORIGIN,
+            sort: config::host_preferences(),
         };
         match store {
             Ok(store) => {
@@ -545,52 +623,95 @@ impl Library {
             return Effect::Ui(Task::none());
         }
         // Discard a pending picker result if its form was closed or its key source changed.
-        if matches!(event,
-            Event::SelectAuth(..) | Event::SelectHostCredential(..) | Event::ShowCredentials
-            | Event::CloseDialog | Event::EditCredential(CredentialEdit::Kind(_)) | Event::Import
+        if matches!(
+            event,
+            Event::SelectAuth(..)
+                | Event::SelectHostCredential(..)
+                | Event::ShowCredentials
+                | Event::CloseDialog
+                | Event::EditCredential(CredentialEdit::Kind(_))
+                | Event::Import
         ) {
             self.pending_key_input = None;
         }
         match event {
             Event::ChoosePrivateKey | Event::PastePrivateKey => {
                 let allowed = match &self.dialog {
-                    Some(Dialog::Credential(form)) => form.kind == CredentialKind::SshKey && !form.saving,
-                    Some(Dialog::Host(editor)) => editor.draft.auth == Auth::IdentityFile && editor.draft.library_credential_id.is_none() && editor.test.is_none(),
+                    Some(Dialog::Credential(form)) => {
+                        form.kind == CredentialKind::SshKey && !form.saving
+                    }
+                    Some(Dialog::Host(editor)) => {
+                        editor.draft.auth == Auth::IdentityFile
+                            && editor.draft.library_credential_id.is_none()
+                            && editor.test.is_none()
+                    }
                     _ => false,
                 };
-                if !allowed { return Effect::Ui(Task::none()); }
+                if !allowed {
+                    return Effect::Ui(Task::none());
+                }
                 self.next_key_input = self.next_key_input.wrapping_add(1);
                 let token = self.next_key_input;
                 self.pending_key_input = Some(token);
                 let task = if matches!(event, Event::PastePrivateKey) {
-                    iced::clipboard::read().map(move |data| Message(Event::PrivateKeySelected(token,
-                        data.ok_or("剪贴板没有可用的文本。").and_then(PrivateKey::parse).map(Some))))
+                    iced::clipboard::read().map(move |data| {
+                        Message(Event::PrivateKeySelected(
+                            token,
+                            data.ok_or("剪贴板没有可用的文本。")
+                                .and_then(PrivateKey::parse)
+                                .map(Some),
+                        ))
+                    })
                 } else {
-                    Task::perform(async {
-                        tokio::task::spawn_blocking(identity::choose).await.map_err(|_| "无法打开私钥选择器。")?
-                    }, move |result| Message(Event::PrivateKeySelected(token, result)))
+                    Task::perform(
+                        async {
+                            tokio::task::spawn_blocking(identity::choose)
+                                .await
+                                .map_err(|_| "无法打开私钥选择器。")?
+                        },
+                        move |result| Message(Event::PrivateKeySelected(token, result)),
+                    )
                 };
                 return Effect::Ui(task);
             }
             Event::PrivateKeySelected(token, result) => {
-                if self.pending_key_input != Some(token) { return Effect::Ui(Task::none()); }
+                if self.pending_key_input != Some(token) {
+                    return Effect::Ui(Task::none());
+                }
                 self.pending_key_input = None;
                 match &mut self.dialog {
-                    Some(Dialog::Credential(form)) if form.kind == CredentialKind::SshKey && !form.saving => match result {
-                        Ok(Some(key)) => { form.private_key = Some(key); form.error = None; }
-                        Err(error) => { form.error = Some(error.into()); }
-                        _ => {}
-                    },
-                    Some(Dialog::Host(editor)) if editor.draft.auth == Auth::IdentityFile && editor.draft.library_credential_id.is_none() && editor.test.is_none() => match result {
-                        Ok(Some(key)) => {
-                            editor.draft.private_key = Some(key);
-                            editor.draft.key_path.clear();
-                            editor.error = None;
-                            editor.result = None;
+                    Some(Dialog::Credential(form))
+                        if form.kind == CredentialKind::SshKey && !form.saving =>
+                    {
+                        match result {
+                            Ok(Some(key)) => {
+                                form.private_key = Some(key);
+                                form.error = None;
+                            }
+                            Err(error) => {
+                                form.error = Some(error.into());
+                            }
+                            _ => {}
                         }
-                        Err(error) => { editor.error = Some(error.into()); }
-                        _ => {}
-                    },
+                    }
+                    Some(Dialog::Host(editor))
+                        if editor.draft.auth == Auth::IdentityFile
+                            && editor.draft.library_credential_id.is_none()
+                            && editor.test.is_none() =>
+                    {
+                        match result {
+                            Ok(Some(key)) => {
+                                editor.draft.private_key = Some(key);
+                                editor.draft.key_path.clear();
+                                editor.error = None;
+                                editor.result = None;
+                            }
+                            Err(error) => {
+                                editor.error = Some(error.into());
+                            }
+                            _ => {}
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -692,7 +813,9 @@ impl Library {
                 if let Some(Dialog::Host(editor)) = &mut self.dialog {
                     if editor.test.is_none() && editor.current_test_result().is_none() {
                         self.animation_frame = Instant::now();
-                        editor.test_hover_motion.set_entered(hovered, self.animation_frame);
+                        editor
+                            .test_hover_motion
+                            .set_entered(hovered, self.animation_frame);
                     }
                 }
             }
@@ -758,7 +881,96 @@ impl Library {
             Event::ApplyHostTags => self.apply_host_tags(),
             Event::ViewHostNotes(id) => self.dialog = Some(Dialog::HostNotes(id)),
             Event::CloseDialog => self.dismiss(),
+            Event::OpenSortMenu => {
+                self.dialog = if matches!(self.dialog, Some(Dialog::HostSort)) {
+                    None
+                } else {
+                    Some(Dialog::HostSort)
+                };
+            }
+            Event::SetSortKey(key) => self.set_sort(HostPreferences {
+                sort: key,
+                ..self.sort
+            }),
+            Event::SetSortDescending(descending) => self.set_sort(HostPreferences {
+                descending,
+                ..self.sort
+            }),
             Event::OpenHostActions => return self.show_popup(Dialog::HostActions),
+            Event::ImportHosts => {
+                self.cancel_new_host_animation();
+                self.dialog = None;
+                self.error = None;
+                self.notice = None;
+                if self.store.is_none() {
+                    self.error = Some("主机库不可用，无法导入。".into());
+                    return Effect::Ui(Task::none());
+                }
+                return Effect::Ui(Task::perform(
+                    async {
+                        tokio::task::spawn_blocking(import_hosts_from_file)
+                            .await
+                            .unwrap_or_else(|_| Err("主机导入任务异常退出。".to_owned()))
+                    },
+                    |result| Message(Event::HostsImported(result)),
+                ));
+            }
+            Event::ImportSshConfig => {
+                self.cancel_new_host_animation();
+                self.dialog = None;
+                self.error = None;
+                self.notice = None;
+                if self.store.is_none() {
+                    self.error = Some("主机库不可用，无法导入。".into());
+                    return Effect::Ui(Task::none());
+                }
+                return Effect::Ui(Task::perform(
+                    async {
+                        tokio::task::spawn_blocking(import_ssh_config)
+                            .await
+                            .unwrap_or_else(|_| Err("SSH 配置导入任务异常退出。".to_owned()))
+                    },
+                    |result| Message(Event::HostsImported(result)),
+                ));
+            }
+            Event::HostsImported(result) => match result {
+                Ok(Some(message)) => self.notice = Some(message),
+                Ok(None) => {}
+                Err(error) => self.error = Some(error),
+            },
+            Event::ExportHosts => {
+                self.dialog = None;
+                self.error = None;
+                self.notice = None;
+                let hosts = self.filtered_hosts();
+                if hosts.is_empty() {
+                    self.error = Some("当前筛选结果中没有可导出的主机。".into());
+                    return Effect::Ui(Task::none());
+                }
+                let ids = hosts.iter().map(|host| host.id).collect::<Vec<_>>();
+                let json =
+                    match crate::system::storage::hosts::archive::export_json(&self.inventory, ids)
+                    {
+                        Ok(json) => json,
+                        Err(error) => {
+                            self.error = Some(error);
+                            return Effect::Ui(Task::none());
+                        }
+                    };
+                return Effect::Ui(Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || export_hosts_to_file(&json))
+                            .await
+                            .unwrap_or_else(|_| Err("主机导出任务异常退出。".to_owned()))
+                    },
+                    |result| Message(Event::HostsExported(result)),
+                ));
+            }
+            Event::HostsExported(result) => match result {
+                Ok(Some(message)) => self.notice = Some(message),
+                Ok(None) => {}
+                Err(error) => self.error = Some(error),
+            },
             Event::OpenSyncSettings => {
                 self.dialog = None;
                 return Effect::OpenSyncSettings;
@@ -836,6 +1048,7 @@ impl Library {
                     tag_name: tag.clone().unwrap_or_default(),
                     tag,
                     confirming_tag_delete: false,
+                    confirming_group_delete: false,
                     delete_error: None,
                     group_color_error: None,
                 }));
@@ -859,6 +1072,8 @@ impl Library {
                 if let Some(Dialog::CategoryManager(manager)) = &mut self.dialog {
                     manager.group = Some(group);
                     manager.group_color_error = None;
+                    manager.confirming_group_delete = false;
+                    manager.delete_error = None;
                 }
             }
             Event::ManageTag(tag) => {
@@ -876,6 +1091,59 @@ impl Library {
                 {
                     manager.confirming_tag_delete = confirming;
                     manager.delete_error = None;
+                }
+            }
+            Event::ConfirmGroupDelete(confirming) => {
+                if let Some(Dialog::CategoryManager(manager)) = &mut self.dialog
+                    && manager.kind == Category::Group
+                    && manager.group.is_some()
+                {
+                    manager.confirming_group_delete = confirming;
+                    manager.delete_error = None;
+                }
+            }
+            Event::DeleteManagedGroup(id) => {
+                let armed = matches!(&self.dialog, Some(Dialog::CategoryManager(manager))
+                    if manager.kind == Category::Group
+                        && manager.confirming_group_delete
+                        && manager.group.as_ref().and_then(|group| group.id) == Some(id));
+                if armed {
+                    let Some(store) = &mut self.store else {
+                        return Effect::Ui(Task::none());
+                    };
+                    let was_selected = self.scope.group().is_some_and(|group| group.id == Some(id));
+                    match store.delete_group(id) {
+                        Ok(true) => {
+                            if was_selected {
+                                self.scope = self
+                                    .scope
+                                    .tag()
+                                    .map_or(Scope::All, |tag| Scope::Tag(tag.to_owned()));
+                            }
+                            self.reload();
+                            if let Some(Dialog::CategoryManager(manager)) = &mut self.dialog {
+                                manager.group = self
+                                    .inventory
+                                    .group_tree()
+                                    .first()
+                                    .map(|(group, _)| (*group).clone());
+                                manager.confirming_group_delete = false;
+                                manager.delete_error = None;
+                            }
+                        }
+                        Ok(false) => {
+                            if let Some(Dialog::CategoryManager(manager)) = &mut self.dialog {
+                                manager.confirming_group_delete = false;
+                                manager.delete_error = Some("只能删除空分组。".into());
+                            }
+                        }
+                        Err(_) => {
+                            if let Some(Dialog::CategoryManager(manager)) = &mut self.dialog {
+                                manager.confirming_group_delete = false;
+                                manager.delete_error = Some("无法删除分组，请重试。".into());
+                            }
+                        }
+                    }
                 }
             }
             Event::DeleteManagedTag(tag) => {
@@ -1057,6 +1325,162 @@ impl Library {
                     return Effect::Connect(request);
                 }
             }
+            Event::ConnectSplit(id) => {
+                self.dialog = None;
+                if let Some(request) = self.mcp_connect(id) {
+                    return Effect::ConnectSplit(request);
+                }
+            }
+            Event::ConnectSelected => {
+                self.dialog = None;
+                let mut ids = self.checked_hosts.iter().copied().collect::<Vec<_>>();
+                ids.sort_unstable();
+                let requests = ids
+                    .into_iter()
+                    .filter_map(|id| self.mcp_connect(id))
+                    .collect::<Vec<_>>();
+                if requests.is_empty() {
+                    self.error = Some("所选主机都无法打开连接。".into());
+                } else {
+                    return Effect::ConnectAll(requests);
+                }
+            }
+            Event::OpenHostFiles(id) => {
+                self.dialog = None;
+                return Effect::OpenFiles(id);
+            }
+            Event::DuplicateHost(id) => {
+                if let Some(host) = self.host(id).cloned() {
+                    let mut draft = Draft::edit(&host);
+                    draft.id = None;
+                    draft.name = crate::i18n::localize(&format!("{} 副本", host.name));
+                    draft.credential_name = None;
+                    draft.copy_credential_id = host
+                        .credential_id
+                        .clone()
+                        .filter(|_| host.library_credential_id.is_none());
+                    draft.clear_password = false;
+                    self.cancel_new_host_animation();
+                    self.dialog = Some(Dialog::Host(Box::new(Editor {
+                        draft,
+                        tab: EditorTab::default(),
+                        tags_expanded: false,
+                        test_hover_motion: HoverMotion::default(),
+                        error: None,
+                        test: None,
+                        saving: false,
+                        result: None,
+                    })));
+                    return Effect::Ui(widget::operation::focus(widget::Id::new("host-name")));
+                }
+            }
+            Event::CopyHostSshCommand(id) => {
+                self.dialog = None;
+                if let Some(host) = self.host(id) {
+                    let command = ssh_command(host, &self.inventory);
+                    return Effect::Ui(iced::clipboard::write(command));
+                }
+            }
+            Event::OpenMoveHosts(ids) => {
+                if !ids.is_empty() {
+                    self.dialog = Some(Dialog::MoveHosts { ids, error: None });
+                }
+            }
+            Event::MoveHostsToGroup(group_id) => {
+                let Some(Dialog::MoveHosts { ids, .. }) = &self.dialog else {
+                    return Effect::Ui(Task::none());
+                };
+                let ids = ids.clone();
+                let Some(store) = &mut self.store else {
+                    return Effect::Ui(Task::none());
+                };
+                match store.move_hosts_to_group(&ids, group_id) {
+                    Ok(()) => {
+                        self.dialog = None;
+                        self.clear_host_selection();
+                        self.reload();
+                    }
+                    Err(_) => {
+                        if let Some(Dialog::MoveHosts { error, .. }) = &mut self.dialog {
+                            *error = Some("无法移动主机，请重试。".into());
+                        }
+                    }
+                }
+            }
+            Event::RequestDeleteHosts(ids) => {
+                if !ids.is_empty() {
+                    self.dialog = Some(Dialog::DeleteHosts { ids, error: None });
+                }
+            }
+            Event::ConfirmDeleteHosts => {
+                let Some(Dialog::DeleteHosts { ids, .. }) = &self.dialog else {
+                    return Effect::Ui(Task::none());
+                };
+                let ids = ids.clone();
+                let Some(store) = &mut self.store else {
+                    return Effect::Ui(Task::none());
+                };
+                match store.delete_hosts(&ids) {
+                    Ok(_) => {
+                        self.dialog = None;
+                        self.clear_host_selection();
+                        self.reload();
+                    }
+                    Err(error) => {
+                        if let Some(Dialog::DeleteHosts { error: slot, .. }) = &mut self.dialog {
+                            *slot = Some(error);
+                        }
+                    }
+                }
+            }
+            Event::OpenBatchTags(ids) => {
+                if !ids.is_empty() {
+                    self.dialog = Some(Dialog::BatchTags {
+                        ids,
+                        tag: String::new(),
+                        error: None,
+                    });
+                    return Effect::Ui(widget::operation::focus(widget::Id::new("batch-tag")));
+                }
+            }
+            Event::BatchTagInput(tag) => {
+                if let Some(Dialog::BatchTags {
+                    tag: current,
+                    error,
+                    ..
+                }) = &mut self.dialog
+                {
+                    *current = tag;
+                    *error = None;
+                }
+            }
+            Event::ApplyBatchTag => {
+                let Some(Dialog::BatchTags { ids, tag, .. }) = &self.dialog else {
+                    return Effect::Ui(Task::none());
+                };
+                let ids = ids.clone();
+                let name = tag.trim().to_owned();
+                if name.is_empty() {
+                    if let Some(Dialog::BatchTags { error, .. }) = &mut self.dialog {
+                        *error = Some("请输入标签名称。".into());
+                    }
+                    return Effect::Ui(Task::none());
+                }
+                let Some(store) = &mut self.store else {
+                    return Effect::Ui(Task::none());
+                };
+                match store.add_hosts_tag(&ids, &name) {
+                    Ok(()) => {
+                        self.dialog = None;
+                        self.reload();
+                    }
+                    Err(_) => {
+                        if let Some(Dialog::BatchTags { error, .. }) = &mut self.dialog {
+                            *error = Some("无法添加标签，请重试。".into());
+                        }
+                    }
+                }
+            }
             Event::Test => return Effect::Ui(self.start_test()),
             Event::TestPrompt(token, prompt) => {
                 if let Some(test) = self.editor_test()
@@ -1155,6 +1579,84 @@ impl Library {
         self.set_details_open(false);
     }
 
+    fn set_sort(&mut self, preferences: HostPreferences) {
+        if self.sort == preferences {
+            return;
+        }
+        self.sort = preferences;
+        if let Err(error) = config::save_host_preferences(preferences) {
+            self.error = Some(format!("无法保存主机排序设置。{error}"));
+        }
+    }
+
+    fn order_hosts<'a>(&self, hosts: &mut Vec<&'a Host>) {
+        let key = match self.sort.sort {
+            HostSortKey::Default if self.collection == Collection::Recent => HostSortKey::Recent,
+            HostSortKey::Default => HostSortKey::Name,
+            key => key,
+        };
+        let descending = self.sort.descending;
+        let name = |host: &Host| host.name.to_lowercase();
+        let name_order = |a: &Host, b: &Host| name(a).cmp(&name(b)).then_with(|| a.id.cmp(&b.id));
+        hosts.sort_by(|a, b| {
+            if key == HostSortKey::Recent {
+                let order = a
+                    .last_used_order
+                    .is_none()
+                    .cmp(&b.last_used_order.is_none())
+                    .then_with(|| {
+                        let order = a.last_used_order.cmp(&b.last_used_order);
+                        if descending { order.reverse() } else { order }
+                    });
+                return order.then_with(|| name_order(a, b));
+            }
+            let order = match key {
+                HostSortKey::Name | HostSortKey::Default | HostSortKey::Recent => name_order(a, b),
+                HostSortKey::Address => a
+                    .endpoint
+                    .address
+                    .to_lowercase()
+                    .cmp(&b.endpoint.address.to_lowercase())
+                    .then_with(|| a.endpoint.port.cmp(&b.endpoint.port))
+                    .then_with(|| a.endpoint.user.cmp(&b.endpoint.user))
+                    .then_with(|| a.id.cmp(&b.id)),
+                HostSortKey::Status => {
+                    fn rank(status: Status) -> u8 {
+                        match status {
+                            Status::Online => 0,
+                            Status::Unknown => 1,
+                            Status::Offline => 2,
+                        }
+                    }
+                    rank(a.status)
+                        .cmp(&rank(b.status))
+                        .then_with(|| name_order(a, b))
+                }
+            };
+            if descending { order.reverse() } else { order }
+        });
+    }
+
+    fn filtered_hosts(&self) -> Vec<&Host> {
+        let filter = self.search.trim().to_lowercase();
+        let mut hosts = self
+            .inventory
+            .hosts
+            .iter()
+            .filter(|host| self.collection.includes(host))
+            .filter(|host| self.scope.matches(&self.inventory, host))
+            .filter(|host| {
+                filter.is_empty()
+                    || [&host.name, &host.endpoint.address, &host.endpoint.user]
+                        .into_iter()
+                        .chain(host.tags.iter())
+                        .any(|value| value.to_lowercase().contains(&filter))
+            })
+            .collect::<Vec<_>>();
+        self.order_hosts(&mut hosts);
+        hosts
+    }
+
     fn set_details_open(&mut self, open: bool) {
         if open {
             self.details_host = self.selected_host;
@@ -1207,15 +1709,6 @@ impl Library {
         Effect::Ui(operate(unfocus()))
     }
 
-    pub(crate) fn dialog_open(&self) -> bool {
-        self.dialog.is_some()
-    }
-
-    pub(crate) fn focus_search(&mut self) -> Task<Message> {
-        self.workspace_page = WorkspacePage::Hosts;
-        widget::operation::focus(widget::Id::new("host-search"))
-    }
-
     pub(crate) fn record(&mut self, request: &Request, result: ConnectionResult) {
         self.record_connection(Some(request.saved), result, true);
     }
@@ -1248,6 +1741,10 @@ impl Library {
 
     fn host(&self, id: i64) -> Option<&Host> {
         self.inventory.hosts.iter().find(|host| host.id == id)
+    }
+
+    pub(crate) fn host_name(&self, id: i64) -> Option<String> {
+        self.host(id).map(|host| host.name.clone())
     }
 
     fn set_favorite(&mut self, ids: &[i64], favorite: bool) {
@@ -1504,6 +2001,12 @@ impl Library {
         let reuse = supplied.is_none() && (!editor.draft.clear_password || library_id.is_some());
         let editor_hops = editor.draft.jump_ids.clone();
         let draft_key = editor.draft.private_key.clone();
+        let copied_credential =
+            if library_id.is_none() && supplied.is_none() && !editor.draft.clear_password {
+                editor.draft.copy_credential_id.clone()
+            } else {
+                None
+            };
         let library_secret = self.library_secret(library_id);
         let matching = id.and_then(|id| self.host(id)).filter(|host| {
             host.endpoint == endpoint
@@ -1520,30 +2023,32 @@ impl Library {
         } else {
             library_secret
                 .or(saved_credential)
+                .or(copied_credential)
                 .map_or(Source::Prompt, Source::Saved)
         };
         let tested = endpoint.clone();
         let (task, handle) = Task::run(
             iced::stream::channel(1, async move |mut updates| {
-                let result = match ConnectionTest::open(&endpoint, &hops, credential, draft_key.as_ref()) {
-                    Ok(mut test) => loop {
-                        match test.next().await {
-                            TestUpdate::Prompt(prompt) => {
-                                if updates
-                                    .send(Event::TestPrompt(token, prompt))
-                                    .await
-                                    .is_err()
-                                {
-                                    return;
+                let result =
+                    match ConnectionTest::open(&endpoint, &hops, credential, draft_key.as_ref()) {
+                        Ok(mut test) => loop {
+                            match test.next().await {
+                                TestUpdate::Prompt(prompt) => {
+                                    if updates
+                                        .send(Event::TestPrompt(token, prompt))
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
                                 }
+                                TestUpdate::Finished(result) => break result,
                             }
-                            TestUpdate::Finished(result) => break result,
+                        },
+                        Err(error) => {
+                            ConnectionResult::Failed(format!("无法启动系统 OpenSSH。{error}"))
                         }
-                    },
-                    Err(error) => {
-                        ConnectionResult::Failed(format!("无法启动系统 OpenSSH。{error}"))
-                    }
-                };
+                    };
                 let _ = updates.send(Event::TestFinished(token, result)).await;
             }),
             Message,
@@ -1565,16 +2070,26 @@ impl Library {
     }
 
     fn set_managed_group_color(&mut self, color: u8) {
-        let Some(Dialog::CategoryManager(manager)) = &mut self.dialog else { return; };
+        let Some(Dialog::CategoryManager(manager)) = &mut self.dialog else {
+            return;
+        };
         if manager.kind != Category::Group {
             return;
         }
-        let Some(group) = manager.group.as_mut() else { return; };
-        let Some(id) = group.id else { return; };
+        let Some(group) = manager.group.as_mut() else {
+            return;
+        };
+        let Some(id) = group.id else {
+            return;
+        };
         if group.color == color {
             return;
         }
-        match self.store.as_ref().map(|store| store.set_group_color(id, color)) {
+        match self
+            .store
+            .as_ref()
+            .map(|store| store.set_group_color(id, color))
+        {
             Some(Ok(true)) => {
                 group.color = color;
                 manager.group_color_error = None;
@@ -1815,6 +2330,42 @@ async fn probe_host_status(probe: StatusProbe) -> (i64, i64, Status) {
     (probe.id, probe.attempt, status)
 }
 
+fn import_hosts_from_file() -> Result<Option<String>, String> {
+    let Some(path) = crate::system::file_dialog::choose_import_file()? else {
+        return Ok(None);
+    };
+    let metadata = std::fs::metadata(&path).map_err(|_| "无法读取所选主机文件。".to_owned())?;
+    if !metadata.is_file() {
+        return Err("请选择普通 JSON 文件。".into());
+    }
+    if metadata.len() > 8 * 1024 * 1024 {
+        return Err("主机导入文件超过 8 MB 限制。".into());
+    }
+    let data = std::fs::read(&path).map_err(|_| "无法读取所选主机文件。".to_owned())?;
+    let mut store = Store::open().map_err(|error| format!("无法打开主机库。{error}"))?;
+    let (added, skipped) = crate::system::storage::hosts::archive::import_json(&mut store, &data)?;
+    Ok(Some(format!(
+        "已导入 {added} 台主机，跳过 {skipped} 台已存在主机。"
+    )))
+}
+
+fn import_ssh_config() -> Result<Option<String>, String> {
+    let mut store = Store::open().map_err(|error| format!("无法打开主机库。{error}"))?;
+    let (added, skipped) = crate::system::storage::hosts::ssh_config::import_default(&mut store)?;
+    Ok(Some(format!(
+        "已从 SSH 配置导入 {added} 台主机，跳过 {skipped} 台已存在主机。"
+    )))
+}
+
+fn export_hosts_to_file(json: &str) -> Result<Option<String>, String> {
+    let Some(path) = crate::system::file_dialog::choose_export_file()? else {
+        return Ok(None);
+    };
+    std::fs::write(&path, format!("{json}\n"))
+        .map_err(|error| format!("无法写入主机导出文件。{error}"))?;
+    Ok(Some(format!("已导出到 {}", path.display())))
+}
+
 fn save_keyring_secret(secret: &Secret) -> Result<String, String> {
     let id = Uuid::new_v4().to_string();
     credentials::save(&id, secret)
@@ -1839,11 +2390,15 @@ fn commit_credential(
     let (secret_id, key_path) = match input {
         CredentialInput::Password(password) => (Some(save_keyring_secret(&password)?), None),
         CredentialInput::SshKey(key, passphrase) => {
-            let identity = identity::save(&key).map_err(|_| "无法安全保存私钥，请检查系统凭据库。".to_owned())?;
+            let identity = identity::save(&key)
+                .map_err(|_| "无法安全保存私钥，请检查系统凭据库。".to_owned())?;
             let path = identity.marker();
             pending = Some(identity);
-            (passphrase.as_ref().map(save_keyring_secret).transpose()?, Some(path))
-        },
+            (
+                passphrase.as_ref().map(save_keyring_secret).transpose()?,
+                Some(path),
+            )
+        }
     };
     let id = store
         .create_credential(CredentialRecord {
@@ -1853,7 +2408,9 @@ fn commit_credential(
             secret_id: secret_id.as_deref(),
         })
         .map_err(|_| clean_new_keyring_secret(secret_id.as_deref(), "保存凭证失败。".to_owned()))?;
-    if let Some(pending) = pending { pending.retain(); }
+    if let Some(pending) = pending {
+        pending.retain();
+    }
     Ok(SavedCredential {
         id,
         name: name.to_owned(),
@@ -1880,27 +2437,44 @@ fn commit_host_to(
 ) -> Result<Option<String>, String> {
     let library_name = draft.reusable_name().map_err(str::to_owned)?;
     let mut endpoint = endpoint;
-    let pending = draft.private_key.as_ref().filter(|_| endpoint.auth == Auth::IdentityFile && draft.library_credential_id.is_none())
-        .map(identity::save).transpose().map_err(|_| "无法安全保存私钥，请检查系统凭据库。".to_owned())?;
-    if let Some(key) = &pending { endpoint.key_path = key.marker(); }
+    let pending = draft
+        .private_key
+        .as_ref()
+        .filter(|_| endpoint.auth == Auth::IdentityFile && draft.library_credential_id.is_none())
+        .map(identity::save)
+        .transpose()
+        .map_err(|_| "无法安全保存私钥，请检查系统凭据库。".to_owned())?;
+    if let Some(key) = &pending {
+        endpoint.key_path = key.marker();
+    }
     let secret_id = (draft.library_credential_id.is_none()
         && matches!(endpoint.auth, Auth::Password | Auth::IdentityFile)
         && !draft.password.expose().is_empty())
     .then(|| save_keyring_secret(&draft.password))
     .transpose()?;
+    let copied_secret = (draft.library_credential_id.is_none()
+        && draft.password.expose().is_empty()
+        && !draft.clear_password
+        && matches!(endpoint.auth, Auth::Password | Auth::IdentityFile))
+    .then(|| draft.copy_credential_id.clone())
+    .flatten();
+    let credential = secret_id.as_deref().or(copied_secret.as_deref());
     let mut update = draft.storage_update();
     update.new_library_credential = library_name.map(|name| CredentialRecord {
         name,
         username: &endpoint.user,
         key_path: (endpoint.auth == Auth::IdentityFile).then_some(endpoint.key_path.as_str()),
-        secret_id: secret_id.as_deref(),
+        secret_id: credential,
     });
-    match store.save(update, &endpoint, status, secret_id.as_deref()) {
+    match store.save(update, &endpoint, status, credential) {
         Ok(removed) => {
-            if let Some(pending) = pending { pending.retain(); }
-            Ok(removed.filter(|id| credentials::remove(id).is_err())
+            if let Some(pending) = pending {
+                pending.retain();
+            }
+            Ok(removed
+                .filter(|id| credentials::remove(id).is_err())
                 .map(|_| "主机已保存，旧系统凭据清理失败。".to_owned()))
-        },
+        }
         Err(_) => Err(clean_new_keyring_secret(
             secret_id.as_deref(),
             "保存主机失败，请检查主机信息及所选凭证。".to_owned(),
@@ -2029,6 +2603,7 @@ impl Editor {
             Event::EditPassword(password) => {
                 if !password.expose().is_empty() {
                     self.draft.clear_password = false;
+                    self.draft.copy_credential_id = None;
                 }
                 self.draft.password = password;
                 self.result = None;
@@ -2083,7 +2658,10 @@ mod store_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{Auth, CredentialInput, CredentialRecord, Draft, PrivateKey, SavedCredential, Source, commit_host_to, credentials};
+    use super::{
+        Auth, CredentialInput, CredentialRecord, Draft, PrivateKey, SavedCredential, Source,
+        commit_host_to, credentials,
+    };
     use super::{
         Category, Collection, ConnectionResult, CredentialEdit, CredentialKind, Dialog, Effect,
         Event, Field, Group, Library, Message, Scope, Secret, Status, Store, WorkspacePage,
@@ -2102,13 +2680,28 @@ mod tests {
         library.update(Message(Event::GroupParent(None)));
         library.update(Message(Event::GroupColor(6)));
         let inventory = library.store.as_ref().unwrap().read()?;
-        let saved = inventory.groups.iter().find(|group| group.id == child.id).unwrap();
+        let saved = inventory
+            .groups
+            .iter()
+            .find(|group| group.id == child.id)
+            .unwrap();
         assert_eq!(saved.color, 6);
         assert_eq!(saved.name, "Child");
         assert_eq!(saved.parent_id, root.id);
-        assert_eq!(library.inventory.groups.iter().find(|g| g.id == child.id).unwrap().color, 6);
+        assert_eq!(
+            library
+                .inventory
+                .groups
+                .iter()
+                .find(|g| g.id == child.id)
+                .unwrap()
+                .color,
+            6
+        );
         assert_eq!(library.scope.tag(), Some("work"));
-        let Dialog::CategoryManager(manager) = library.dialog.as_ref().unwrap() else { panic!("manager closed") };
+        let Dialog::CategoryManager(manager) = library.dialog.as_ref().unwrap() else {
+            panic!("manager closed")
+        };
         assert_eq!(manager.group.as_ref().unwrap().color, 6);
         assert!(manager.group_color_error.is_none());
         Ok(())
@@ -2123,7 +2716,11 @@ mod tests {
         assert!(matches!(library.dialog, Some(Dialog::Host(_))));
         library.update(Message(Event::AnimateNewHost(NewHostButton::EmptyState)));
         assert!(library.new_host_elapsed(NewHostButton::Toolbar).is_some());
-        assert!(library.new_host_elapsed(NewHostButton::EmptyState).is_none());
+        assert!(
+            library
+                .new_host_elapsed(NewHostButton::EmptyState)
+                .is_none()
+        );
         library.advance_animations(start + NEW_HOST_ANIMATION);
         assert!(!library.animations_running());
         assert!(matches!(library.dialog, Some(Dialog::Host(_))));
@@ -2347,8 +2944,14 @@ mod tests {
         ))));
         let _ = library.update(Message(Event::PastePrivateKey));
         let token = library.pending_key_input.unwrap();
-        let key = PrivateKey::parse("-----BEGIN OPENSSH PRIVATE KEY-----\nYQ==\n-----END OPENSSH PRIVATE KEY-----\n".into()).unwrap();
-        library.update(Message(Event::PrivateKeySelected(token, Ok(Some(key.clone())))));
+        let key = PrivateKey::parse(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nYQ==\n-----END OPENSSH PRIVATE KEY-----\n".into(),
+        )
+        .unwrap();
+        library.update(Message(Event::PrivateKeySelected(
+            token,
+            Ok(Some(key.clone())),
+        )));
         let Some(Dialog::Credential(draft)) = &library.dialog else {
             panic!("expected an open credential form");
         };
@@ -2361,9 +2964,13 @@ mod tests {
         assert_eq!(library.workspace_page, WorkspacePage::Credentials);
 
         library.update(Message(Event::OpenCredentialForm));
-        library.update(Message(Event::EditCredential(CredentialEdit::Kind(CredentialKind::SshKey))));
+        library.update(Message(Event::EditCredential(CredentialEdit::Kind(
+            CredentialKind::SshKey,
+        ))));
         library.update(Message(Event::PrivateKeySelected(token, Ok(Some(key)))));
-        library.update(Message(Event::EditCredential(CredentialEdit::Kind(CredentialKind::Password))));
+        library.update(Message(Event::EditCredential(CredentialEdit::Kind(
+            CredentialKind::Password,
+        ))));
         let Some(Dialog::Credential(draft)) = &library.dialog else {
             panic!("expected a new credential form");
         };
@@ -2399,7 +3006,9 @@ mod tests {
                     CredentialEdit::Password(Secret::new("test".to_owned()))
                 }
                 CredentialKind::SshKey => {
-                    let Some(Dialog::Credential(form)) = &mut library.dialog else { panic!() };
+                    let Some(Dialog::Credential(form)) = &mut library.dialog else {
+                        panic!()
+                    };
                     form.private_key = Some(PrivateKey::parse("-----BEGIN OPENSSH PRIVATE KEY-----\nYQ==\n-----END OPENSSH PRIVATE KEY-----\n".into()).unwrap());
                     CredentialEdit::Name(name.to_owned())
                 }
@@ -2420,8 +3029,19 @@ mod tests {
             let result = match input {
                 CredentialInput::SshKey(_, _) => {
                     let key_path = Some("oshell-managed:123e4567-e89b-12d3-a456-426614174000");
-                    let id = store.create_credential(CredentialRecord { name: &name, username: "", key_path, secret_id: None })?;
-                    Ok(SavedCredential { id, name: name.clone(), username: String::new(), key_path: key_path.map(str::to_owned), secret_id: None })
+                    let id = store.create_credential(CredentialRecord {
+                        name: &name,
+                        username: "",
+                        key_path,
+                        secret_id: None,
+                    })?;
+                    Ok(SavedCredential {
+                        id,
+                        name: name.clone(),
+                        username: String::new(),
+                        key_path: key_path.map(str::to_owned),
+                        secret_id: None,
+                    })
                 }
                 password => commit_credential(store, &name, "", password),
             };
@@ -2433,7 +3053,10 @@ mod tests {
         }
         let credentials = &library.inventory.credentials;
         assert_eq!(credentials.len(), 2);
-        assert_eq!(credentials[0].key_path.as_deref(), Some("oshell-managed:123e4567-e89b-12d3-a456-426614174000"));
+        assert_eq!(
+            credentials[0].key_path.as_deref(),
+            Some("oshell-managed:123e4567-e89b-12d3-a456-426614174000")
+        );
         assert!(credentials[1].key_path.is_none());
         Ok(())
     }
@@ -2478,9 +3101,47 @@ mod tests {
         assert_eq!(editor.draft.library_credential_id, Some(id));
         assert!(editor.draft.password.expose().is_empty());
         assert_eq!(
-            library.library_secret(editor.draft.library_credential_id).as_deref(),
+            library
+                .library_secret(editor.draft.library_credential_id)
+                .as_deref(),
             Some("fake-reference"),
         );
+        Ok(())
+    }
+
+    #[test]
+    fn duplicated_host_keeps_its_direct_credential_reference() -> rusqlite::Result<()> {
+        let mut store = Store::in_memory()?;
+        let mut draft = Draft::new(Group::ungrouped(), None);
+        draft.name = "Original".into();
+        draft.address = "example.invalid".into();
+        draft.user = "ops".into();
+        store.save(
+            draft.storage_update(),
+            &draft.endpoint().unwrap(),
+            None,
+            Some("fake-reference"),
+        )?;
+        let id = store.read()?.hosts[0].id;
+        let mut library = Library::with_store(Ok(store));
+        library.update(Message(Event::DuplicateHost(id)));
+        let Some(Dialog::Host(editor)) = &library.dialog else {
+            panic!("missing duplicated host editor");
+        };
+        assert_eq!(
+            editor.draft.copy_credential_id.as_deref(),
+            Some("fake-reference")
+        );
+        assert!(editor.draft.credential_name.is_none());
+        assert!(editor.draft.password.expose().is_empty());
+        let copied = editor.draft.clone();
+        let mut store = library.store.take().unwrap();
+        commit_host_to(&mut store, copied.clone(), copied.endpoint().unwrap(), None).unwrap();
+        let inventory = store.read()?;
+        assert_eq!(inventory.hosts.len(), 2);
+        let duplicate = inventory.hosts.iter().find(|host| host.id != id).unwrap();
+        assert_eq!(duplicate.credential_id.as_deref(), Some("fake-reference"));
+        assert!(duplicate.library_credential_id.is_none());
         Ok(())
     }
 
@@ -2489,14 +3150,12 @@ mod tests {
     #[ignore = "run only with a fresh, isolated system keyring"]
     fn credential_lifecycle_with_disposable_keyring() -> rusqlite::Result<()> {
         let mut store = Store::in_memory()?;
-        for (auth, path, first, second) in [
-            (
-                Auth::Password,
-                "",
-                "pw-one.example.invalid",
-                "pw-two.example.invalid",
-            ),
-        ] {
+        for (auth, path, first, second) in [(
+            Auth::Password,
+            "",
+            "pw-one.example.invalid",
+            "pw-two.example.invalid",
+        )] {
             let mut draft = Draft::new(Group::ungrouped(), None);
             draft.address = first.to_owned();
             draft.user = "ops".to_owned();

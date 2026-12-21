@@ -135,7 +135,12 @@ impl PendingCredential {
 }
 
 impl Bridge {
-    pub(super) fn start(trace: PathBuf, endpoint: &Endpoint, source: Source, attempt: Uuid) -> io::Result<Self> {
+    pub(super) fn start(
+        trace: PathBuf,
+        endpoint: &Endpoint,
+        source: Source,
+        attempt: Uuid,
+    ) -> io::Result<Self> {
         let credential = PendingCredential {
             auth: endpoint.auth,
             identity: endpoint.key_path.clone(),
@@ -266,11 +271,13 @@ fn handle(
         .lines()
         .rev()
         .find_map(|line| line.strip_prefix("debug1: Next authentication method: "));
-    let is_password = hint == "input" && method == Some("password") && text.ends_with("'s password:");
+    let is_password =
+        hint == "input" && method == Some("password") && text.ends_with("'s password:");
     if !is_password
         && credential.matches(method, hint, text)
         && let Ok(Some(secret)) = std::mem::take(&mut password.source).resolve()
-        && secret.valid() && !secret.expose().is_empty()
+        && secret.valid()
+        && !secret.expose().is_empty()
     {
         return answer(connection, &secret);
     }

@@ -1,13 +1,13 @@
-//! 本地 AI 对话：显式提交文本到 Anthropic，不授予任何 oShell 工具权限。
-mod anthropic;
+//! 本地 AI 对话：显式提交文本到 OpenAI，不授予任何 oShell 工具权限。
+mod openai;
 mod view;
 
 use crate::system::credentials::Secret;
-use anthropic::{DEFAULT_MODEL, Turn};
 use iced::{
     Task,
     widget::{operation, text_editor},
 };
+use openai::{DEFAULT_MODEL, Turn};
 
 const SEARCH_ID: &str = "ai-assistant-search";
 const PROMPT_ID: &str = "ai-assistant-prompt";
@@ -195,7 +195,7 @@ impl Assistant {
                     self.pane = Pane::Options;
                     if self.key_exists.is_none() && !self.key_busy {
                         self.key_busy = true;
-                        return Task::perform(anthropic::saved_key(), Message::KeyUpdated);
+                        return Task::perform(openai::saved_key(), Message::KeyUpdated);
                     }
                 }
             }
@@ -278,7 +278,7 @@ impl Assistant {
                 let key = std::mem::take(&mut self.key_draft);
                 self.key_busy = true;
                 self.settings_notice = None;
-                return Task::perform(anthropic::change_key(Some(key)), Message::KeyUpdated);
+                return Task::perform(openai::change_key(Some(key)), Message::KeyUpdated);
             }
             Message::RemoveKey
                 if matches!(self.pane, Pane::Options)
@@ -287,7 +287,7 @@ impl Assistant {
             {
                 self.key_busy = true;
                 self.settings_notice = None;
-                return Task::perform(anthropic::change_key(None), Message::KeyUpdated);
+                return Task::perform(openai::change_key(None), Message::KeyUpdated);
             }
             Message::SaveKey | Message::RemoveKey => {}
             Message::KeyUpdated(result) => {
@@ -301,11 +301,11 @@ impl Assistant {
             Message::EditModel(_) => {}
             Message::ApplyModel => {
                 let model = self.model_draft.trim();
-                if anthropic::valid_model(model) {
+                if openai::valid_model(model) {
                     self.model = model.into();
                     self.settings_notice = Some("已应用模型设置。");
                 } else {
-                    self.settings_notice = Some("请输入有效的 Anthropic 模型 ID。");
+                    self.settings_notice = Some("请输入有效的 OpenAI 模型 ID。");
                 }
             }
         }
@@ -316,12 +316,12 @@ impl Assistant {
         if prompt.is_empty() || self.pending.is_some() || self.key_busy {
             return Task::none();
         }
-        if prompt.len() > anthropic::PROMPT_LIMIT {
+        if prompt.len() > openai::PROMPT_LIMIT {
             self.request_notice = Some("消息太长，请缩短后再发送。");
             return Task::none();
         }
         if self.key_exists == Some(false) {
-            self.request_notice = Some("请先在 AI 选项中保存 Anthropic API Key。");
+            self.request_notice = Some("请先在 AI 选项中保存 OpenAI API Key。");
             return Task::none();
         }
         let index = self.active.unwrap_or_else(|| {
@@ -335,14 +335,14 @@ impl Assistant {
             index
         });
         self.chats[index].failed = None;
-        let messages = anthropic::history(&self.chats[index].turns, &prompt);
+        let messages = openai::history(&self.chats[index].turns, &prompt);
         self.pending = Some(Pending { index, prompt });
         self.query.clear();
         self.request_notice = None;
         self.draft = text_editor::Content::new();
         Task::batch([
             Task::perform(
-                anthropic::reply(self.mode.instruction(), self.model.clone(), messages),
+                openai::reply(self.mode.instruction(), self.model.clone(), messages),
                 Message::Reply,
             ),
             scrollable_end(),

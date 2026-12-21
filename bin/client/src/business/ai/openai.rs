@@ -3,12 +3,11 @@ use reqwest::{Client, StatusCode, header::HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-pub(super) const DEFAULT_MODEL: &str = "claude-haiku-5-5";
-const ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
-const VERSION: &str = "2026-10-21";
+pub(super) const DEFAULT_MODEL: &str = "gpt-4o-mini";
+const ENDPOINT: &str = "https://api.openai.com/v1/chat/completions";
 const MAX_RESPONSE_BYTES: usize = 192 * 1024;
 const KEYRING_SERVICE: &str = crate::system::PROFILE.ai_service;
-const KEYRING_ACCOUNT: &str = "anthropic-api-key";
+const KEYRING_ACCOUNT: &str = "openai-api-key";
 const KEYRING_ERROR: &str = "无法访问系统钥匙串。请检查系统凭据服务。";
 pub(super) const PROMPT_LIMIT: usize = 12 * 1024;
 const HISTORY_LIMIT: usize = 64 * 1024;
@@ -24,20 +23,22 @@ pub(super) struct Turn {
 struct Request {
     model: String,
     max_tokens: u32,
-    system: &'static str,
     messages: Vec<Turn>,
 }
 
 #[derive(Deserialize)]
 struct Response {
-    content: Vec<Block>,
+    choices: Vec<Choice>,
 }
 
 #[derive(Deserialize)]
-struct Block {
-    #[serde(rename = "type")]
-    kind: String,
-    text: Option<String>,
+struct Choice {
+    message: ResponseMessage,
+}
+
+#[derive(Deserialize)]
+struct ResponseMessage {
+    content: Option<String>,
 }
 
 pub(super) fn valid_model(model: &str) -> bool {
@@ -60,7 +61,7 @@ pub(super) async fn change_key(secret: Option<Secret>) -> Result<bool, &'static 
             keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT).map_err(|_| KEYRING_ERROR)?;
         if let Some(secret) = secret {
             if !valid_key(secret.expose()) {
-                return Err("请输入有效的 Anthropic API Key，不能包含空格。");
+                return Err("请输入有效的 OpenAI API Key，不能包含空格。");
             }
             entry
                 .set_password(secret.expose())
@@ -119,12 +120,13 @@ pub(super) async fn reply(
     let secret = tokio::task::spawn_blocking(load_key)
         .await
         .map_err(|_| KEYRING_ERROR)??
-        .ok_or("尚未保存 Anthropic API Key。请在 AI 选项中设置。")?;
+        .ok_or("尚未保存 OpenAI API Key。请在 AI 选项中设置。")?;
     if !valid_key(secret.expose()) {
         return Err("钥匙串中的 API Key 格式无效，请重新保存。");
     }
-    let mut key = HeaderValue::from_str(secret.expose()).map_err(|_| "API Key 格式无效。")?;
-    key.set_sensitive(true);
+    let mut authorization = HeaderValue::from_str(&format!("Bearer {}", secret.expose()))
+        .map_err(|_| "API Key 格式无效。")?;
+    authorization.set_sensitive(true);
     let client = Client::builder()
         .https_only(true)
         .no_proxy()
@@ -134,25 +136,29 @@ pub(super) async fn reply(
         .timeout(Duration::from_secs(90))
         .build()
         .map_err(|_| "无法初始化安全连接。")?;
+    let mut wire_messages = Vec::with_capacity(messages.len() + 1);
+    wire_messages.push(Turn {
+        role: "system",
+        content: system.to_owned(),
+    });
+    wire_messages.extend(messages);
     let request = Request {
         model,
         max_tokens: 2048,
-        system,
-        messages,
+        messages: wire_messages,
     };
-    send(&client, ENDPOINT, key, request).await
+    send(&client, ENDPOINT, authorization, request).await
 }
 
 async fn send(
     client: &Client,
     endpoint: &str,
-    key: HeaderValue,
+    authorization: HeaderValue,
     request: Request,
 ) -> Result<String, &'static str> {
     let mut response = client
         .post(endpoint)
-        .header("x-api-key", key)
-        .header("anthropic-version", VERSION)
+        .header("Authorization", authorization)
         .json(&request)
         .send()
         .await
@@ -180,12 +186,11 @@ async fn send(
 fn decode(payload: &[u8]) -> Result<String, &'static str> {
     let message: Response = serde_json::from_slice(payload).map_err(|_| "无法解析模型响应。")?;
     let text = message
-        .content
+        .choices
         .into_iter()
-        .filter(|block| block.kind == "text")
-        .filter_map(|block| block.text)
-        .collect::<Vec<_>>()
-        .join("\n");
+        .next()
+        .and_then(|choice| choice.message.content)
+        .unwrap_or_default();
     if text.trim().is_empty() {
         Err("模型未返回文本。")
     } else {
@@ -195,20 +200,19 @@ fn decode(payload: &[u8]) -> Result<String, &'static str> {
 
 fn network_error(error: reqwest::Error) -> &'static str {
     if error.is_timeout() {
-        "Anthropic 请求超时，未自动重试。"
+        "OpenAI 请求超时，未自动重试。"
     } else {
-        "无法连接 Anthropic，请检查网络。"
+        "无法连接 OpenAI，请检查网络。"
     }
 }
 
 fn status_message(status: StatusCode) -> &'static str {
     match status.as_u16() {
-        400 | 404 => "Anthropic 未接受请求，请检查所选模型和配置。",
-        401 | 403 => "Anthropic 未授权，请检查 API Key 和模型权限。",
-        402 => "Anthropic 账户的余额或计费状态异常。",
-        429 => "Anthropic 请求受限，请稍后再试。",
-        500..=599 => "Anthropic 服务暂不可用，未自动重试。",
-        _ => "Anthropic 拒绝了请求。",
+        400 | 404 => "OpenAI 未接受请求，请检查所选模型和配置。",
+        401 | 403 => "OpenAI 未授权，请检查 API Key 和模型权限。",
+        402 | 429 => "OpenAI 账户余额不足或请求受限，请稍后再试。",
+        500..=599 => "OpenAI 服务暂不可用，未自动重试。",
+        _ => "OpenAI 拒绝了请求。",
     }
 }
 
@@ -247,8 +251,11 @@ mod tests {
 
     #[test]
     fn mocked_api_response_reads_text_without_invoking_tools() {
-        assert_eq!(decode(br#"{"content":[{"type":"tool_use","input":{"shell":"ignored"}},{"type":"text","text":"answer"}]}"#), Ok("answer".into()));
-        assert!(decode(br#"{"content":[{"type":"tool_use"}]}"#).is_err());
+        assert_eq!(
+            decode(br#"{"choices":[{"message":{"role":"assistant","content":"answer"}}]}"#),
+            Ok("answer".into())
+        );
+        assert!(decode(br#"{"choices":[{"message":{"content":null}}]}"#).is_err());
         assert!(decode(br#"not-json"#).is_err());
     }
 
@@ -257,12 +264,23 @@ mod tests {
         let request = Request {
             model: DEFAULT_MODEL.into(),
             max_tokens: 2048,
-            system: "local instruction",
-            messages: history(&[], "my input"),
+            messages: vec![
+                Turn {
+                    role: "system",
+                    content: "local instruction".into(),
+                },
+                Turn {
+                    role: "user",
+                    content: "my input".into(),
+                },
+            ],
         };
         let data = serde_json::to_value(request).unwrap();
-        assert_eq!(data.as_object().unwrap().len(), 4);
-        assert_eq!(data["messages"][0]["content"], "my input");
+        assert_eq!(data.as_object().unwrap().len(), 3);
+        assert_eq!(data["messages"][0]["role"], "system");
+        assert_eq!(data["messages"][0]["content"], "local instruction");
+        assert_eq!(data["messages"][1]["role"], "user");
+        assert_eq!(data["messages"][1]["content"], "my input");
         assert!(data.get("tools").is_none());
     }
 
@@ -272,7 +290,10 @@ mod tests {
         use std::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream
@@ -282,9 +303,8 @@ mod tests {
                 let mut reader = BufReader::new(&mut stream);
                 let mut raw = String::new();
                 reader.read_line(&mut raw).unwrap();
-                assert_eq!(raw.trim(), "POST /v1/messages HTTP/1.1");
-                let mut wire_key = String::new();
-                let mut wire_version = String::new();
+                assert_eq!(raw.trim(), "POST /v1/chat/completions HTTP/1.1");
+                let mut wire_auth = String::new();
                 let mut length = 0;
                 loop {
                     raw.clear();
@@ -294,28 +314,30 @@ mod tests {
                     }
                     let (name, value) = raw.split_once(':').unwrap();
                     match name.to_ascii_lowercase().as_str() {
-                        "x-api-key" => wire_key = value.trim().to_owned(),
-                        "anthropic-version" => wire_version = value.trim().to_owned(),
+                        "authorization" => wire_auth = value.trim().to_owned(),
                         "content-length" => length = value.trim().parse::<usize>().unwrap(),
                         _ => {}
                     }
                 }
-                assert_eq!(wire_key, "test-only-not-a-key");
-                assert_eq!(wire_version, VERSION);
+                assert_eq!(wire_auth, "Bearer test-only-not-a-key");
                 assert!(length > 0 && length < 4096);
                 let mut bytes = vec![0; length];
                 reader.read_exact(&mut bytes).unwrap();
                 let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                assert_eq!(json["messages"][0]["content"], "explicit text");
+                assert_eq!(json["model"], DEFAULT_MODEL);
+                assert_eq!(json["messages"][0]["role"], "system");
+                assert_eq!(json["messages"][0]["content"], "local instruction");
+                assert_eq!(json["messages"][1]["content"], "explicit text");
                 assert!(json.get("tools").is_none());
                 assert!(
                     std::str::from_utf8(&bytes)
                         .unwrap()
-                        .find(&wire_key)
+                        .find(&wire_auth)
                         .is_none()
                 );
             }
-            let body = br#"{"content":[{"type":"text","text":"mock model reply"}]}"#;
+            let body =
+                br#"{"choices":[{"message":{"role":"assistant","content":"mock model reply"}}]}"#;
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -337,13 +359,21 @@ mod tests {
             let request = Request {
                 model: DEFAULT_MODEL.into(),
                 max_tokens: 2048,
-                system: "local instruction",
-                messages: history(&[], "explicit text"),
+                messages: vec![
+                    Turn {
+                        role: "system",
+                        content: "local instruction".into(),
+                    },
+                    Turn {
+                        role: "user",
+                        content: "explicit text".into(),
+                    },
+                ],
             };
             send(
                 &client,
                 &url,
-                HeaderValue::from_static("test-only-not-a-key"),
+                HeaderValue::from_static("Bearer test-only-not-a-key"),
                 request,
             )
             .await

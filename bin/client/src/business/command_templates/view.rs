@@ -6,8 +6,8 @@ use iced::{
 
 use super::{CATEGORIES, Commands, Filter, Menu, Message, QUERY_ID, Snippet, variable_names};
 use crate::style::{
-    self, ACCENT, FIELD, GOLD, Icon, MUTED, UiColor, caption, heading, icon, quiet, secondary,
-    selected, surface, ui_input, ui_text,
+    self, ACCENT, FIELD, GOLD, Icon, MUTED, UiColor, caption, heading, icon, quiet, raw_caption,
+    raw_heading, raw_text, secondary, selected, surface, ui_input, ui_text,
 };
 
 const PREVIEW: UiColor = UiColor::new(color!(0x1e1e21), color!(0xf2f4f8));
@@ -31,16 +31,16 @@ pub(super) fn render(state: &Commands) -> Element<'_, Message> {
 }
 
 fn sidebar(state: &Commands, narrow: bool) -> Element<'_, Message> {
-    let nav = |label: &str, symbol, filter| {
+    let nav = |label: String, symbol, filter| {
         let count = state
             .snippets
             .iter()
             .filter(|s| state.scope(s, filter))
             .count();
-        let label = truncate(label, if narrow { 5 } else { 14 });
+        let shown = truncate(&label, if narrow { 5 } else { 14 });
         let content = row![
             icon(symbol, SIDEBAR_ICON_BLUE, 14),
-            heading(label)
+            raw_heading(shown)
                 .size(style::type_size(style::Type::Body))
                 .width(Fill)
         ]
@@ -71,22 +71,34 @@ fn sidebar(state: &Commands, narrow: bool) -> Element<'_, Message> {
         .padding([0, 8])
     ];
     for (index, name) in state.groups.iter().enumerate() {
-        let item: Element<'_, Message> = nav(name, Icon::Folder, Filter::Group(index));
+        let item: Element<'_, Message> = nav(name.clone(), Icon::Folder, Filter::Group(index));
         groups = groups.push(item);
     }
     let mut categories = column![
         container(caption("内置模板").size(style::type_size(style::Type::Small))).padding([5, 9]),
-        nav("全部模板", Icon::Tools, Filter::Templates),
+        nav(
+            crate::i18n::localize("全部模板"),
+            Icon::Tools,
+            Filter::Templates
+        ),
     ];
     for (index, name) in CATEGORIES.iter().enumerate() {
-        let item: Element<'_, Message> = nav(name, Icon::Tools, Filter::Category(index));
+        let item: Element<'_, Message> = nav(
+            crate::i18n::localize(name),
+            Icon::Tools,
+            Filter::Category(index),
+        );
         categories = categories.push(item);
     }
     let column = column![
         container(caption("命令片段").size(style::type_size(style::Type::Small))).padding([3, 9]),
-        nav("全部片段", Icon::Code, Filter::All),
-        nav("收藏", Icon::Star, Filter::Favorites),
-        nav("最近使用", Icon::Clock, Filter::Recent),
+        nav(crate::i18n::localize("全部片段"), Icon::Code, Filter::All),
+        nav(crate::i18n::localize("收藏"), Icon::Star, Filter::Favorites),
+        nav(
+            crate::i18n::localize("最近使用"),
+            Icon::Clock,
+            Filter::Recent
+        ),
         Space::new().height(5),
         groups,
         Space::new().height(6),
@@ -99,14 +111,14 @@ fn sidebar(state: &Commands, narrow: bool) -> Element<'_, Message> {
         .into()
 }
 
-fn title(state: &Commands) -> &str {
+fn title(state: &Commands) -> String {
     match state.filter {
-        Filter::All => "全部片段",
-        Filter::Favorites => "收藏",
-        Filter::Recent => "最近使用",
-        Filter::Group(group) => &state.groups[group],
-        Filter::Templates => "全部模板",
-        Filter::Category(cat) => CATEGORIES[cat],
+        Filter::All => crate::i18n::localize("全部片段"),
+        Filter::Favorites => crate::i18n::localize("收藏"),
+        Filter::Recent => crate::i18n::localize("最近使用"),
+        Filter::Group(group) => state.groups[group].clone(),
+        Filter::Templates => crate::i18n::localize("全部模板"),
+        Filter::Category(cat) => crate::i18n::localize(CATEGORIES[cat]),
     }
 }
 
@@ -136,7 +148,7 @@ fn listing(state: &Commands, narrow: bool) -> Element<'_, Message> {
     let count = caption(format!("{} 个", items.len())).size(style::type_size(style::Type::Body));
     let controls = row![
         column![
-            heading(truncate(title(state), if narrow { 6 } else { 11 })).size(if narrow {
+            raw_heading(truncate(&title(state), if narrow { 6 } else { 11 })).size(if narrow {
                 17
             } else {
                 20
@@ -219,15 +231,19 @@ fn listing(state: &Commands, narrow: bool) -> Element<'_, Message> {
 
 fn snippet_card<'a>(state: &'a Commands, s: &'a Snippet, narrow: bool) -> Element<'a, Message> {
     let count = variable_names(&s.command).len();
-    let mut category = state.category(s).to_owned();
+    let mut category = if s.builtin {
+        crate::i18n::localize(state.category(s))
+    } else {
+        state.category(s).to_owned()
+    };
     if count > 0 {
-        category.push_str(&format!(" · {count} 个变量"));
+        category.push_str(&crate::i18n::localize(&format!(" · {count} 个变量")));
     }
     if state.recent.contains(&s.id) {
-        category.push_str(" · 最近使用");
+        category.push_str(&crate::i18n::localize(" · 最近使用"));
     }
     let label = row![
-        heading(truncate(&s.name, if narrow { 10 } else { 15 }))
+        raw_heading(truncate(&s.name, if narrow { 10 } else { 15 }))
             .size(style::type_size(style::Type::Body))
             .width(Fill)
     ]
@@ -242,12 +258,12 @@ fn snippet_card<'a>(state: &'a Commands, s: &'a Snippet, narrow: bool) -> Elemen
     button(
         column![
             label,
-            caption(truncate(
+            raw_caption(truncate(
                 s.command.lines().next().unwrap_or_default(),
                 if narrow { 21 } else { 34 }
             ))
             .size(style::type_size(style::Type::Body)),
-            caption(category).size(style::type_size(style::Type::Small)),
+            raw_caption(category).size(style::type_size(style::Type::Small)),
         ]
         .width(Fill)
         .spacing(1),
@@ -295,7 +311,7 @@ fn detail(state: &Commands, narrow: bool) -> Element<'_, Message> {
             .push(
                 style::ui_editor(&d.command)
                     .height(170)
-                    .placeholder("输入命令，变量可写成 {{name}}")
+                    .placeholder(crate::i18n::localize("输入命令，变量可写成 {{name}}"))
                     .on_action(Message::Command),
             )
             .push(form_buttons());
@@ -303,7 +319,7 @@ fn detail(state: &Commands, narrow: bool) -> Element<'_, Message> {
         let symbol = if s.favorite { GOLD } else { MUTED };
         content = content.push(
             row![
-                heading(&s.name)
+                raw_heading(&s.name)
                     .size(style::type_size(style::Type::Title))
                     .width(Fill),
                 icon_button(
@@ -340,13 +356,13 @@ fn detail(state: &Commands, narrow: bool) -> Element<'_, Message> {
         }
         if !s.description.is_empty() {
             content =
-                content.push(caption(&s.description).size(style::type_size(style::Type::Body)));
+                content.push(raw_caption(&s.description).size(style::type_size(style::Type::Body)));
         }
         content = content
             .push(caption("命令").size(style::type_size(style::Type::Small)))
             .push(style::panel::card(
                 container(
-                    ui_text(&s.command)
+                    raw_text(&s.command)
                         .size(style::type_size(style::Type::Body))
                         .wrapping(Wrapping::WordOrGlyph),
                 )
@@ -364,7 +380,7 @@ fn detail(state: &Commands, narrow: bool) -> Element<'_, Message> {
                 let idx = index;
                 content = content.push(
                     row![
-                        heading(name)
+                        raw_heading(name)
                             .size(style::type_size(style::Type::Body))
                             .width(72),
                         field(name, value, move |v| Message::Variable(idx, v)),
@@ -387,7 +403,7 @@ fn detail(state: &Commands, narrow: bool) -> Element<'_, Message> {
             )
             .push(
                 container(
-                    ui_text(state.preview(&s.command))
+                    raw_text(state.preview(&s.command))
                         .size(style::type_size(style::Type::Body))
                         .wrapping(Wrapping::WordOrGlyph),
                 )

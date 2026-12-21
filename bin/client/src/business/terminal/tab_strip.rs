@@ -8,10 +8,11 @@ use iced::{
     keyboard, mouse, window,
 };
 
-use super::Message;
+use super::{Message, PaneSide};
 use crate::style::ACCENT;
 
 const DRAG_THRESHOLD: f32 = 6.0;
+const PANE_GAP: f32 = 6.0;
 
 pub(super) fn view<'a>(
     content: impl Into<Element<'a, Message>>,
@@ -20,12 +21,51 @@ pub(super) fn view<'a>(
     Element::new(TabStrip {
         content: content.into(),
         ids,
+        pane: None,
+    })
+}
+
+pub(super) fn view_in_pane<'a>(
+    content: impl Into<Element<'a, Message>>,
+    ids: Vec<u64>,
+    pane: PaneSide,
+) -> Element<'a, Message> {
+    Element::new(TabStrip {
+        content: content.into(),
+        ids,
+        pane: Some(pane),
     })
 }
 
 struct TabStrip<'a> {
     content: Element<'a, Message>,
     ids: Vec<u64>,
+    pane: Option<PaneSide>,
+}
+
+fn pane_drop_target(
+    source: Option<PaneSide>,
+    viewport: &Rectangle,
+    point: Point,
+) -> Option<PaneSide> {
+    let source = source?;
+    if viewport.contains(point) {
+        return None;
+    }
+    let (left, right) = match source {
+        PaneSide::Left => (
+            viewport.x + viewport.width + PANE_GAP,
+            viewport.x + viewport.width * 2.0 + PANE_GAP,
+        ),
+        PaneSide::Right => (
+            viewport.x - PANE_GAP - viewport.width,
+            viewport.x - PANE_GAP,
+        ),
+    };
+    (point.y >= viewport.y && point.x >= left && point.x <= right).then_some(match source {
+        PaneSide::Left => PaneSide::Right,
+        PaneSide::Right => PaneSide::Left,
+    })
 }
 
 #[derive(Default)]
@@ -185,13 +225,19 @@ impl Widget<Message, Theme, Renderer> for TabStrip<'_> {
                     start,
                     dragging,
                 } = std::mem::take(gesture)
-                    && let Some(point) = position
+                    && let Some(point) = cursor.land().position()
                 {
-                    if dragging || point.distance(start) >= DRAG_THRESHOLD {
-                        let (before, _) = self.destination(row, id, point.x);
-                        shell.publish(Message::MoveTab { id, before });
-                    } else if self.hit(row, point) == Some((id, true)) {
-                        shell.publish(Message::Select(id));
+                    if let Some(inside) = cursor.land().position_over(*viewport) {
+                        if dragging || inside.distance(start) >= DRAG_THRESHOLD {
+                            let (before, _) = self.destination(row, id, inside.x);
+                            shell.publish(Message::MoveTab { id, before });
+                        } else if self.hit(row, inside) == Some((id, true)) {
+                            shell.publish(Message::Select(id));
+                        }
+                    } else if (dragging || point.distance(start) >= DRAG_THRESHOLD)
+                        && let Some(side) = pane_drop_target(self.pane, viewport, point)
+                    {
+                        shell.publish(Message::MoveTabToPane { id, side });
                     }
                 }
                 true
@@ -250,8 +296,7 @@ impl Widget<Message, Theme, Renderer> for TabStrip<'_> {
         if matches!(
             tree.state.downcast_ref::<Gesture>(),
             Gesture::Left { dragging: true, .. }
-        ) && cursor.is_over(*viewport)
-        {
+        ) {
             mouse::Interaction::Grabbing
         } else {
             self.content.as_widget().mouse_interaction(
@@ -350,7 +395,9 @@ pub(super) fn move_tab<T>(items: &mut [T], id: u64, before: Option<u64>, key: im
 
 #[cfg(test)]
 mod tests {
-    use super::move_tab;
+    use super::{move_tab, pane_drop_target};
+    use crate::business::terminal::PaneSide;
+    use iced::{Point, Rectangle};
 
     #[test]
     fn reorders_only_existing_items_and_preserves_their_contents() {
@@ -376,5 +423,57 @@ mod tests {
         move_tab(&mut tabs, 1, Some(9), key);
         move_tab(&mut tabs, 9, None, key);
         assert_eq!(tabs, expected);
+    }
+
+    #[test]
+    fn maps_release_geometry_to_the_other_side_by_side_pane() {
+        let viewport = Rectangle {
+            x: 100.0,
+            y: 50.0,
+            width: 300.0,
+            height: 24.0,
+        };
+        assert_eq!(
+            pane_drop_target(Some(PaneSide::Left), &viewport, Point::new(350.0, 80.0)),
+            None
+        );
+        assert_eq!(
+            pane_drop_target(Some(PaneSide::Left), &viewport, Point::new(350.0, 200.0)),
+            None
+        );
+        assert_eq!(
+            pane_drop_target(Some(PaneSide::Left), &viewport, Point::new(406.0, 90.0)),
+            Some(PaneSide::Right)
+        );
+        assert_eq!(
+            pane_drop_target(Some(PaneSide::Left), &viewport, Point::new(706.0, 90.0)),
+            Some(PaneSide::Right)
+        );
+        assert_eq!(
+            pane_drop_target(Some(PaneSide::Left), &viewport, Point::new(707.0, 90.0)),
+            None
+        );
+        let right = Rectangle {
+            x: 406.0,
+            y: 50.0,
+            width: 300.0,
+            height: 24.0,
+        };
+        assert_eq!(
+            pane_drop_target(Some(PaneSide::Right), &right, Point::new(100.0, 90.0)),
+            Some(PaneSide::Left)
+        );
+        assert_eq!(
+            pane_drop_target(Some(PaneSide::Right), &right, Point::new(400.0, 90.0)),
+            Some(PaneSide::Left)
+        );
+        assert_eq!(
+            pane_drop_target(Some(PaneSide::Right), &right, Point::new(450.0, 90.0)),
+            None
+        );
+        assert_eq!(
+            pane_drop_target(None, &viewport, Point::new(450.0, 90.0)),
+            None
+        );
     }
 }

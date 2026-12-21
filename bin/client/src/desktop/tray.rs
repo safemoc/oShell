@@ -75,7 +75,7 @@ impl ksni::Tray for Tray {
             .map(|entry| match *entry {
                 None => ksni::MenuItem::Separator,
                 Some((label, action)) => ksni::menu::StandardItem {
-                    label: label.into(),
+                    label: crate::i18n::localize(label),
                     activate: Box::new(move |tray: &mut Self| {
                         let _ = tray.events.unbounded_send(action);
                     }),
@@ -132,7 +132,7 @@ pub(super) fn start(tray: &mut Option<tray_icon::TrayIcon>) -> iced::Task<Messag
     let mut actions = Vec::new();
     for &entry in MENU {
         if let Some((label, action)) = entry {
-            let item = MenuItem::new(label, true, None);
+            let item = MenuItem::new(crate::i18n::localize(label), true, None);
             if menu.append(&item).is_ok() {
                 actions.push((item.id().clone(), action));
             }

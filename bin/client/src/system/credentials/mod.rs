@@ -4,6 +4,8 @@ use std::fmt;
 use zeroize::Zeroizing;
 
 const SERVICE: &str = super::PROFILE.ssh_service;
+const SYNC_SERVICE: &str = super::PROFILE.sync_service;
+const SYNC_PHRASE_ID: &str = "auto-sync-phrase";
 
 #[derive(Clone, Default)]
 pub(crate) struct Secret(Zeroizing<String>);
@@ -54,6 +56,25 @@ pub(crate) fn save(id: &str, password: &Secret) -> keyring::Result<()> {
 
 pub(crate) fn remove(id: &str) -> keyring::Result<()> {
     match keyring::Entry::new(SERVICE, id)?.delete_credential() {
+        Err(keyring::Error::NoEntry) => Ok(()),
+        result => result,
+    }
+}
+
+pub(crate) fn save_sync_phrase(phrase: &Secret) -> keyring::Result<()> {
+    keyring::Entry::new(SYNC_SERVICE, SYNC_PHRASE_ID)?.set_password(phrase.expose())
+}
+
+pub(crate) fn sync_phrase() -> keyring::Result<Option<Secret>> {
+    match keyring::Entry::new(SYNC_SERVICE, SYNC_PHRASE_ID)?.get_password() {
+        Ok(password) => Ok(Some(Secret::new(password))),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn remove_sync_phrase() -> keyring::Result<()> {
+    match keyring::Entry::new(SYNC_SERVICE, SYNC_PHRASE_ID)?.delete_credential() {
         Err(keyring::Error::NoEntry) => Ok(()),
         result => result,
     }
