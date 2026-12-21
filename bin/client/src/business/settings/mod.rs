@@ -591,7 +591,10 @@ impl Settings {
                 caption(
                     "首次 SSH 连接需核对主机指纹。已保存的 SSH 密码和 AI API Key 使用操作系统凭据库。"
                 ),
-                ui_text(format!("当前多行粘贴规则：{}", crate::i18n::localize(paste.title()))),
+                ui_text(format!(
+                    "当前多行粘贴规则：{}",
+                    crate::i18n::localize(paste.title())
+                )),
                 action("调整多行粘贴", Message::Open("多行粘贴")),
                 action("查看加密备份设置", Message::Section(Section::Sync)),
             ],
@@ -784,7 +787,9 @@ fn matched_entries(query: &str) -> impl Iterator<Item = (&'static str, &'static 
             .copied()
             .filter(move |entry| {
                 crate::i18n::search_terms(group).contains(query)
-                    || crate::i18n::search_terms(entry).to_lowercase().contains(query)
+                    || crate::i18n::search_terms(entry)
+                        .to_lowercase()
+                        .contains(query)
             })
             .map(move |entry| (group, entry))
     })

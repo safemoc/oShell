@@ -486,7 +486,13 @@ fn replace_preferences_inner(
     Ok(())
 }
 
-pub(crate) fn saved_preferences() -> (Appearance, Typography, MultilinePaste, CloseBehavior, GpuMode) {
+pub(crate) fn saved_preferences() -> (
+    Appearance,
+    Typography,
+    MultilinePaste,
+    CloseBehavior,
+    GpuMode,
+) {
     let config = config_path()
         .and_then(|path| read_or_create(&path).ok())
         .unwrap_or_default();

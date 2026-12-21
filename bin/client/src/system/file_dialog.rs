@@ -29,7 +29,13 @@ fn choose(
     #[cfg(target_os = "linux")]
     let mut command = {
         let mut cmd = std::process::Command::new("zenity");
-        cmd.args(["--file-selection", "--title", title, "--file-filter", filter]);
+        cmd.args([
+            "--file-selection",
+            "--title",
+            title,
+            "--file-filter",
+            filter,
+        ]);
         if save {
             cmd.args(["--save", "--confirm-overwrite", "--filename", default_name]);
         }

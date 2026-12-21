@@ -91,13 +91,16 @@ impl Search {
         if !self.open {
             return None;
         }
-        let input = text_input(&crate::i18n::localize("搜索主机、笔记、命令和设置"), &self.query)
-            .id(INPUT_ID)
-            .on_input(Message::Query)
-            .on_submit(Message::Submit)
-            .padding([10, 12])
-            .size(14)
-            .font(config::typography().font());
+        let input = text_input(
+            &crate::i18n::localize("搜索主机、笔记、命令和设置"),
+            &self.query,
+        )
+        .id(INPUT_ID)
+        .on_input(Message::Query)
+        .on_submit(Message::Submit)
+        .padding([10, 12])
+        .size(14)
+        .font(config::typography().font());
         let mut results = column![].spacing(4);
         let matches = self.matches(items);
         if matches.is_empty() {
@@ -115,11 +118,7 @@ impl Search {
             } else {
                 item.detail.clone()
             };
-            let label = row![
-                style::caption(item.section),
-                style::raw_text(title),
-            ]
-            .spacing(8);
+            let label = row![style::caption(item.section), style::raw_text(title),].spacing(8);
             let body = column![label, style::raw_caption(detail)].spacing(2);
             results = results.push(
                 button(body)

@@ -79,6 +79,76 @@ impl SplitLayout {
 
 const SSH_INPUT_ID: &str = "ssh-auth-prompt";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PaneSide {
+    Left,
+    Right,
+}
+
+struct Pane {
+    tabs: Vec<u64>,
+    active: u64,
+}
+
+struct SplitPanes {
+    left: Pane,
+    right: Pane,
+}
+
+impl SplitPanes {
+    fn pane(&self, side: PaneSide) -> &Pane {
+        match side {
+            PaneSide::Left => &self.left,
+            PaneSide::Right => &self.right,
+        }
+    }
+
+    fn pane_mut(&mut self, side: PaneSide) -> &mut Pane {
+        match side {
+            PaneSide::Left => &mut self.left,
+            PaneSide::Right => &mut self.right,
+        }
+    }
+
+    fn side_of(&self, id: u64) -> Option<PaneSide> {
+        if self.left.tabs.contains(&id) {
+            Some(PaneSide::Left)
+        } else if self.right.tabs.contains(&id) {
+            Some(PaneSide::Right)
+        } else {
+            None
+        }
+    }
+
+    /// Moves an existing tab to the other pane. Returns whether the source pane
+    /// became empty, in which case the caller collapses the split layout.
+    fn move_to_pane(&mut self, id: u64, target: PaneSide) -> Option<bool> {
+        let source = self.side_of(id)?;
+        if source == target {
+            return None;
+        }
+        let empty = {
+            let pane = self.pane_mut(source);
+            let index = pane.tabs.iter().position(|tab| *tab == id)?;
+            pane.tabs.remove(index);
+            if pane.active == id {
+                let next = pane
+                    .tabs
+                    .get(index)
+                    .or_else(|| index.checked_sub(1).and_then(|index| pane.tabs.get(index)));
+                if let Some(next) = next {
+                    pane.active = *next;
+                }
+            }
+            pane.tabs.is_empty()
+        };
+        let pane = self.pane_mut(target);
+        pane.tabs.push(id);
+        pane.active = id;
+        Some(empty)
+    }
+}
+
 struct SessionPrompt {
     session: u64,
     host: String,
@@ -88,6 +158,7 @@ struct SessionPrompt {
 pub(crate) struct Terminals {
     sessions: Vec<Session>,
     layout: SplitLayout,
+    split_panes: Option<SplitPanes>,
     highlights: std::sync::Arc<super::terminal_highlights::Plan>,
     next_id: u64,
     last_selected: Option<u64>,
@@ -118,11 +189,16 @@ struct Session {
 pub(crate) enum Message {
     OpenWorkspace,
     Open,
+    OpenInPane(PaneSide),
     Select(u64),
     Split(SplitLayout),
     MoveTab {
         id: u64,
         before: Option<u64>,
+    },
+    MoveTabToPane {
+        id: u64,
+        side: PaneSide,
     },
     Close(u64),
     TerminalEvent(Event),
@@ -165,6 +241,7 @@ impl Terminals {
         Self {
             sessions: Vec::new(),
             layout: SplitLayout::default(),
+            split_panes: None,
             highlights: std::sync::Arc::new(
                 super::terminal_highlights::Plan::compile(&config::terminal_highlights())
                     .unwrap_or_default(),
@@ -288,7 +365,7 @@ impl Terminals {
     ) -> (Navigation, Task<Message>) {
         let path_scan = if matches!(
             message,
-            Message::Open | Message::OpenWorkspace | Message::Split(_)
+            Message::Open | Message::OpenWorkspace | Message::OpenInPane(_) | Message::Split(_)
         ) && !std::mem::replace(&mut self.path_scan_started, true)
         {
             Task::perform(
@@ -311,6 +388,8 @@ impl Terminals {
                 Message::Select(_)
                     | Message::Open
                     | Message::OpenWorkspace
+                    | Message::OpenInPane(_)
+                    | Message::MoveTabToPane { .. }
                     | Message::Close(_)
                     | Message::Split(_)
             )
@@ -326,6 +405,8 @@ impl Terminals {
                 Message::Select(_)
                     | Message::Open
                     | Message::OpenWorkspace
+                    | Message::OpenInPane(_)
+                    | Message::MoveTabToPane { .. }
                     | Message::Close(_)
                     | Message::Split(_)
             )
@@ -339,6 +420,10 @@ impl Terminals {
             )
         {
             return (Navigation::Stay, Task::none());
+        }
+        if let Some(active) = active {
+            self.last_selected = Some(active);
+            self.set_pane_active(active);
         }
         let mut completion_refresh = Task::none();
         let navigation = match message {
@@ -518,7 +603,11 @@ impl Terminals {
                     self.open_local(light)
                 }
             }
-            Message::Select(id) => Navigation::Select(id),
+            Message::OpenInPane(side) => self.open_local_in(light, Some(side)),
+            Message::Select(id) => {
+                self.set_pane_active(id);
+                Navigation::Select(id)
+            }
             Message::Split(layout) => {
                 let Some(id) = active else {
                     return (Navigation::Stay, path_scan);
@@ -526,8 +615,35 @@ impl Terminals {
                 if self.ssh_prompt.is_some() {
                     return (Navigation::Stay, path_scan);
                 }
+                if layout == SplitLayout::SideBySide {
+                    if self.split_panes.is_some() {
+                        self.set_pane_active(id);
+                        return (Navigation::Select(id), path_scan);
+                    }
+                    let left_tabs: Vec<u64> = self
+                        .sessions
+                        .iter()
+                        .map(|session| session.terminal.id)
+                        .collect();
+                    let Some(copy) = self.duplicate_session(id, light, hosts) else {
+                        return (Navigation::Stay, path_scan);
+                    };
+                    self.layout = SplitLayout::SideBySide;
+                    self.split_panes = Some(SplitPanes {
+                        left: Pane {
+                            tabs: left_tabs,
+                            active: id,
+                        },
+                        right: Pane {
+                            tabs: vec![copy],
+                            active: copy,
+                        },
+                    });
+                    return (Navigation::Select(id), path_scan);
+                }
+                self.split_panes = None;
                 while self.sessions.len() < layout.minimum() {
-                    if !matches!(self.open_local(light), Navigation::Select(_)) {
+                    if !matches!(self.open_local_in(light, None), Navigation::Select(_)) {
                         break;
                     }
                 }
@@ -536,11 +652,39 @@ impl Terminals {
             }
             Message::MoveTab { id, before } => {
                 let before_target = self.monitor_target(active);
-                tab_strip::move_tab(&mut self.sessions, id, before, |s| s.terminal.id);
+                if let Some(panes) = &mut self.split_panes {
+                    if let Some(side) = panes.side_of(id) {
+                        let pane = panes.pane_mut(side);
+                        tab_strip::move_tab(&mut pane.tabs, id, before, |id| *id);
+                    }
+                } else {
+                    tab_strip::move_tab(&mut self.sessions, id, before, |s| s.terminal.id);
+                }
                 if before_target != self.monitor_target(active) {
                     return (Navigation::Stay, self.refresh_monitor(active));
                 }
                 Navigation::Stay
+            }
+            Message::MoveTabToPane { id, side } => {
+                let before_target = self.monitor_target(active);
+                let Some(empty) = self
+                    .split_panes
+                    .as_mut()
+                    .and_then(|panes| panes.move_to_pane(id, side))
+                else {
+                    return (Navigation::Stay, Task::none());
+                };
+                if empty {
+                    self.split_panes = None;
+                    self.layout = SplitLayout::Single;
+                }
+                let after_target = self.monitor_target(Some(id));
+                let task = if before_target != after_target {
+                    self.refresh_monitor(Some(id))
+                } else {
+                    Task::none()
+                };
+                return (Navigation::Select(id), task);
             }
             Message::Close(id) => {
                 let next = self.close_terminal(id, true, active, hosts);
@@ -786,26 +930,111 @@ impl Terminals {
         (navigation, Task::batch([path_scan, completion_refresh]))
     }
 
+    fn set_pane_active(&mut self, id: u64) {
+        if let Some(panes) = &mut self.split_panes
+            && let Some(side) = panes.side_of(id)
+        {
+            panes.pane_mut(side).active = id;
+        }
+    }
+
+    fn focused_pane_side(&self) -> Option<PaneSide> {
+        let panes = self.split_panes.as_ref()?;
+        Some(
+            self.last_selected
+                .and_then(|id| panes.side_of(id))
+                .unwrap_or(PaneSide::Left),
+        )
+    }
+
+    fn insert_into_pane(&mut self, side: PaneSide, id: u64) {
+        if let Some(panes) = &mut self.split_panes {
+            let pane = panes.pane_mut(side);
+            pane.tabs.push(id);
+            pane.active = id;
+        }
+    }
+
     fn open_local(&mut self, light: bool) -> Navigation {
-        use crate::system::logging::{self, Event};
-        let result = open_local(self.next_id);
-        logging::record(if result.is_ok() {
-            Event::LocalTerminalOpened
-        } else {
-            Event::LocalTerminalFailed
-        });
-        match result {
-            Ok((terminal, hook)) => {
-                let title = format!("本地 {}", self.next_id);
-                let id = self.add_terminal(terminal, title, None, light);
-                if let Some(session) = self.sessions.last_mut() {
-                    session.prompt_hook = hook;
+        self.open_local_in(light, None)
+    }
+
+    fn open_local_in(&mut self, light: bool, side: Option<PaneSide>) -> Navigation {
+        let side = side.or_else(|| self.focused_pane_side());
+        match self.open_local_session(light) {
+            Ok(id) => {
+                if let Some(side) = side {
+                    self.insert_into_pane(side, id);
                 }
                 Navigation::Select(id)
             }
             Err(error) => {
                 self.terminal_error = Some(format!("无法打开本地终端。{error}"));
                 Navigation::Stay
+            }
+        }
+    }
+
+    fn open_local_session(&mut self, light: bool) -> Result<u64, String> {
+        use crate::system::logging::{self, Event};
+        let requested = self.next_id;
+        let result = open_local(requested);
+        logging::record(if result.is_ok() {
+            Event::LocalTerminalOpened
+        } else {
+            Event::LocalTerminalFailed
+        });
+        let (terminal, hook) = result.map_err(|error| error.to_string())?;
+        let title = format!("本地 {requested}");
+        let id = self.add_terminal(terminal, title, None, light);
+        if let Some(session) = self.sessions.last_mut() {
+            session.prompt_hook = hook;
+        }
+        Ok(id)
+    }
+
+    fn duplicate_session(&mut self, id: u64, light: bool, hosts: &mut Library) -> Option<u64> {
+        let host = self
+            .sessions
+            .iter()
+            .find(|session| session.terminal.id == id)?
+            .ssh
+            .as_ref()
+            .map(|(request, _)| request.saved_host());
+        let Some(host) = host else {
+            return match self.open_local_session(light) {
+                Ok(id) => Some(id),
+                Err(error) => {
+                    self.terminal_error = Some(format!("无法打开本地终端。{error}"));
+                    None
+                }
+            };
+        };
+        let Some(mut request) = hosts.mcp_connect(host) else {
+            self.terminal_error =
+                Some("无法复制当前 SSH 标签：主机不存在或连接信息不完整。".into());
+            return None;
+        };
+        let credential = std::mem::take(&mut request.credential);
+        match SshSession::open(self.next_id, &request.endpoint, &request.hops, credential) {
+            Ok((terminal, ssh)) => {
+                let hook = ssh
+                    .prompt_marker()
+                    .map(|marker| crate::system::terminal::remote_prompt(marker.to_owned()));
+                let id =
+                    self.add_terminal(terminal, request.title.clone(), Some((request, ssh)), light);
+                if let Some(hook) = hook
+                    && let Some(session) = self.sessions.last_mut()
+                {
+                    session.prompt_hook = Some(hook);
+                }
+                Some(id)
+            }
+            Err(error) => {
+                let error = format!("无法启动系统 OpenSSH。{error}");
+                hosts.record(&request, ConnectionResult::Failed(error.clone()));
+                self.terminal_error = Some(error);
+                None
             }
         }
     }
@@ -870,6 +1099,9 @@ impl Terminals {
                 {
                     session.prompt_hook = Some(hook);
                 }
+                if let Some(side) = self.focused_pane_side() {
+                    self.insert_into_pane(side, id);
+                }
                 Navigation::Select(id)
             }
             Err(error) => {
@@ -886,8 +1118,10 @@ impl Terminals {
             .sessions
             .iter()
             .find(|session| session.terminal.id == id)?;
+        let widget = session.terminal.widget_id().clone();
         self.last_selected = Some(id);
-        Some(TerminalView::focus(session.terminal.widget_id().clone()))
+        self.set_pane_active(id);
+        Some(TerminalView::focus(widget))
     }
 
     fn check_connections(&mut self, hosts: &mut Library) -> Task<Message> {
@@ -966,6 +1200,25 @@ impl Terminals {
         {
             self.ssh_prompt = None;
         }
+        let pane_close = self.split_panes.as_ref().and_then(|panes| {
+            let side = panes.side_of(id)?;
+            let pane = panes.pane(side);
+            let index = pane.tabs.iter().position(|tab| *tab == id)?;
+            if pane.tabs.len() == 1 {
+                let other = match side {
+                    PaneSide::Left => &panes.right,
+                    PaneSide::Right => &panes.left,
+                };
+                Some((side, true, Some(other.active)))
+            } else {
+                let neighbor = if index + 1 < pane.tabs.len() {
+                    pane.tabs[index + 1]
+                } else {
+                    pane.tabs[index - 1]
+                };
+                Some((side, false, Some(neighbor)))
+            }
+        });
         let Session {
             terminal, mut ssh, ..
         } = self.sessions.remove(index);
@@ -983,6 +1236,34 @@ impl Terminals {
             hosts.record(request, result);
         }
         drop(terminal);
+        if let Some((side, empty, neighbor)) = pane_close {
+            if let Some(panes) = &mut self.split_panes {
+                let pane = panes.pane_mut(side);
+                pane.tabs.retain(|tab| *tab != id);
+                if !empty
+                    && pane.active == id
+                    && let Some(neighbor) = neighbor
+                {
+                    pane.active = neighbor;
+                }
+            }
+            if empty {
+                self.split_panes = None;
+                self.layout = SplitLayout::Single;
+            }
+            if active == Some(id) {
+                if return_to_hosts {
+                    return Navigation::Hosts;
+                }
+                if let Some(neighbor) = neighbor {
+                    return Navigation::Select(neighbor);
+                }
+            }
+            if self.sessions.is_empty() && active == Some(id) {
+                return Navigation::Hosts;
+            }
+            return Navigation::Stay;
+        }
         if active == Some(id) {
             let neighbor = self.sessions.get(index).or_else(|| self.sessions.last());
             if !return_to_hosts && let Some(neighbor) = neighbor {
@@ -1128,6 +1409,11 @@ impl Terminals {
     }
 
     fn visible_ids(&self, id: u64) -> Vec<u64> {
+        if self.layout == SplitLayout::SideBySide
+            && let Some(panes) = &self.split_panes
+        {
+            return vec![panes.left.active, panes.right.active];
+        }
         self.layout
             .visible(self.sessions.iter().map(|session| session.terminal.id), id)
     }
@@ -1136,6 +1422,8 @@ impl Terminals {
         let id = active?;
         if self.layout == SplitLayout::Single {
             Some(id)
+        } else if let Some(panes) = &self.split_panes {
+            panes.left.tabs.first().copied()
         } else {
             self.sessions.first().map(|session| session.terminal.id)
         }
@@ -1150,26 +1438,39 @@ impl Terminals {
         self.sessions
             .iter()
             .find(|session| session.terminal.id == id)?;
-        let visible = self.visible_ids(id);
-        let panes = visible.iter().filter_map(|pane| {
-            let session = self.sessions.iter().find(|s| s.terminal.id == *pane)?;
-            Some((
-                *pane,
-                self.render_pane(session, id == *pane, visible.len() > 1, commands, shortcuts),
-            ))
-        });
-        let panes: Element<'_, Message> = if self.layout == SplitLayout::Stacked {
-            iced::widget::keyed_column(panes)
-                .spacing(6)
-                .height(Fill)
-                .width(Fill)
-                .into()
+        let panes: Element<'_, Message> = if self.layout == SplitLayout::SideBySide
+            && let Some(split) = &self.split_panes
+        {
+            row![
+                self.pane_view(&split.left, PaneSide::Left, id, commands, shortcuts),
+                self.pane_view(&split.right, PaneSide::Right, id, commands, shortcuts),
+            ]
+            .spacing(6)
+            .height(Fill)
+            .width(Fill)
+            .into()
         } else {
-            row(panes.map(|(_, pane)| pane))
-                .spacing(6)
-                .height(Fill)
-                .width(Fill)
-                .into()
+            let visible = self.visible_ids(id);
+            let panes = visible.iter().filter_map(|pane| {
+                let session = self.sessions.iter().find(|s| s.terminal.id == *pane)?;
+                Some((
+                    *pane,
+                    self.render_pane(session, id == *pane, visible.len() > 1, commands, shortcuts),
+                ))
+            });
+            if self.layout == SplitLayout::Stacked {
+                iced::widget::keyed_column(panes)
+                    .spacing(6)
+                    .height(Fill)
+                    .width(Fill)
+                    .into()
+            } else {
+                row(panes.map(|(_, pane)| pane))
+                    .spacing(6)
+                    .height(Fill)
+                    .width(Fill)
+                    .into()
+            }
         };
         let progress = self
             .monitor_visibility
@@ -1195,12 +1496,17 @@ impl Terminals {
                 .height(Fill);
             workspace = workspace.spacing(8.0 * progress).push(drawer);
         }
+        let tabs: Element<'_, Message> = if self.layout == SplitLayout::SideBySide {
+            Space::new().width(Fill).into()
+        } else {
+            self.tabs(id)
+        };
         Some(
             column![]
                 .push(
                     container(
                         row![
-                            self.tabs(id),
+                            tabs,
                             self.split_controls(),
                             terminal_icon_button(
                                 Icon::ArrowDownToLine,
@@ -1264,6 +1570,82 @@ impl Terminals {
                 .into(),
             style::TERMINAL_CANVAS,
         )
+    }
+
+    fn pane_view<'a>(
+        &'a self,
+        pane: &'a Pane,
+        side: PaneSide,
+        focused_id: u64,
+        commands: &Commands,
+        shortcuts: iced_term::TerminalShortcuts,
+    ) -> Element<'a, Message> {
+        let Some(session) = self
+            .sessions
+            .iter()
+            .find(|session| session.terminal.id == pane.active)
+        else {
+            return Space::new().width(Fill).height(Fill).into();
+        };
+        column![
+            self.pane_tabs(side, pane),
+            self.render_pane(
+                session,
+                pane.active == focused_id,
+                false,
+                commands,
+                shortcuts,
+            ),
+        ]
+        .spacing(6)
+        .height(Fill)
+        .width(Fill)
+        .into()
+    }
+
+    fn pane_tabs(&self, side: PaneSide, pane: &Pane) -> Element<'_, Message> {
+        let active = pane.active;
+        let items = pane.tabs.iter().fold(row![].spacing(6), |tabs, id| {
+            let Some(session) = self
+                .sessions
+                .iter()
+                .find(|session| session.terminal.id == *id)
+            else {
+                return tabs;
+            };
+            let style = if *id == active { selected } else { quiet };
+            let mut label = session.title.chars().take(24).collect::<String>();
+            if session.title.chars().count() > 24 {
+                label.push('…');
+            }
+            tabs.push(
+                row![
+                    button(ui_text(label))
+                        .style(style)
+                        .on_press(Message::Select(*id)),
+                    button(ui_text("×"))
+                        .style(button::text)
+                        .padding([4, 6])
+                        .on_press(Message::Close(*id)),
+                ]
+                .align_y(iced::Center),
+            )
+        });
+        scrollable(tab_strip::view_in_pane(
+            items.push(terminal_icon_button(
+                Icon::Plus,
+                "新建终端",
+                Message::OpenInPane(side),
+                false,
+            )),
+            pane.tabs.clone(),
+            side,
+        ))
+        .direction(scrollable::Direction::Horizontal(
+            scrollable::Scrollbar::new().width(3).scroller_width(3),
+        ))
+        .width(Fill)
+        .into()
     }
 
     fn split_controls(&self) -> Element<'static, Message> {
@@ -1531,6 +1913,40 @@ fn split_layout_keeps_first_tab_visible_and_never_duplicates_active() {
     assert_eq!(SplitLayout::Stacked.visible(ordered(), 6), [1, 6]);
     assert_eq!(SplitLayout::Columns.visible(ordered(), 3), [1, 2, 3, 4]);
     assert_eq!(SplitLayout::Columns.visible(ordered(), 5), [1, 2, 3, 5]);
+}
+
+#[cfg(test)]
+#[test]
+fn moving_tabs_between_panes_updates_active_and_reports_last_tab() {
+    let mut panes = SplitPanes {
+        left: Pane {
+            tabs: vec![1, 2, 3],
+            active: 2,
+        },
+        right: Pane {
+            tabs: vec![4, 5],
+            active: 4,
+        },
+    };
+    assert_eq!(panes.move_to_pane(3, PaneSide::Right), Some(false));
+    assert_eq!(panes.left.tabs, [1, 2]);
+    assert_eq!(panes.left.active, 2);
+    assert_eq!(panes.right.tabs, [4, 5, 3]);
+    assert_eq!(panes.right.active, 3);
+
+    assert_eq!(panes.move_to_pane(2, PaneSide::Right), Some(false));
+    assert_eq!(panes.left.tabs, [1]);
+    assert_eq!(panes.left.active, 1);
+    assert_eq!(panes.right.tabs, [4, 5, 3, 2]);
+    assert_eq!(panes.right.active, 2);
+
+    assert_eq!(panes.move_to_pane(1, PaneSide::Right), Some(true));
+    assert!(panes.left.tabs.is_empty());
+    assert_eq!(panes.right.tabs, [4, 5, 3, 2, 1]);
+    assert_eq!(panes.right.active, 1);
+
+    assert_eq!(panes.move_to_pane(4, PaneSide::Right), None);
+    assert_eq!(panes.move_to_pane(99, PaneSide::Left), None);
 }
 
 #[cfg(all(test, unix))]

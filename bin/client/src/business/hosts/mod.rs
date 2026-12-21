@@ -1354,9 +1354,11 @@ impl Library {
                     let mut draft = Draft::edit(&host);
                     draft.id = None;
                     draft.name = crate::i18n::localize(&format!("{} 副本", host.name));
-                    draft.library_credential_id = None;
                     draft.credential_name = None;
-                    draft.password = Secret::default();
+                    draft.copy_credential_id = host
+                        .credential_id
+                        .clone()
+                        .filter(|_| host.library_credential_id.is_none());
                     draft.clear_password = false;
                     self.cancel_new_host_animation();
                     self.dialog = Some(Dialog::Host(Box::new(Editor {
@@ -1999,6 +2001,12 @@ impl Library {
         let reuse = supplied.is_none() && (!editor.draft.clear_password || library_id.is_some());
         let editor_hops = editor.draft.jump_ids.clone();
         let draft_key = editor.draft.private_key.clone();
+        let copied_credential =
+            if library_id.is_none() && supplied.is_none() && !editor.draft.clear_password {
+                editor.draft.copy_credential_id.clone()
+            } else {
+                None
+            };
         let library_secret = self.library_secret(library_id);
         let matching = id.and_then(|id| self.host(id)).filter(|host| {
             host.endpoint == endpoint
@@ -2015,6 +2023,7 @@ impl Library {
         } else {
             library_secret
                 .or(saved_credential)
+                .or(copied_credential)
                 .map_or(Source::Prompt, Source::Saved)
         };
         let tested = endpoint.clone();
@@ -2443,14 +2452,21 @@ fn commit_host_to(
         && !draft.password.expose().is_empty())
     .then(|| save_keyring_secret(&draft.password))
     .transpose()?;
+    let copied_secret = (draft.library_credential_id.is_none()
+        && draft.password.expose().is_empty()
+        && !draft.clear_password
+        && matches!(endpoint.auth, Auth::Password | Auth::IdentityFile))
+    .then(|| draft.copy_credential_id.clone())
+    .flatten();
+    let credential = secret_id.as_deref().or(copied_secret.as_deref());
     let mut update = draft.storage_update();
     update.new_library_credential = library_name.map(|name| CredentialRecord {
         name,
         username: &endpoint.user,
         key_path: (endpoint.auth == Auth::IdentityFile).then_some(endpoint.key_path.as_str()),
-        secret_id: secret_id.as_deref(),
+        secret_id: credential,
     });
-    match store.save(update, &endpoint, status, secret_id.as_deref()) {
+    match store.save(update, &endpoint, status, credential) {
         Ok(removed) => {
             if let Some(pending) = pending {
                 pending.retain();
@@ -2587,6 +2603,7 @@ impl Editor {
             Event::EditPassword(password) => {
                 if !password.expose().is_empty() {
                     self.draft.clear_password = false;
+                    self.draft.copy_credential_id = None;
                 }
                 self.draft.password = password;
                 self.result = None;
@@ -3089,6 +3106,42 @@ mod tests {
                 .as_deref(),
             Some("fake-reference"),
         );
+        Ok(())
+    }
+
+    #[test]
+    fn duplicated_host_keeps_its_direct_credential_reference() -> rusqlite::Result<()> {
+        let mut store = Store::in_memory()?;
+        let mut draft = Draft::new(Group::ungrouped(), None);
+        draft.name = "Original".into();
+        draft.address = "example.invalid".into();
+        draft.user = "ops".into();
+        store.save(
+            draft.storage_update(),
+            &draft.endpoint().unwrap(),
+            None,
+            Some("fake-reference"),
+        )?;
+        let id = store.read()?.hosts[0].id;
+        let mut library = Library::with_store(Ok(store));
+        library.update(Message(Event::DuplicateHost(id)));
+        let Some(Dialog::Host(editor)) = &library.dialog else {
+            panic!("missing duplicated host editor");
+        };
+        assert_eq!(
+            editor.draft.copy_credential_id.as_deref(),
+            Some("fake-reference")
+        );
+        assert!(editor.draft.credential_name.is_none());
+        assert!(editor.draft.password.expose().is_empty());
+        let copied = editor.draft.clone();
+        let mut store = library.store.take().unwrap();
+        commit_host_to(&mut store, copied.clone(), copied.endpoint().unwrap(), None).unwrap();
+        let inventory = store.read()?;
+        assert_eq!(inventory.hosts.len(), 2);
+        let duplicate = inventory.hosts.iter().find(|host| host.id != id).unwrap();
+        assert_eq!(duplicate.credential_id.as_deref(), Some("fake-reference"));
+        assert!(duplicate.library_credential_id.is_none());
         Ok(())
     }
 

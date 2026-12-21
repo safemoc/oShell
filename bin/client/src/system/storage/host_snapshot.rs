@@ -183,7 +183,9 @@ impl Backup {
             "hosts": hosts.values().cloned().collect::<Vec<_>>(),
         });
         let merged: Self = serde_json::from_value(value).map_err(|_| "无法生成自动同步快照。")?;
-        merged.validate().map_err(|_| "自动同步快照校验失败。".to_owned())?;
+        merged
+            .validate()
+            .map_err(|_| "自动同步快照校验失败。".to_owned())?;
         Ok(merged)
     }
 
@@ -637,9 +639,7 @@ fn merge_entries(
             (Some(_), None, None) => continue,
             (None, Some(left), Some(right)) => {
                 if left != right {
-                    return Err(format!(
-                        "自动同步发现{label}冲突，请先手动同步。"
-                    ));
+                    return Err(format!("自动同步发现{label}冲突，请先手动同步。"));
                 }
                 left
             }
@@ -674,10 +674,7 @@ fn canonicalize_metadata(value: &mut serde_json::Value) -> Result<()> {
             .get_mut("tags")
             .and_then(serde_json::Value::as_array_mut)
         {
-            tags.sort_by(|left, right| {
-                left.as_str()
-                    .cmp(&right.as_str())
-            });
+            tags.sort_by(|left, right| left.as_str().cmp(&right.as_str()));
         }
     }
     hosts.sort_by(|left, right| {
@@ -972,7 +969,10 @@ mod tests {
                 .contains("冲突")
         );
         assert_eq!(
-            Backup::merge_metadata(None, &left, &left).unwrap().hosts.len(),
+            Backup::merge_metadata(None, &left, &left)
+                .unwrap()
+                .hosts
+                .len(),
             1
         );
     }

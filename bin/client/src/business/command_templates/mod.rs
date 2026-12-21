@@ -700,9 +700,9 @@ mod tests {
     #[test]
     fn category_search_and_empty_selection() {
         let mut state = Commands::default();
-        assert_eq!(state.visible().len(), 43);
+        assert_eq!(state.visible().len(), 68);
         apply(&mut state, Message::Filter(Filter::Category(0)));
-        assert_eq!(state.visible().len(), 5);
+        assert_eq!(state.visible().len(), 10);
         apply(&mut state, Message::Search("free".into()));
         assert_eq!(state.visible().len(), 2);
         apply(&mut state, Message::Search("no-such-command".into()));

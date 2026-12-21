@@ -228,7 +228,10 @@ impl Editor {
                     Rule::default()
                 };
                 if matches!(message, Duplicate) {
-                    rule.name = crate::i18n::localize(&format!("{} 副本", rule.name.chars().take(58).collect::<String>()));
+                    rule.name = crate::i18n::localize(&format!(
+                        "{} 副本",
+                        rule.name.chars().take(58).collect::<String>()
+                    ));
                     rule.preset = None;
                 }
                 self.filter.clear();
@@ -383,7 +386,11 @@ impl Editor {
                             } else {
                                 "自定义"
                             }),
-                            crate::i18n::localize(if rule.enabled { "已启用" } else { "停用" }),
+                            crate::i18n::localize(if rule.enabled {
+                                "已启用"
+                            } else {
+                                "停用"
+                            }),
                             crate::i18n::localize(&rule.kind.to_string()),
                         ))
                         .size(type_size(Type::Small)),

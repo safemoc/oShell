@@ -287,19 +287,19 @@ fn options(ai: &Assistant) -> Element<'_, Message> {
             None => "API Key 状态未知。",
         }
     };
-    let key = ui_input("粘贴 Anthropic API Key", ai.key_draft.expose())
+    let key = ui_input("粘贴 OpenAI API Key", ai.key_draft.expose())
         .secure(true)
         .size(style::type_size(style::Type::Body))
         .padding([5, 8])
         .on_input(|value| Message::EditKey(crate::system::credentials::Secret::new(value)));
-    let model = ui_input("Anthropic 模型 ID", &ai.model_draft)
+    let model = ui_input("OpenAI 模型 ID", &ai.model_draft)
         .size(style::type_size(style::Type::Body))
         .padding([5, 8])
         .on_input(Message::EditModel);
     let keys_available = !ai.key_busy && ai.pending.is_none();
     let mut controls = column![
         row![
-            heading("Anthropic 对话设置").width(Fill),
+            heading("OpenAI 对话设置").width(Fill),
             action_icon(Icon::Close, "关闭", Some(Message::Dismiss)),
         ]
         .align_y(Center),
@@ -343,7 +343,7 @@ fn prompts(mode: Mode) -> Element<'static, Message> {
     let (title, explanation, samples) = match mode {
         Mode::Agent => (
             "让 AI 帮你制定操作计划",
-            "发送后由 Anthropic 回复。这个对话不会查询主机库或执行命令。",
+            "发送后由 OpenAI 回复。这个对话不会查询主机库或执行命令。",
             [
                 ("规划服务器巡检", "帮我拟一份 Linux 服务器的日常巡检计划。"),
                 ("解释命令或报错", "帮我解释这条命令或报错。"),
@@ -361,7 +361,7 @@ fn prompts(mode: Mode) -> Element<'static, Message> {
         ),
         Mode::General => (
             "和 AI 聊一聊",
-            "试试从总结、解释或翻译开始。输入内容仅在你点发送后提交给 Anthropic。",
+            "试试从总结、解释或翻译开始。输入内容仅在你点发送后提交给 OpenAI。",
             [
                 ("总结一段内容", "将这段内容提炼成三个要点。"),
                 ("解释一个概念", "用简单的话解释这个概念。"),
@@ -476,7 +476,7 @@ fn composer(ai: &Assistant, compact: bool) -> Element<'_, Message> {
         .on_action(Message::Edit);
     column![
         rule::horizontal(1).style(divider),
-        caption("点击发送会把输入和当前对话的部分历史发送给 Anthropic。请勿发送密钥或密码。")
+        caption("点击发送会把输入和当前对话的部分历史发送给 OpenAI。请勿发送密钥或密码。")
             .size(style::type_size(style::Type::Small)),
         state,
         ai.request_notice

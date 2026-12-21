@@ -178,17 +178,14 @@ impl Hub {
         let job = self.pending.first()?;
         let description = match job.operation {
             Operation::Connect => crate::i18n::localize("连接此主机"),
-            Operation::Diagnostic(check) => crate::i18n::localize(&format!(
-                "执行只读命令：{}",
-                check.command()
-            )),
+            Operation::Diagnostic(check) => {
+                crate::i18n::localize(&format!("执行只读命令：{}", check.command()))
+            }
         };
         let target = review(job.host.id);
         let request = match &target {
             Some(target) => crate::i18n::localize(&format!("MCP 请求：{description} · {target}")),
-            None => crate::i18n::localize(&format!(
-                "MCP 请求：{description} · 主机已不可用"
-            )),
+            None => crate::i18n::localize(&format!("MCP 请求：{description} · 主机已不可用")),
         };
         Some(
             container(

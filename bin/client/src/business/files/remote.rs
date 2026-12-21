@@ -2,8 +2,8 @@ use super::{
     ACCENT, Element, Files, Fill, GOLD, HostChoice, Icon, Kind, LocalAction, MUTED, Message, Move,
     PANEL, Path, PathBuf, RED, ROWS, Space, Task, Wrapping, action_row, caption, compact_action,
     container, file_action_prompt, heading, host_picker, icon, modified, mouse_area,
-    navigation_row, pane_card, pane_heading, readable_size, rule, scrollable, style, surface,
-    raw_caption, raw_text, table_header, thin_rule, ui_input,
+    navigation_row, pane_card, pane_heading, raw_caption, raw_text, readable_size, rule,
+    scrollable, style, surface, table_header, thin_rule, ui_input,
 };
 use crate::system::ssh::Endpoint;
 use crate::system::transfer::sftp::{self, Directory, Entry as RemoteEntry, Target};
@@ -264,7 +264,10 @@ impl Files {
             let label = hosts
                 .iter()
                 .find(|h| Some(h.id) == self.remote)
-                .map_or_else(|| crate::i18n::localize("SSH 主机"), |host| host.name.clone());
+                .map_or_else(
+                    || crate::i18n::localize("SSH 主机"),
+                    |host| host.name.clone(),
+                );
             container(raw_caption(label).wrapping(Wrapping::None))
                 .padding([6, 8])
                 .width(Fill)
@@ -789,7 +792,9 @@ impl Pane {
             Ok((bytes, files, skipped)) => {
                 let mut notice = format!("{label}完成 · {files} 个文件 · {}", readable_size(bytes));
                 if skipped > 0 {
-                    notice.push_str(&crate::i18n::localize(&format!(" · 跳过 {skipped} 个同名或不支持条目")));
+                    notice.push_str(&crate::i18n::localize(&format!(
+                        " · 跳过 {skipped} 个同名或不支持条目"
+                    )));
                 }
                 self.notice = Some(notice);
                 true

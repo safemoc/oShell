@@ -462,7 +462,11 @@ impl Workspace {
                     Ok(items) => self.log = items,
                     Err(reason) => {
                         let previous = self.status.take().unwrap_or_default();
-                        self.err(format!("{} {}", crate::i18n::localize(&previous), crate::i18n::localize(&reason)));
+                        self.err(format!(
+                            "{} {}",
+                            crate::i18n::localize(&previous),
+                            crate::i18n::localize(&reason)
+                        ));
                     }
                 }
             }
@@ -760,7 +764,13 @@ mod desktop_flow {
         let _ = workspace.update(Message::Format);
         assert!(workspace.warning);
         assert_eq!(workspace.editor.text(), "   ");
-        assert!(workspace.status.as_deref().unwrap().contains("没有可格式化"));
+        assert!(
+            workspace
+                .status
+                .as_deref()
+                .unwrap()
+                .contains("没有可格式化")
+        );
     }
 
     #[test]

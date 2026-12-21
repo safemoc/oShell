@@ -419,7 +419,9 @@ fn sqlite_schema(conn: &rusqlite::Connection) -> Result<Schema, String> {
             .map_err(err)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(err)?;
-        schema.namespaces[0].tables.push(SchemaTable { name, columns });
+        schema.namespaces[0]
+            .tables
+            .push(SchemaTable { name, columns });
     }
     Ok(schema)
 }

@@ -117,7 +117,13 @@ mod tests {
         let path = directory.join("sync.db");
         {
             let mut store = Store::open(&path).unwrap();
-            assert_eq!(store.write(Slot::Full, 0, vec![123, 202, 234]).unwrap().revision, 1);
+            assert_eq!(
+                store
+                    .write(Slot::Full, 0, vec![123, 202, 234])
+                    .unwrap()
+                    .revision,
+                1
+            );
         }
         {
             let mut store = Store::open(&path).unwrap();

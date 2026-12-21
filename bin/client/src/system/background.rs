@@ -186,7 +186,10 @@ pub(crate) fn choose() -> Result<Option<PathBuf>, String> {
         cmd.args([
             "--file-selection",
             &format!("--title={}", crate::i18n::localize("选择背景图片")),
-            &format!("--file-filter={}", crate::i18n::localize("图片 | *.png *.PNG *.jpg *.JPG *.jpeg *.JPEG *.webp *.WEBP")),
+            &format!(
+                "--file-filter={}",
+                crate::i18n::localize("图片 | *.png *.PNG *.jpg *.JPG *.jpeg *.JPEG *.webp *.WEBP")
+            ),
             &format!("--file-filter={}", crate::i18n::localize("所有文件 | *")),
         ]);
         cmd

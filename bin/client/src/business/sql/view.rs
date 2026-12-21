@@ -1,6 +1,4 @@
-use super::{
-    Edit, ExportFormat, Field, Kind, Message, Profile, Workspace, age,
-};
+use super::{Edit, ExportFormat, Field, Kind, Message, Profile, Workspace, age};
 use crate::style::control::button;
 use crate::style::{
     self, FIELD, Icon, MUTED, PANEL, RED, SUCCESS, caption, heading, icon, primary, quiet,
@@ -30,7 +28,10 @@ pub(super) fn render(ws: &Workspace) -> View<'_> {
     let mut grouped: std::collections::BTreeMap<&str, Vec<&Profile>> =
         std::collections::BTreeMap::new();
     for profile in &ws.profiles {
-        grouped.entry(profile.group.as_str()).or_default().push(profile);
+        grouped
+            .entry(profile.group.as_str())
+            .or_default()
+            .push(profile);
     }
     let ungrouped = grouped.remove("").unwrap_or_default();
     for (group, profiles) in grouped {
@@ -363,8 +364,18 @@ fn result(ws: &Workspace) -> View<'_> {
         row![
             caption(caption_text).size(style::type_size(style::Type::Small)),
             Space::new().width(Fill),
-            action("导出 CSV", Message::Export(ExportFormat::Csv), ws.busy.is_none() && columns > 0, false),
-            action("导出 JSON", Message::Export(ExportFormat::Json), ws.busy.is_none() && columns > 0, false),
+            action(
+                "导出 CSV",
+                Message::Export(ExportFormat::Csv),
+                ws.busy.is_none() && columns > 0,
+                false
+            ),
+            action(
+                "导出 JSON",
+                Message::Export(ExportFormat::Json),
+                ws.busy.is_none() && columns > 0,
+                false
+            ),
         ]
         .spacing(6)
         .align_y(Center)
@@ -433,7 +444,12 @@ fn schema(ws: &Workspace) -> View<'_> {
             })
             .size(style::type_size(style::Type::Small))
             .width(Fill),
-            action("刷新结构", Message::LoadSchema, connected && ws.busy.is_none(), false),
+            action(
+                "刷新结构",
+                Message::LoadSchema,
+                connected && ws.busy.is_none(),
+                false
+            ),
         ]
         .spacing(6)
         .align_y(Center)
@@ -478,9 +494,7 @@ fn schema(ws: &Workspace) -> View<'_> {
             );
         }
     }
-    area = area.push(
-        scrollable(listing).height(Fill),
-    );
+    area = area.push(scrollable(listing).height(Fill));
     area.height(Fill).into()
 }
 

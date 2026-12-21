@@ -15,8 +15,8 @@ use crate::{
     config,
     style::{
         ACCENT, Icon, LARGE_PANEL, MUTED, PANEL, RED, SCRIM, TEXT, UiColor, caption, card, heading,
-        icon, input, primary, quiet, raw_text, secondary, section_heading, selected, surface, ui_input,
-        ui_pick_list, ui_text,
+        icon, input, primary, quiet, raw_text, secondary, section_heading, selected, surface,
+        ui_input, ui_pick_list, ui_text,
     },
     system::{credentials::Secret, ssh::Auth},
 };
@@ -416,7 +416,9 @@ impl Library {
                         && draft
                             .endpoint()
                             .is_ok_and(|endpoint| endpoint == host.endpoint)
-                });
+                }) || (draft.id.is_none()
+                    && draft.library_credential_id.is_none()
+                    && draft.copy_credential_id.is_some());
                 let placeholder = if saved && !draft.clear_password {
                     if key {
                         "留空保留已保存口令"

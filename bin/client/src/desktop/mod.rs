@@ -831,13 +831,11 @@ impl Desktop {
             );
         }
         if self.settings.auto_sync_enabled() {
-            subscriptions.push(
-                iced::time::every(Duration::from_secs(300)).map(|_| {
-                    Message::Settings(settings::Message::Sync(
-                        crate::business::sync::Message::AutoTick,
-                    ))
-                }),
-            );
+            subscriptions.push(iced::time::every(Duration::from_secs(300)).map(|_| {
+                Message::Settings(settings::Message::Sync(
+                    crate::business::sync::Message::AutoTick,
+                ))
+            }));
             subscriptions.push(window::open_events().map(|_| {
                 Message::Settings(settings::Message::Sync(
                     crate::business::sync::Message::AutoTick,

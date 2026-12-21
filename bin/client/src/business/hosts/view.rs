@@ -682,7 +682,8 @@ impl Library {
                 button(
                     row![
                         icon(Icon::Close, MUTED, 12),
-                        raw_caption(self.inventory.path(group)).wrapping(text::Wrapping::WordOrGlyph),
+                        raw_caption(self.inventory.path(group))
+                            .wrapping(text::Wrapping::WordOrGlyph),
                     ]
                     .spacing(6)
                     .align_y(iced::Center),
@@ -980,7 +981,8 @@ fn credential_row(credential: &SavedCredential) -> View<'_> {
         .spacing(3)
         .width(Fill);
     if !credential.username.is_empty() {
-        details = details.push(raw_caption(&credential.username).wrapping(text::Wrapping::WordOrGlyph));
+        details =
+            details.push(raw_caption(&credential.username).wrapping(text::Wrapping::WordOrGlyph));
     }
     let (glyph, kind) = if let Some(path) = &credential.key_path {
         details = details.push(caption(if super::identity::managed(path) {

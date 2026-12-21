@@ -76,17 +76,29 @@ fn sidebar(state: &Commands, narrow: bool) -> Element<'_, Message> {
     }
     let mut categories = column![
         container(caption("内置模板").size(style::type_size(style::Type::Small))).padding([5, 9]),
-        nav(crate::i18n::localize("全部模板"), Icon::Tools, Filter::Templates),
+        nav(
+            crate::i18n::localize("全部模板"),
+            Icon::Tools,
+            Filter::Templates
+        ),
     ];
     for (index, name) in CATEGORIES.iter().enumerate() {
-        let item: Element<'_, Message> = nav(crate::i18n::localize(name), Icon::Tools, Filter::Category(index));
+        let item: Element<'_, Message> = nav(
+            crate::i18n::localize(name),
+            Icon::Tools,
+            Filter::Category(index),
+        );
         categories = categories.push(item);
     }
     let column = column![
         container(caption("命令片段").size(style::type_size(style::Type::Small))).padding([3, 9]),
         nav(crate::i18n::localize("全部片段"), Icon::Code, Filter::All),
         nav(crate::i18n::localize("收藏"), Icon::Star, Filter::Favorites),
-        nav(crate::i18n::localize("最近使用"), Icon::Clock, Filter::Recent),
+        nav(
+            crate::i18n::localize("最近使用"),
+            Icon::Clock,
+            Filter::Recent
+        ),
         Space::new().height(5),
         groups,
         Space::new().height(6),

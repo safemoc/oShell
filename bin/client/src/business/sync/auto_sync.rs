@@ -54,7 +54,10 @@ pub(crate) fn enabled() -> bool {
         .is_some_and(|config| config.enabled)
 }
 
-pub(crate) fn enable(endpoint: &str, phrase: crate::system::credentials::Secret) -> Result<(), String> {
+pub(crate) fn enable(
+    endpoint: &str,
+    phrase: crate::system::credentials::Secret,
+) -> Result<(), String> {
     let endpoint = protocol::endpoint(endpoint)?.to_string();
     if phrase.expose().chars().count() < 6 {
         return Err("口令短语至少需要 6 个字符。建议使用 16 个以上。".into());
@@ -120,8 +123,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .parent()
         .ok_or_else(|| "找不到 oShell 配置目录。".to_owned())?;
     fs::create_dir_all(directory).map_err(|_| "无法创建 oShell 配置目录。".to_owned())?;
-    let mut file =
-        tempfile::NamedTempFile::new_in(directory).map_err(|_| "无法写入自动同步配置。".to_owned())?;
+    let mut file = tempfile::NamedTempFile::new_in(directory)
+        .map_err(|_| "无法写入自动同步配置。".to_owned())?;
     file.write_all(bytes)
         .map_err(|_| "无法写入自动同步配置。".to_owned())?;
     file.as_file()
@@ -144,16 +147,16 @@ pub(crate) async fn run() -> Result<Report, String> {
     if phrase.expose().chars().count() < 6 || !phrase.valid() {
         return Err("自动同步短语格式无效，请关闭后重新开启自动同步。".into());
     }
-    let local = Backup::capture_metadata()
-        .map_err(|error| format!("无法读取本地主机配置：{error}"))?;
+    let local =
+        Backup::capture_metadata().map_err(|error| format!("无法读取本地主机配置：{error}"))?;
     let session = Session::connect_auto(endpoint, phrase.clone()).await?;
     let (revision, remote_bytes) = session.download().await?;
     let remote = match remote_bytes {
         Some(bytes) => {
             let plain = snapshot_crypto::decrypt(&phrase, &bytes)
                 .map_err(|_| "无法解密远端自动同步快照，请确认同步短语与服务器一致。".to_owned())?;
-            let backup = Backup::parse(&plain)
-                .map_err(|_| "远端自动同步快照格式无效。".to_owned())?;
+            let backup =
+                Backup::parse(&plain).map_err(|_| "远端自动同步快照格式无效。".to_owned())?;
             if backup.credential_count() != 0 {
                 return Err("远端自动同步快照包含凭证，已停止同步。".into());
             }

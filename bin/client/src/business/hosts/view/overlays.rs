@@ -890,7 +890,9 @@ fn category_summary<'a>(glyph: Icon, color: UiColor, name: &'a str, count: Strin
                 style
             }),
         column![
-            raw_heading(name).size(17).wrapping(text::Wrapping::WordOrGlyph),
+            raw_heading(name)
+                .size(17)
+                .wrapping(text::Wrapping::WordOrGlyph),
             caption(count)
         ]
         .spacing(3),

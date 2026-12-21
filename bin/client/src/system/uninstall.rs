@@ -180,7 +180,8 @@ fn remove_credentials() -> io::Result<()> {
 
 #[cfg(any(windows, test))]
 fn owned_windows_target(target: &str) -> bool {
-    target == "anthropic-api-key.com.safemoc.oshell.ai"
+    target == "openai-api-key.com.safemoc.oshell.ai"
+        || target == "anthropic-api-key.com.safemoc.oshell.ai"
         || target == "auto-sync-phrase.com.safemoc.oshell.sync"
         || target
             .strip_suffix(".com.safemoc.oshell.ssh")
@@ -273,6 +274,7 @@ mod tests {
         assert!(owned_windows_target(&format!(
             "{id}.com.safemoc.oshell.ssh"
         )));
+        assert!(owned_windows_target("openai-api-key.com.safemoc.oshell.ai"));
         assert!(owned_windows_target(
             "anthropic-api-key.com.safemoc.oshell.ai"
         ));

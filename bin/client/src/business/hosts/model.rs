@@ -174,6 +174,8 @@ pub(super) struct Draft {
     pub(super) clear_password: bool,
     pub(super) library_credential_id: Option<i64>,
     pub(super) credential_name: Option<String>,
+    /// Direct keyring credential copied with a duplicated host.
+    pub(super) copy_credential_id: Option<String>,
 }
 
 impl Draft {
@@ -197,6 +199,7 @@ impl Draft {
             clear_password: false,
             library_credential_id: None,
             credential_name: None,
+            copy_credential_id: None,
         }
     }
 
@@ -297,6 +300,7 @@ impl Draft {
         self.private_key = None;
         self.library_credential_id = choice.map(|credential| credential.id);
         self.credential_name = None;
+        self.copy_credential_id = None;
         self.password = Secret::default();
         self.clear_password = true;
         if let Some(credential) = choice {
