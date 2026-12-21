@@ -8,7 +8,7 @@
 | 终端与 PTY     | `iced_term` 0.8、`alacritty_terminal` 0.25（传递依赖） | 两个库版本与 Iced 0.14 兼容，直接复用终端解析、滚动缓冲、颜色映射和系统 PTY。 |
 | 窗口标题栏     | Iced 无装饰窗口与应用内标题栏                          | 最小化、最大化、关闭、拖动使用 Iced 窗口任务。                                |
 | 首版 SSH       | 系统 OpenSSH、`ssh-agent`                              | 由 PTY 启动系统 `ssh`，沿用系统 SSH 配置和主机校验。                          |
-| 数据与偏好     | 主机库使用 SQLite                                      | 主机、分组、标签和连接结果由 `hosts` 模块保存。界面偏好仍可后续用 JSON 保存。 |
+| 数据与偏好     | 主机库使用 SQLite，界面偏好使用 TOML                   | 主机、分组、标签、收藏和连接结果由 `hosts` 模块保存；界面偏好由设置写入本地 TOML 配置。 |
 | 打包           | cargo-packager                                         | Windows 用 NSIS `.exe`，macOS 用 `.dmg`，Debian / Ubuntu 用 `.deb`。          |
 
 桌面应用在 `bin/client` 中构建，保留同一 Cargo 包内的桌面、主机库和设置模块。根 Cargo workspace 将桌面包设为默认成员，并包含独立构建的
