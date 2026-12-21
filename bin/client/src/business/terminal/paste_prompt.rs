@@ -44,7 +44,7 @@ impl Pending {
                 heading("粘贴多行内容？"),
                 caption("剪贴板含有换行。粘贴可能立即执行命令，请确认内容来自可信来源。"),
                 checkbox(self.remember)
-                    .label("记住我的选择")
+                    .label(crate::i18n::localize("记住我的选择"))
                     .on_toggle(Message::RememberPaste),
                 footer,
             ]

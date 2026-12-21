@@ -90,7 +90,7 @@ impl Tools {
         };
         let editor = |content, placeholder, on_action: fn(text_editor::Action) -> Message| {
             text_editor(content)
-                .placeholder(placeholder)
+                .placeholder(crate::i18n::localize(placeholder))
                 .height(Fill)
                 .padding(8)
                 .on_action(on_action)

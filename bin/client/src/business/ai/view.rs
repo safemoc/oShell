@@ -2,7 +2,7 @@ use super::{Assistant, Message, Mode, PROMPT_ID, Pane, SEARCH_ID};
 use crate::style::control::button;
 use crate::style::{
     self, ACCENT, BORDER, FIELD, Icon, MUTED, SUCCESS, TEXT, caption, heading, icon, quiet,
-    secondary, surface, ui_input, ui_text,
+    raw_caption, raw_heading, raw_text, secondary, surface, ui_input, ui_text,
 };
 use iced::{
     Border, Center, Color, Element, Fill, Theme, color,
@@ -136,7 +136,7 @@ fn sidebar(ai: &Assistant, compact: bool, width: u32) -> Element<'_, Message> {
             button(
                 row![
                     icon(Icon::Notebook, leading, 14),
-                    heading(title).size(style::type_size(style::Type::Body))
+                    raw_heading(title).size(style::type_size(style::Type::Body))
                 ]
                 .spacing(7)
                 .align_y(Center),
@@ -435,7 +435,7 @@ fn chat_bubble<'a>(label: &'static str, value: &'a str) -> Element<'a, Message> 
         container(
             column![
                 heading(label).size(style::type_size(style::Type::Small)),
-                ui_text(value)
+                raw_text(value)
                     .size(style::type_size(style::Type::Body))
                     .wrapping(Wrapping::WordOrGlyph),
             ]
@@ -463,7 +463,7 @@ fn composer(ai: &Assistant, compact: bool) -> Element<'_, Message> {
         caption(note)
             .size(style::type_size(style::Type::Small))
             .width(Fill),
-        caption(&ai.model)
+        raw_caption(&ai.model)
             .size(style::type_size(style::Type::Small))
             .wrapping(Wrapping::WordOrGlyph),
     ]
@@ -471,7 +471,7 @@ fn composer(ai: &Assistant, compact: bool) -> Element<'_, Message> {
     .spacing(5);
     let editor = style::ui_editor(&ai.draft)
         .id(PROMPT_ID)
-        .placeholder("例如：帮我解释一段终端报错")
+        .placeholder(crate::i18n::localize("例如：帮我解释一段终端报错"))
         .height(if compact { 64 } else { 84 })
         .on_action(Message::Edit);
     column![

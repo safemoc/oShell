@@ -20,6 +20,27 @@ struct Config {
     appearance: Appearance,
     terminal: TerminalPreferences,
     window: WindowPreferences,
+    hosts: HostPreferences,
+    renderer: RendererPreferences,
+    ui: UiPreferences,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, rename_all = "snake_case")]
+pub(crate) struct HostPreferences {
+    pub(crate) sort: HostSortKey,
+    pub(crate) descending: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum HostSortKey {
+    #[default]
+    Default,
+    Name,
+    Address,
+    Status,
+    Recent,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -51,6 +72,31 @@ pub(crate) struct Appearance {
     pub(crate) accent: Option<Accent>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GpuMode {
+    Auto,
+    Software,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(default)]
+struct RendererPreferences {
+    gpu: GpuMode,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+struct UiPreferences {
+    language: crate::i18n::Language,
+}
+
+impl Default for GpuMode {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 struct WindowPreferences {
@@ -70,6 +116,42 @@ pub(crate) fn close_behavior() -> CloseBehavior {
     startup().window.close_behavior
 }
 
+pub(crate) fn gpu_mode() -> GpuMode {
+    startup().renderer.gpu
+}
+
+pub(crate) fn save_gpu_mode(mode: GpuMode) -> Result<(), Box<dyn Error>> {
+    save("renderer", |values| {
+        values.insert(
+            "gpu".into(),
+            toml::Value::try_from(mode).expect("GPU mode serializes"),
+        );
+    })
+}
+
+/// Applied before any runtime threads start, so the iced backend selection respects it.
+pub(crate) fn apply_gpu_mode() {
+    if gpu_mode() == GpuMode::Software {
+        // Safety: called from `main` before iced starts worker threads.
+        unsafe {
+            env::set_var("ICED_BACKEND", "tiny-skia");
+        }
+    }
+}
+
+pub(crate) fn language() -> crate::i18n::Language {
+    startup().ui.language
+}
+
+pub(crate) fn save_language(language: crate::i18n::Language) -> Result<(), Box<dyn Error>> {
+    save("ui", |values| {
+        values.insert(
+            "language".into(),
+            toml::Value::try_from(language).expect("language serializes"),
+        );
+    })
+}
+
 pub(crate) fn save_close_behavior(behavior: CloseBehavior) -> Result<(), Box<dyn Error>> {
     save("window", |values| {
         values.insert(
@@ -77,6 +159,15 @@ pub(crate) fn save_close_behavior(behavior: CloseBehavior) -> Result<(), Box<dyn
             toml::Value::try_from(behavior).expect("close behavior serializes"),
         );
     })
+}
+
+pub(crate) fn host_preferences() -> HostPreferences {
+    startup().hosts
+}
+
+pub(crate) fn save_host_preferences(preferences: HostPreferences) -> Result<(), Box<dyn Error>> {
+    let table = toml::Table::try_from(preferences).map_err(io::Error::other)?;
+    save("hosts", |values| *values = table)
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -265,7 +356,9 @@ pub(crate) fn shortcut_bindings() -> crate::shortcuts::Bindings {
         .unwrap_or_default()
 }
 
-pub(crate) fn save_shortcut_bindings(bindings: &crate::shortcuts::Bindings) -> Result<(), Box<dyn Error>> {
+pub(crate) fn save_shortcut_bindings(
+    bindings: &crate::shortcuts::Bindings,
+) -> Result<(), Box<dyn Error>> {
     let table = toml::Table::try_from(bindings.validated().map_err(io::Error::other)?)?;
     save("shortcuts", |values| *values = table)
 }
@@ -275,7 +368,11 @@ pub(crate) fn terminal_highlights() -> Vec<crate::business::terminal_highlights:
         .and_then(|path| fs::read_to_string(path).ok())
         .and_then(|source| source.parse::<toml::Table>().ok())
         .and_then(|table| table.get("terminal_highlights").cloned())
-        .and_then(|value| value.try_into::<crate::business::terminal_highlights::Stored>().ok())
+        .and_then(|value| {
+            value
+                .try_into::<crate::business::terminal_highlights::Stored>()
+                .ok()
+        })
         .map(|stored| stored.rules);
     rules
         .filter(|rules| crate::business::terminal_highlights::Plan::compile(rules).is_ok())
@@ -347,7 +444,11 @@ fn replace_preferences(path: &Path, config: Config) -> Result<(), Box<dyn Error>
     replace_preferences_inner(path, config, false)
 }
 
-fn replace_preferences_inner(path: &Path, config: Config, reset: bool) -> Result<(), Box<dyn Error>> {
+fn replace_preferences_inner(
+    path: &Path,
+    config: Config,
+    reset: bool,
+) -> Result<(), Box<dyn Error>> {
     let mut current = match fs::read_to_string(path) {
         Ok(source) => source.parse::<toml::Table>()?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => toml::Table::new(),
@@ -358,7 +459,7 @@ fn replace_preferences_inner(path: &Path, config: Config, reset: bool) -> Result
         current.remove("shortcuts");
     }
     let incoming: toml::Table = toml::to_string(&config)?.parse()?;
-    for section in ["appearance", "font", "terminal", "window"] {
+    for section in ["appearance", "font", "terminal", "window", "renderer", "ui"] {
         let target = current
             .entry(section.to_owned())
             .or_insert_with(|| toml::Value::Table(toml::Table::new()))
@@ -385,7 +486,7 @@ fn replace_preferences_inner(path: &Path, config: Config, reset: bool) -> Result
     Ok(())
 }
 
-pub(crate) fn saved_preferences() -> (Appearance, Typography, MultilinePaste, CloseBehavior) {
+pub(crate) fn saved_preferences() -> (Appearance, Typography, MultilinePaste, CloseBehavior, GpuMode) {
     let config = config_path()
         .and_then(|path| read_or_create(&path).ok())
         .unwrap_or_default();
@@ -394,6 +495,7 @@ pub(crate) fn saved_preferences() -> (Appearance, Typography, MultilinePaste, Cl
         config.font,
         config.terminal.multiline_paste,
         config.window.close_behavior,
+        config.renderer.gpu,
     )
 }
 
@@ -486,9 +588,16 @@ mod tests {
         let mut rules = presets();
         rules[0].enabled = false;
         save_at(&path, "terminal_highlights", |values| {
-            *values = toml::Table::try_from(Stored { rules: rules.clone() }).unwrap()
-        }).unwrap();
-        let table = fs::read_to_string(&path).unwrap().parse::<toml::Table>().unwrap();
+            *values = toml::Table::try_from(Stored {
+                rules: rules.clone(),
+            })
+            .unwrap()
+        })
+        .unwrap();
+        let table = fs::read_to_string(&path)
+            .unwrap()
+            .parse::<toml::Table>()
+            .unwrap();
         assert_eq!(table["external"]["keep"].as_bool(), Some(true));
         let stored: Stored = table["terminal_highlights"].clone().try_into().unwrap();
         assert_eq!(stored.rules, rules);
@@ -608,13 +717,21 @@ multiline_paste = 'deny'",
             x: Align::End,
             ..Preferences::default()
         };
-        save_at(&path, "background", |table| *table = toml::Table::try_from(wallpaper).unwrap())
-            .unwrap();
+        save_at(&path, "background", |table| {
+            *table = toml::Table::try_from(wallpaper).unwrap()
+        })
+        .unwrap();
         let portable = read_or_create(&path).unwrap();
         assert!(!toml::to_string(&portable).unwrap().contains("[background]"));
         replace_preferences(&path, parse("[background]\nopacity = 13").unwrap()).unwrap();
         let table: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
-        assert_eq!(table["background"].clone().try_into::<Preferences>().unwrap(), wallpaper);
+        assert_eq!(
+            table["background"]
+                .clone()
+                .try_into::<Preferences>()
+                .unwrap(),
+            wallpaper
+        );
         replace_preferences_inner(&path, Config::default(), true).unwrap();
         let table: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
         assert!(!table.contains_key("background"));
@@ -677,5 +794,28 @@ mod multiline_paste_tests {
         }
         let prior: Config = toml::from_str("[appearance]\nlight = true\n").unwrap();
         assert_eq!(prior.terminal.multiline_paste, MultilinePaste::Ask);
+    }
+}
+
+#[cfg(test)]
+mod gpu_mode_tests {
+    use super::*;
+
+    #[test]
+    fn gpu_mode_defaults_to_auto_and_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[appearance]\nlight = true\n").unwrap();
+        assert_eq!(read_or_create(&path).unwrap().renderer.gpu, GpuMode::Auto);
+        save_at(&path, "renderer", |values| {
+            values.insert(
+                "gpu".into(),
+                toml::Value::try_from(GpuMode::Software).unwrap(),
+            );
+        })
+        .unwrap();
+        let loaded = read_or_create(&path).unwrap();
+        assert_eq!(loaded.renderer.gpu, GpuMode::Software);
+        assert!(loaded.appearance.light);
     }
 }

@@ -288,6 +288,50 @@ async fn verifies_before_read_persists_ciphertext_and_rejects_stale_revision() {
 }
 
 #[tokio::test]
+async fn automatic_snapshot_is_independent_from_the_manual_backup() {
+    let app = fixture();
+    let (token, _) = verify_client(&app, REAL_IP).await;
+    let bytes = B64.encode([9, 8, 7, 6]);
+    let upload = call(
+        &app,
+        "PUT",
+        "/v1/auto-snapshot",
+        REAL_IP,
+        Some(&token),
+        json!({ "revision": 0, "ciphertext": bytes }),
+    )
+    .await;
+    assert_eq!(upload.0, StatusCode::OK);
+    assert_eq!(upload.2["revision"], 1);
+    assert_eq!(
+        call(
+            &app,
+            "GET",
+            "/v1/snapshot",
+            REAL_IP,
+            Some(&token),
+            Value::Null,
+        )
+        .await
+        .2,
+        json!({ "revision": 0, "ciphertext": null })
+    );
+    assert_eq!(
+        call(
+            &app,
+            "GET",
+            "/v1/auto-snapshot",
+            REAL_IP,
+            Some(&token),
+            Value::Null,
+        )
+        .await
+        .2,
+        json!({ "revision": 1, "ciphertext": bytes })
+    );
+}
+
+#[tokio::test]
 async fn completed_verification_does_not_count_and_proof_is_single_use() {
     let app = fixture();
     for _ in 0..11 {

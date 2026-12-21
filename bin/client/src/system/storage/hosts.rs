@@ -244,9 +244,11 @@ impl Store {
         }
         if !transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('hosts') WHERE name='stable_id')",
-            [], |row| row.get::<_, bool>(0),
+            [],
+            |row| row.get::<_, bool>(0),
         )? {
-            transaction.execute_batch("ALTER TABLE hosts ADD COLUMN stable_id TEXT NOT NULL DEFAULT ''")?;
+            transaction
+                .execute_batch("ALTER TABLE hosts ADD COLUMN stable_id TEXT NOT NULL DEFAULT ''")?;
         }
         transaction.execute_batch(
             "UPDATE hosts SET stable_id=lower(hex(randomblob(16))) WHERE stable_id='';
@@ -387,7 +389,10 @@ impl Store {
     }
 
     pub(crate) fn set_group_color(&self, id: i64, color: u8) -> Result<bool> {
-        Ok(self.0.execute("UPDATE host_groups SET color=?1 WHERE id=?2", params![color, id])? == 1)
+        Ok(self.0.execute(
+            "UPDATE host_groups SET color=?1 WHERE id=?2",
+            params![color, id],
+        )? == 1)
     }
 
     pub(crate) fn create_tag(&self, name: &str) -> Result<()> {
@@ -435,6 +440,118 @@ impl Store {
             }
         }
         tx.commit()
+    }
+
+    pub(crate) fn move_hosts_to_group(&mut self, ids: &[i64], group_id: Option<i64>) -> Result<()> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(group_id) = group_id {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM host_groups WHERE id=?1)",
+                [group_id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+        }
+        for id in ids {
+            tx.execute(
+                "UPDATE hosts SET group_id=?1 WHERE id=?2",
+                params![group_id, id],
+            )?;
+        }
+        tx.commit()
+    }
+
+    pub(crate) fn add_hosts_tag(&mut self, ids: &[i64], tag: &str) -> Result<()> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("INSERT OR IGNORE INTO tags(name) VALUES(?1)", [tag])?;
+        for id in ids {
+            attach_host_tag(&tx, *id, tag)?;
+        }
+        tx.commit()
+    }
+
+    pub(crate) fn delete_hosts(&mut self, ids: &[i64]) -> std::result::Result<usize, String> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| "无法开始删除主机。".to_owned())?;
+        let selected = ids
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>();
+        let names = {
+            let mut query = tx
+                .prepare("SELECT id,name FROM hosts")
+                .map_err(|_| "无法读取主机。".to_owned())?;
+            query
+                .query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|_| "无法读取主机。".to_owned())?
+                .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()
+                .map_err(|_| "无法读取主机。".to_owned())?
+        };
+        let references = {
+            let mut query = tx
+                .prepare("SELECT host_id,jump_id FROM host_jumps")
+                .map_err(|_| "无法检查跳板依赖。".to_owned())?;
+            query
+                .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+                .map_err(|_| "无法检查跳板依赖。".to_owned())?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|_| "无法检查跳板依赖。".to_owned())?
+        };
+        for (host, jump) in references {
+            if selected.contains(&jump) && !selected.contains(&host) {
+                return Err(format!(
+                    "无法删除主机「{}」：仍被「{}」引用为跳板。",
+                    names
+                        .get(&jump)
+                        .map_or(crate::i18n::localize("未知主机"), |name| name.clone()),
+                    names
+                        .get(&host)
+                        .map_or(crate::i18n::localize("未知主机"), |name| name.clone()),
+                ));
+            }
+        }
+        for id in ids {
+            tx.execute(
+                "DELETE FROM host_jumps WHERE host_id=?1 OR jump_id=?1",
+                [id],
+            )
+            .map_err(|_| "无法删除主机的跳板关系。".to_owned())?;
+            tx.execute("DELETE FROM hosts WHERE id=?1", [id])
+                .map_err(|_| "无法删除主机。".to_owned())?;
+        }
+        tx.commit().map_err(|_| "无法完成主机删除。".to_owned())?;
+        Ok(ids.len())
+    }
+
+    pub(crate) fn delete_group(&mut self, id: i64) -> Result<bool> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let occupied: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hosts WHERE group_id=?1)
+             OR EXISTS(SELECT 1 FROM host_groups WHERE parent_id=?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        if occupied {
+            return Ok(false);
+        }
+        let deleted = tx.execute("DELETE FROM host_groups WHERE id=?1", [id])?;
+        tx.commit()?;
+        Ok(deleted == 1)
     }
 
     pub(crate) fn save(
@@ -645,15 +762,20 @@ mod tests {
         store.0.execute(sql, []).unwrap();
         let first = store.read().unwrap().hosts.remove(0);
         assert_eq!(first.stable_id.len(), 32);
-        store.0.execute("UPDATE hosts SET name='updated' WHERE id=?1", [first.id]).unwrap();
+        store
+            .0
+            .execute("UPDATE hosts SET name='updated' WHERE id=?1", [first.id])
+            .unwrap();
         assert_eq!(store.read().unwrap().hosts[0].stable_id, first.stable_id);
-        store.0.execute("DELETE FROM hosts WHERE id=?1", [first.id]).unwrap();
+        store
+            .0
+            .execute("DELETE FROM hosts WHERE id=?1", [first.id])
+            .unwrap();
         store.0.execute(sql, []).unwrap();
         let second = store.read().unwrap().hosts.remove(0);
         assert_eq!(second.id, first.id);
         assert_ne!(second.stable_id, first.stable_id);
     }
-
 
     use super::{Connection, CredentialRecord, SavedCredential, Store};
 
@@ -924,7 +1046,76 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn batch_actions_only_delete_empty_groups_and_block_outside_jump_dependents()
+    -> rusqlite::Result<()> {
+        use super::{Auth, Endpoint, HostUpdate};
+
+        let mut store = Store::in_memory()?;
+        let endpoint = Endpoint {
+            address: "example.invalid".into(),
+            port: 22,
+            user: "tester".into(),
+            auth: Auth::Agent,
+            key_path: String::new(),
+        };
+        let empty = |name| HostUpdate {
+            id: None,
+            name,
+            group_id: None,
+            notes: "",
+            jump_ids: &[],
+            tags: &[],
+            clear_password: false,
+            library_credential_id: None,
+            new_library_credential: None,
+        };
+        for name in ["alpha", "beta", "jump-owner"] {
+            store.save(empty(name), &endpoint, None, None)?;
+        }
+        let inventory = store.read()?;
+        let alpha = inventory.hosts[0].id;
+        let beta = inventory.hosts[1].id;
+        let owner = inventory.hosts[2].id;
+        let group = store.create_group("production", None, 3)?;
+        store.move_hosts_to_group(&[alpha, beta], group.id)?;
+        let moved = store.read()?;
+        assert!(
+            moved
+                .hosts
+                .iter()
+                .filter(|host| host.id == alpha || host.id == beta)
+                .all(|host| host.group.id == group.id)
+        );
+        store.add_hosts_tag(&[alpha, beta], "web")?;
+        let tagged = store.read()?;
+        assert!(
+            tagged
+                .hosts
+                .iter()
+                .filter(|host| host.id == alpha || host.id == beta)
+                .all(|host| host.tags.iter().any(|tag| tag == "web"))
+        );
+        store.0.execute(
+            "INSERT INTO host_jumps(host_id,jump_id,position) VALUES(?1,?2,0)",
+            [owner, alpha],
+        )?;
+        let error = store.delete_hosts(&[alpha]).unwrap_err();
+        assert!(error.contains("alpha") && error.contains("jump-owner"));
+        assert_eq!(store.delete_hosts(&[alpha, owner]).unwrap(), 2);
+        assert!(!store.delete_group(group.id.unwrap())?);
+        assert_eq!(store.delete_hosts(&[beta]).unwrap(), 1);
+        assert!(store.delete_group(group.id.unwrap())?);
+        Ok(())
+    }
 }
 
 #[path = "host_snapshot.rs"]
 pub(crate) mod snapshot;
+
+#[path = "host_archive.rs"]
+pub(crate) mod archive;
+
+#[path = "hosts/ssh_config.rs"]
+pub(crate) mod ssh_config;

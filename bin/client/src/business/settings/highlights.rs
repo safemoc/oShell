@@ -15,7 +15,7 @@ use crate::{
     style::{
         self, ACCENT, ACCENT_SURFACE, FIELD, HOSTS_PANEL, Icon, LARGE_PANEL, MUTED, PANEL, RED,
         SPACE_LG, SPACE_MD, SPACE_SM, TEXT, Type, caption, control::button, heading, icon, input,
-        line_height, primary, quiet, secondary, selected, type_size, ui_editor, ui_input,
+        line_height, primary, quiet, raw_text, secondary, selected, type_size, ui_editor, ui_input,
         ui_pick_list, ui_text,
     },
 };
@@ -63,10 +63,10 @@ macro_rules! preview_choices {
         }
         impl std::fmt::Display for $name {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str(match self {
+                f.write_str(&crate::i18n::localize(match self {
                     Self::$first => $first_label,
                     $(Self::$v => $label),+
-                })
+                }))
             }
         }
     };
@@ -110,14 +110,14 @@ impl Swatch {
 
 impl std::fmt::Display for Swatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
+        f.write_str(&crate::i18n::localize(match self {
             Self::Original => "保留原色",
             Self::Red => "红色",
             Self::Gold => "金色",
             Self::Green => "绿色",
             Self::Blue => "蓝色",
             Self::Gray => "灰色",
-        })
+        }))
     }
 }
 
@@ -228,7 +228,7 @@ impl Editor {
                     Rule::default()
                 };
                 if matches!(message, Duplicate) {
-                    rule.name = format!("{} 副本", rule.name.chars().take(58).collect::<String>());
+                    rule.name = crate::i18n::localize(&format!("{} 副本", rule.name.chars().take(58).collect::<String>()));
                     rule.preset = None;
                 }
                 self.filter.clear();
@@ -375,16 +375,16 @@ impl Editor {
                         },
                     ),
                     column![
-                        ui_text(&rule.name).wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                        raw_text(&rule.name).wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                         caption(format!(
                             "{} · {} · {}",
-                            if rule.preset.is_some() {
+                            crate::i18n::localize(if rule.preset.is_some() {
                                 "预设"
                             } else {
                                 "自定义"
-                            },
-                            if rule.enabled { "已启用" } else { "停用" },
-                            rule.kind,
+                            }),
+                            crate::i18n::localize(if rule.enabled { "已启用" } else { "停用" }),
+                            crate::i18n::localize(&rule.kind.to_string()),
                         ))
                         .size(type_size(Type::Small)),
                     ]
@@ -532,7 +532,7 @@ impl Editor {
                     column![
                         field_input("保留原色 / #RRGGBB", &rule.foreground, Foreground),
                         ui_pick_list(Swatch::ALL, None::<Swatch>, |v| wrap(Foreground(v.value())))
-                            .placeholder("常用文字颜色"),
+                            .placeholder(crate::i18n::localize("常用文字颜色")),
                     ]
                     .spacing(4),
                 );
@@ -541,7 +541,7 @@ impl Editor {
                     column![
                         field_input("保留原色 / #RRGGBB", &rule.background, Background),
                         ui_pick_list(Swatch::ALL, None::<Swatch>, |v| wrap(Background(v.value())))
-                            .placeholder("常用背景颜色"),
+                            .placeholder(crate::i18n::localize("常用背景颜色")),
                     ]
                     .spacing(4),
                 );

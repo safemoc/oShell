@@ -204,7 +204,11 @@ fn remove_credentials(remove: bool) -> io::Result<()> {
         ))
     };
     let keyring = SecretService::connect(EncryptionType::Plain).map_err(access_error)?;
-    for service in [super::PROFILE.ssh_service, super::PROFILE.ai_service] {
+    for service in [
+        super::PROFILE.ssh_service,
+        super::PROFILE.ai_service,
+        super::PROFILE.sync_service,
+    ] {
         let attrs = HashMap::from([("service", service)]);
         let entries = keyring.search_items(attrs).map_err(access_error)?;
         if !entries.locked.is_empty() {

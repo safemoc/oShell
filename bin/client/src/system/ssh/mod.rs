@@ -61,6 +61,7 @@ pub(crate) struct SshSession {
     attempt: Uuid,
     trace: TempPath,
     control: Option<TempDir>,
+    prompt_marker: Option<String>,
     _jump_config: Option<TempPath>,
     _managed_keys: Vec<TempPath>,
     bridge: Option<Bridge>,
@@ -91,15 +92,22 @@ impl SshSession {
         let mut resolve = |ep: &Endpoint, draft| -> io::Result<Endpoint> {
             let mut ep = ep.clone();
             if ep.auth == Auth::IdentityFile {
-                if let Some(file) = super::credentials::identity::materialize(&ep.key_path, draft)? {
-                    ep.key_path = file.to_str().ok_or_else(|| io::Error::other("临时私钥路径不可用"))?.to_owned();
+                if let Some(file) = super::credentials::identity::materialize(&ep.key_path, draft)?
+                {
+                    ep.key_path = file
+                        .to_str()
+                        .ok_or_else(|| io::Error::other("临时私钥路径不可用"))?
+                        .to_owned();
                     managed_keys.push(file);
                 }
             }
             Ok(ep)
         };
         let target = resolve(endpoint, draft_key)?;
-        let resolved_hops = hops.iter().map(|hop| resolve(hop, None)).collect::<io::Result<Vec<_>>>()?;
+        let resolved_hops = hops
+            .iter()
+            .map(|hop| resolve(hop, None))
+            .collect::<io::Result<Vec<_>>>()?;
         let endpoint = &target;
         let hops = resolved_hops.as_slice();
         let attempt = Uuid::new_v4();
@@ -108,7 +116,11 @@ impl SshSession {
             .tempfile_in(super::temporary_directory())?
             .into_temp_path();
         let bridge = Bridge::start(trace.to_path_buf(), endpoint, credential, attempt)?;
-        let environment = bridge.environment()?;
+        let mut environment = bridge.environment()?;
+        let prompt_marker = interactive.then(|| format!("oshell-ssh-prompt-{}", Uuid::new_v4()));
+        if let Some(marker) = &prompt_marker {
+            environment.insert("OSHELL_PROMPT_MARKER".into(), marker.clone());
+        }
         let control = (cfg!(unix) && interactive)
             .then(|| {
                 Builder::new()
@@ -193,6 +205,9 @@ impl SshSession {
         }
         if interactive {
             args.push("-t".into());
+            if prompt_marker.is_some() {
+                args.extend(["-o".into(), "SendEnv=OSHELL_PROMPT_MARKER".into()]);
+            }
         } else {
             args.extend([
                 "-NT".into(),
@@ -220,6 +235,7 @@ impl SshSession {
                 attempt,
                 trace,
                 control,
+                prompt_marker,
                 _jump_config: jump.map(|(path, _)| path),
                 _managed_keys: managed_keys,
                 bridge: Some(bridge),
@@ -232,13 +248,26 @@ impl SshSession {
         self.control.as_ref().map(|dir| dir.path().join("s"))
     }
 
+    pub(crate) fn prompt_marker(&self) -> Option<&str> {
+        self.prompt_marker.as_deref()
+    }
+
     pub(crate) fn sftp_command(
-        endpoint: &Endpoint, hops: &[Endpoint], credential: Source,
+        endpoint: &Endpoint,
+        hops: &[Endpoint],
+        credential: Source,
     ) -> io::Result<(tokio::process::Command, Self)> {
-        let (mut args, environment, session) = Self::prepare(endpoint, hops, credential, false, None)?;
-        let mode = args.iter().position(|arg| arg == "-NT").ok_or_else(|| io::Error::other("missing SSH mode"))?;
+        let (mut args, environment, session) =
+            Self::prepare(endpoint, hops, credential, false, None)?;
+        let mode = args
+            .iter()
+            .position(|arg| arg == "-NT")
+            .ok_or_else(|| io::Error::other("missing SSH mode"))?;
         args[mode] = "-T".into();
-        let end = args.len().checked_sub(2).ok_or_else(|| io::Error::other("missing SSH host"))?;
+        let end = args
+            .len()
+            .checked_sub(2)
+            .ok_or_else(|| io::Error::other("missing SSH host"))?;
         args.insert(end, "-s".into());
         args.push("sftp".into());
         let mut command = tokio::process::Command::new("ssh");
@@ -329,7 +358,8 @@ impl ConnectionTest {
         credential: Source,
         draft_key: Option<&super::credentials::identity::PrivateKey>,
     ) -> io::Result<Self> {
-        let (args, environment, ssh) = SshSession::prepare(endpoint, hops, credential, false, draft_key)?;
+        let (args, environment, ssh) =
+            SshSession::prepare(endpoint, hops, credential, false, draft_key)?;
         let mut command = tokio::process::Command::new("ssh");
         command
             .args(args)

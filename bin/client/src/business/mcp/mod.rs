@@ -13,8 +13,8 @@ use std::collections::BTreeSet;
 use uuid::Uuid;
 
 use crate::style::{
-    ACCENT, FIELD, Icon, MUTED, PANEL, caption, heading, icon, primary, quiet, secondary, surface,
-    ui_text,
+    ACCENT, FIELD, Icon, MUTED, PANEL, caption, heading, icon, primary, quiet, raw_caption,
+    secondary, surface, ui_text,
 };
 
 #[derive(Debug, Clone)]
@@ -177,13 +177,18 @@ impl Hub {
     ) -> Option<Element<'_, Message>> {
         let job = self.pending.first()?;
         let description = match job.operation {
-            Operation::Connect => "连接此主机".to_owned(),
-            Operation::Diagnostic(check) => format!("执行只读命令：{}", check.command()),
+            Operation::Connect => crate::i18n::localize("连接此主机"),
+            Operation::Diagnostic(check) => crate::i18n::localize(&format!(
+                "执行只读命令：{}",
+                check.command()
+            )),
         };
         let target = review(job.host.id);
         let request = match &target {
-            Some(target) => format!("MCP 请求：{description} · {target}"),
-            None => format!("MCP 请求：{description} · 主机已不可用"),
+            Some(target) => crate::i18n::localize(&format!("MCP 请求：{description} · {target}")),
+            None => crate::i18n::localize(&format!(
+                "MCP 请求：{description} · 主机已不可用"
+            )),
         };
         Some(
             container(
@@ -220,7 +225,7 @@ impl Hub {
         .spacing(6);
         let mut options = column![
             checkbox(self.running())
-                .label("启用本地 MCP")
+                .label(crate::i18n::localize("启用本地 MCP"))
                 .on_toggle(Message::Toggle),
             heading("权限").size(style::type_size(style::Type::Body)),
             caption("默认关闭。连接和诊断需要选定主机并逐条批准。"),
@@ -253,7 +258,7 @@ impl Hub {
         if let Some(service) = &self.service {
             options = options.push(
                 column![
-                    caption(&service.url),
+                    raw_caption(&service.url),
                     button(ui_text("复制连接配置"))
                         .style(secondary)
                         .on_press(Message::Copy),

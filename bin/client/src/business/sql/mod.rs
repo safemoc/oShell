@@ -3,7 +3,7 @@ mod view;
 
 use crate::system::{
     credentials::Secret,
-    database::{self, Engine, Options, QueryResult, Session},
+    database::{self, Engine, Options, QueryResult, Schema, Session},
     storage::sql_workspace::{self as storage, History, Kind, Profile},
 };
 use iced::{Element, Task, widget::text_editor};
@@ -15,11 +15,18 @@ use std::{
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Field {
     Name,
+    Group,
     Host,
     Port,
     Database,
     User,
     File,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExportFormat {
+    Csv,
+    Json,
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +50,7 @@ pub(crate) enum Message {
     Disconnect,
     Sql(text_editor::Action),
     Execute,
+    Format,
     Executed(
         String,
         Result<QueryResult, String>,
@@ -53,6 +61,11 @@ pub(crate) enum Message {
     RequestClear,
     Clear,
     Cleared(String, Result<(), String>),
+    ShowSchema(bool),
+    LoadSchema,
+    SchemaLoaded(String, Result<Schema, String>),
+    Export(ExportFormat),
+    Exported(Result<Option<PathBuf>, String>),
 }
 
 #[derive(Clone)]
@@ -67,6 +80,7 @@ impl Edit {
             profile: Profile {
                 id: uuid::Uuid::new_v4().to_string(),
                 name: String::new(),
+                group: String::new(),
                 kind: Kind::Pg,
                 host: "localhost".into(),
                 port: 5432,
@@ -85,6 +99,10 @@ impl Edit {
         item.name = item.name.trim().to_owned();
         if item.name.is_empty() {
             return Err("请填写连接名称。");
+        }
+        item.group = item.group.trim().to_owned();
+        if item.group.chars().count() > 64 || item.group.chars().any(char::is_control) {
+            return Err("分组名称最多 64 个字符，且不能包含控制字符。");
         }
         match item.kind {
             Kind::Sqlite => {
@@ -137,6 +155,8 @@ pub(crate) struct Workspace {
     result: Option<QueryResult>,
     log: Vec<History>,
     show_history: bool,
+    show_schema: bool,
+    schema: Option<Schema>,
     confirm_clear: bool,
     busy: Option<&'static str>,
     status: Option<String>,
@@ -168,6 +188,9 @@ impl Workspace {
             self.password = Secret::default();
             self.result = None;
             self.log.clear();
+            self.schema = None;
+            self.show_history = false;
+            self.show_schema = false;
             self.confirm_clear = false;
             self.editor = text_editor::Content::new();
             self.selected = Some(id.clone());
@@ -255,6 +278,7 @@ impl Workspace {
                 if let Some(edit) = &mut self.edit {
                     match field {
                         Field::Name => edit.profile.name = value,
+                        Field::Group => edit.profile.group = value,
                         Field::Host => edit.profile.host = value,
                         Field::Port => edit.port = value,
                         Field::Database => edit.profile.db = value,
@@ -358,9 +382,33 @@ impl Workspace {
             Message::Disconnect if self.busy.is_none() => {
                 self.session = None;
                 self.password = Secret::default();
+                self.schema = None;
                 self.info("已断开连接。");
             }
             Message::Sql(action) => self.editor.perform(action),
+            Message::Format if self.busy.is_none() => {
+                let query = self.editor.text();
+                if query.trim().is_empty() {
+                    self.err("没有可格式化的 SQL。");
+                    return Task::none();
+                }
+                let formatted = sqlformat::format(
+                    &query,
+                    &sqlformat::QueryParams::None,
+                    &sqlformat::FormatOptions {
+                        uppercase: Some(true),
+                        ..sqlformat::FormatOptions::default()
+                    },
+                );
+                if formatted == query {
+                    self.info("SQL 无需格式化。");
+                    return Task::none();
+                }
+                self.editor = text_editor::Content::with_text(&formatted);
+                self.editor
+                    .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+                self.info("已格式化 SQL；未执行，内容未发送给 AI。");
+            }
             Message::Execute if self.busy.is_none() => {
                 let query = self.editor.text().trim().to_owned();
                 if query.is_empty() {
@@ -376,6 +424,7 @@ impl Workspace {
                     self.status = None;
                     self.result = None;
                     self.show_history = false;
+                    self.show_schema = false;
                     return Task::perform(
                         async move {
                             let result = session.execute(query.clone()).await;
@@ -413,13 +462,34 @@ impl Workspace {
                     Ok(items) => self.log = items,
                     Err(reason) => {
                         let previous = self.status.take().unwrap_or_default();
-                        self.err(format!("{previous} {reason}"));
+                        self.err(format!("{} {}", crate::i18n::localize(&previous), crate::i18n::localize(&reason)));
                     }
                 }
             }
             Message::ShowHistory(v) => {
                 self.show_history = v;
+                if v {
+                    self.show_schema = false;
+                }
                 self.confirm_clear = false;
+            }
+            Message::ShowSchema(show) => {
+                self.show_schema = show;
+                if show {
+                    self.show_history = false;
+                }
+                self.confirm_clear = false;
+                if show && self.schema.is_none() {
+                    return self.load_schema();
+                }
+            }
+            Message::LoadSchema => return self.load_schema(),
+            Message::SchemaLoaded(id, result) if self.selected.as_ref() == Some(&id) => {
+                self.busy = None;
+                match result {
+                    Ok(schema) => self.schema = Some(schema),
+                    Err(reason) => self.err(reason),
+                }
             }
             Message::Restore(index) => {
                 if let Some(entry) = self.log.get(index) {
@@ -451,9 +521,52 @@ impl Workspace {
                     Err(reason) => self.err(reason),
                 }
             }
+            Message::Export(format) if self.busy.is_none() => {
+                let Some(result) = self.result.clone() else {
+                    self.err("当前没有可导出的查询结果。");
+                    return Task::none();
+                };
+                if result.columns.is_empty() {
+                    self.err("当前结果没有可导出的列。");
+                    return Task::none();
+                }
+                self.busy = Some("导出查询结果");
+                self.status = None;
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || export_result(&result, format))
+                            .await
+                            .unwrap_or_else(|_| Err("导出任务异常退出。".to_owned()))
+                    },
+                    Message::Exported,
+                );
+            }
+            Message::Exported(result) => {
+                self.busy = None;
+                match result {
+                    Ok(Some(path)) => self.info(format!("已导出到 {}", path.display())),
+                    Ok(None) => self.info("已取消导出。"),
+                    Err(reason) => self.err(reason),
+                }
+            }
             _ => {}
         }
         Task::none()
+    }
+
+    fn load_schema(&mut self) -> Task<Message> {
+        if self.busy.is_some() {
+            return Task::none();
+        }
+        let (Some(session), Some(id)) = (self.session.clone(), self.selected.clone()) else {
+            self.err("请先连接数据库，再查看结构。");
+            return Task::none();
+        };
+        self.busy = Some("读取数据库结构");
+        Task::perform(
+            async move { (id, session.schema().await) },
+            |(id, result)| Message::SchemaLoaded(id, result),
+        )
     }
 
     pub(crate) fn view(&self) -> Element<'_, Message> {
@@ -483,6 +596,90 @@ fn age(time: u64) -> String {
     } else {
         format!("{} 天前", delta / 86400)
     }
+}
+
+fn export_result(result: &QueryResult, format: ExportFormat) -> Result<Option<PathBuf>, String> {
+    let (filter, default_name) = match format {
+        ExportFormat::Csv => ("CSV files | *.csv", "oshell-result.csv"),
+        ExportFormat::Json => ("JSON files | *.json", "oshell-result.json"),
+    };
+    let Some(path) =
+        crate::system::file_dialog::choose_save_file("导出 SQL 结果", filter, default_name)?
+    else {
+        return Ok(None);
+    };
+    let contents = match format {
+        ExportFormat::Csv => export_csv(result),
+        ExportFormat::Json => export_json(result),
+    };
+    std::fs::write(&path, contents).map_err(|error| format!("无法写入导出文件：{error}"))?;
+    Ok(Some(path))
+}
+
+fn export_csv(result: &QueryResult) -> String {
+    let mut text = String::new();
+    let mut push_row = |cells: &[String]| {
+        for (index, cell) in cells.iter().enumerate() {
+            if index > 0 {
+                text.push(',');
+            }
+            text.push_str(&csv_cell(cell));
+        }
+        text.push('\n');
+    };
+    push_row(&result.columns);
+    for row in &result.rows {
+        push_row(row);
+    }
+    text
+}
+
+fn csv_cell(value: &str) -> String {
+    let mut safe = String::with_capacity(value.len() + 1);
+    if value.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        safe.push('\'');
+    }
+    safe.push_str(value);
+    if safe.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
+    }
+}
+
+fn export_json(result: &QueryResult) -> String {
+    let mut keys = Vec::with_capacity(result.columns.len());
+    let mut used = std::collections::HashSet::new();
+    for (index, name) in result.columns.iter().enumerate() {
+        let mut key = if name.is_empty() {
+            format!("column_{}", index + 1)
+        } else {
+            name.clone()
+        };
+        let base = key.clone();
+        let mut suffix = 2;
+        while !used.insert(key.clone()) {
+            key = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        keys.push(key);
+    }
+    let rows = result
+        .rows
+        .iter()
+        .map(|row| {
+            keys.iter()
+                .enumerate()
+                .map(|(index, key)| {
+                    (
+                        key.clone(),
+                        serde_json::Value::String(row.get(index).cloned().unwrap_or_default()),
+                    )
+                })
+                .collect::<serde_json::Map<_, _>>()
+        })
+        .collect::<Vec<_>>();
+    serde_json::to_string_pretty(&rows).expect("string map serializes")
 }
 
 #[cfg(test)]
@@ -537,6 +734,33 @@ mod desktop_flow {
                 }
             }
         }
+    }
+
+    #[test]
+    fn format_preserves_sql_and_is_idempotent() {
+        let mut workspace = Workspace::default();
+        workspace.editor = text_editor::Content::with_text(
+            "select a,b from example where a='x' and b -- keep this note\n= 2",
+        );
+        let _ = workspace.update(Message::Format);
+        let formatted = workspace.editor.text();
+        assert!(formatted.contains("SELECT"));
+        assert!(formatted.contains("'x'"));
+        assert!(formatted.contains("-- keep this note"));
+        assert!(formatted.contains("= 2"));
+        assert!(!workspace.warning, "{:?}", workspace.status);
+        let _ = workspace.update(Message::Format);
+        assert_eq!(workspace.editor.text(), formatted);
+    }
+
+    #[test]
+    fn format_rejects_empty_sql_without_changing_editor() {
+        let mut workspace = Workspace::default();
+        workspace.editor = text_editor::Content::with_text("   ");
+        let _ = workspace.update(Message::Format);
+        assert!(workspace.warning);
+        assert_eq!(workspace.editor.text(), "   ");
+        assert!(workspace.status.as_deref().unwrap().contains("没有可格式化"));
     }
 
     #[test]

@@ -15,7 +15,7 @@ use crate::{
     config,
     style::{
         ACCENT, Icon, LARGE_PANEL, MUTED, PANEL, RED, SCRIM, TEXT, UiColor, caption, card, heading,
-        icon, input, primary, quiet, secondary, section_heading, selected, surface, ui_input,
+        icon, input, primary, quiet, raw_text, secondary, section_heading, selected, surface, ui_input,
         ui_pick_list, ui_text,
     },
     system::{credentials::Secret, ssh::Auth},
@@ -294,7 +294,7 @@ impl Library {
                     .iter()
                     .any(|chosen| chosen.eq_ignore_ascii_case(tag));
                 button(
-                    ui_text(format!("{} {tag}", if active { "✓" } else { "#" }))
+                    raw_text(format!("{} {tag}", if active { "✓" } else { "#" }))
                         .wrapping(text::Wrapping::None),
                 )
                 .padding([2, 7])
@@ -333,14 +333,14 @@ impl Library {
         let draft = &editor.draft;
         let mut choices = vec![CredentialChoice {
             id: None,
-            label: "手动填写".to_owned(),
+            label: crate::i18n::localize("手动填写"),
         }];
         choices.extend(self.inventory.credentials.iter().map(|credential| {
-            let kind = if credential.key_path.is_some() {
+            let kind = crate::i18n::localize(if credential.key_path.is_some() {
                 "SSH 私钥"
             } else {
                 "密码"
-            };
+            });
             let label = if credential.username.is_empty() {
                 format!("{} · {kind}", credential.name)
             } else {
@@ -455,7 +455,7 @@ impl Library {
                 }
                 let mut reuse = row![
                     checkbox(draft.credential_name.is_some())
-                        .label("保存到凭证库")
+                        .label(crate::i18n::localize("保存到凭证库"))
                         .on_toggle(|save| Message(Event::SaveToCredentialLibrary(save)))
                 ]
                 .spacing(8)
@@ -623,10 +623,10 @@ fn route<'a>(library: &'a Library, editor: &'a Editor) -> View<'a> {
                     h.endpoint.port
                 )
             })
-            .unwrap_or_else(|| format!("{}. 不可用的跳板", index + 1));
+            .unwrap_or_else(|| crate::i18n::localize(&format!("{}. 不可用的跳板", index + 1)));
         nodes = nodes.push(
             row![
-                ui_text(label)
+                raw_text(label)
                     .width(Fill)
                     .wrapping(text::Wrapping::WordOrGlyph),
                 button(ui_text("↑"))
@@ -669,7 +669,7 @@ fn route<'a>(library: &'a Library, editor: &'a Editor) -> View<'a> {
     if active && draft.jump_ids.len() < 6 && !choices.is_empty() {
         nodes = nodes.push(
             ui_pick_list(choices, None, |h: HopChoice| Message(Event::AddHop(h.id)))
-                .placeholder("添加跳板主机"),
+                .placeholder(crate::i18n::localize("添加跳板主机")),
         );
     } else if draft.jump_ids.len() < 6 && choices.is_empty() {
         nodes = nodes.push(caption(

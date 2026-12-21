@@ -374,6 +374,197 @@ pub(crate) async fn download(target: Target, source: String, dest: PathBuf) -> i
     Ok(bytes)
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct TransferReport {
+    pub bytes: u64,
+    pub files: usize,
+    pub skipped: usize,
+}
+
+async fn remote_kind(target: &Target, path: &str) -> io::Result<Option<Kind>> {
+    timeout(REQUEST_TIMEOUT, async {
+        let mut client = target.clone().open().await?;
+        match client.attrs(7, path_arg(path)).await {
+            Ok(attrs) => Ok(Some(attrs.kind)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    })
+    .await
+    .map_err(|_| failure("读取远程条目超时"))?
+}
+
+async fn ensure_directory(target: &Target, path: &str) -> io::Result<()> {
+    validate_path(path)?;
+    if let Some(kind) = remote_kind(target, path).await? {
+        return match kind {
+            Kind::Folder => Ok(()),
+            _ => Err(failure("远程同名条目不是目录")),
+        };
+    }
+    timeout(REQUEST_TIMEOUT, async {
+        let mut client = target.clone().open().await?;
+        client.request(14, path_arg(path)).await?.check_status()
+    })
+    .await
+    .map_err(|_| failure("创建远程目录超时"))?
+}
+
+/// Upload one file or a directory tree. Existing remote files are skipped.
+pub(crate) async fn upload_tree(
+    target: Target,
+    source: PathBuf,
+    dest_dir: String,
+    kind: Kind,
+) -> io::Result<TransferReport> {
+    validate_path(&dest_dir)?;
+    let name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| failure("不支持此文件名"))?;
+    let root = child(&dest_dir, name).ok_or_else(|| failure("不支持此文件名"))?;
+    if kind != Kind::Folder {
+        let existing = remote_kind(&target, &root).await?;
+        if existing.is_some() {
+            return Ok(TransferReport {
+                skipped: 1,
+                ..TransferReport::default()
+            });
+        }
+        let bytes = upload(target, source, root).await?;
+        return Ok(TransferReport {
+            bytes,
+            files: 1,
+            skipped: 0,
+        });
+    }
+    ensure_directory(&target, &root).await?;
+    let mut report = TransferReport::default();
+    let mut stack = vec![(source, root, 0usize)];
+    while let Some((local, remote, depth)) = stack.pop() {
+        if depth > 32 {
+            return Err(failure("目录层级超过 32 层"));
+        }
+        let mut entries = fs::read_dir(&local).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| failure("本机文件名不是有效文本"))?;
+            let destination = child(&remote, &name).ok_or_else(|| failure("不支持此文件名"))?;
+            let metadata = fs::symlink_metadata(entry.path()).await?;
+            if override_count(&mut report)? {
+                return Err(failure("单次传输条目超过 10000 个"));
+            }
+            if metadata.is_dir() {
+                ensure_directory(&target, &destination).await?;
+                stack.push((entry.path(), destination, depth + 1));
+            } else if metadata.is_file() {
+                if remote_kind(&target, &destination).await?.is_some() {
+                    report.skipped += 1;
+                    continue;
+                }
+                let bytes = upload(target.clone(), entry.path(), destination).await?;
+                report.bytes += bytes;
+                report.files += 1;
+            } else {
+                report.skipped += 1;
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// Download one file or a directory tree. Existing local files are skipped.
+pub(crate) async fn download_tree(
+    target: Target,
+    source: String,
+    dest: PathBuf,
+    kind: Kind,
+) -> io::Result<TransferReport> {
+    validate_path(&source)?;
+    if kind != Kind::Folder {
+        match fs::symlink_metadata(&dest).await {
+            Ok(_) => {
+                return Ok(TransferReport {
+                    skipped: 1,
+                    ..TransferReport::default()
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let bytes = download(target, source, dest).await?;
+        return Ok(TransferReport {
+            bytes,
+            files: 1,
+            skipped: 0,
+        });
+    }
+    match fs::symlink_metadata(&dest).await {
+        Ok(metadata) if !metadata.is_dir() => return Err(failure("本机同名条目不是目录")),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir_all(&dest).await?,
+        Err(error) => return Err(error),
+    }
+    let mut report = TransferReport::default();
+    let mut stack = vec![(source, dest, 0usize)];
+    while let Some((remote, local, depth)) = stack.pop() {
+        if depth > 32 {
+            return Err(failure("目录层级超过 32 层"));
+        }
+        let directory = list(target.clone(), remote).await?;
+        for entry in directory.entries {
+            let destination = local.join(&entry.name);
+            if !valid_local_name(&entry.name) {
+                report.skipped += 1;
+                continue;
+            }
+            if override_count(&mut report)? {
+                return Err(failure("单次传输条目超过 10000 个"));
+            }
+            match entry.kind {
+                Kind::Folder => {
+                    match fs::symlink_metadata(&destination).await {
+                        Ok(metadata) if !metadata.is_dir() => {
+                            report.skipped += 1;
+                            continue;
+                        }
+                        Ok(_) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                            fs::create_dir_all(&destination).await?
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    stack.push((entry.path, destination, depth + 1));
+                }
+                Kind::File => {
+                    if fs::symlink_metadata(&destination).await.is_ok() {
+                        report.skipped += 1;
+                        continue;
+                    }
+                    let bytes = download(target.clone(), entry.path, destination).await?;
+                    report.bytes += bytes;
+                    report.files += 1;
+                }
+                Kind::Link | Kind::Other => report.skipped += 1,
+            }
+        }
+    }
+    Ok(report)
+}
+
+fn override_count(report: &mut TransferReport) -> io::Result<bool> {
+    Ok(report.files + report.skipped >= 10_000)
+}
+
+fn valid_local_name(name: &str) -> bool {
+    let mut components = std::path::Path::new(name).components();
+    matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
+        && !(cfg!(windows) && (name.contains(['\\', ':']) || name.ends_with(['.', ' '])))
+}
+
 struct Client {
     _child: Child,
     input: ChildStdin,

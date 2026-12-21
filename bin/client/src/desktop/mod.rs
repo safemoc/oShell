@@ -15,8 +15,8 @@ use crate::{
     business::{
         ai, command_templates, files,
         hosts::{self, Library},
-        mcp, notes, plugins,
-        settings::{self, Settings},
+        mcp, notes, plugins, search,
+        settings::{self, Section, Settings},
         sql,
         terminal::{self, Navigation, Terminals},
     },
@@ -66,6 +66,8 @@ struct Desktop {
     ai_work_area: f32,
     terminals: Terminals,
     settings: Settings,
+    search: search::Search,
+    quick_items: Vec<search::Item>,
     page: Page,
     navigation: Animation<bool>,
     navigation_frame: Instant,
@@ -126,6 +128,7 @@ enum Message {
     WindowMaximized(bool),
     Terminal(terminal::Message),
     FocusSearch,
+    Search(search::Message),
     Escape,
     ToggleNavigation,
     AnimationFrame(Instant),
@@ -152,6 +155,8 @@ impl Desktop {
             ai_work_area: 1100.0,
             terminals: Terminals::new(),
             settings,
+            search: search::Search::default(),
+            quick_items: Vec::new(),
             page: Page::Hosts,
             navigation: style::sidebar_animation(),
             navigation_frame: Instant::now(),
@@ -161,6 +166,96 @@ impl Desktop {
             tray_ready: false,
             hidden_to_tray: false,
             close_prompt: None,
+        }
+    }
+
+    fn search_items(&self) -> Vec<search::Item> {
+        let mut items = Vec::new();
+        for (id, title, detail) in self.hosts.quick_open_items() {
+            items.push(search::Item {
+                kind: search::Kind::Host(id),
+                section: "主机",
+                title,
+                detail,
+            });
+        }
+        for (id, title, detail) in self.notes.quick_open_items() {
+            items.push(search::Item {
+                kind: search::Kind::Note(id),
+                section: "笔记",
+                title,
+                detail,
+            });
+        }
+        for (id, title, detail) in self.commands.quick_open_items() {
+            items.push(search::Item {
+                kind: search::Kind::Command(id),
+                section: "命令",
+                title,
+                detail,
+            });
+        }
+        for (index, name) in ["基础", "快捷键", "安全", "同步", "关于"]
+            .iter()
+            .enumerate()
+        {
+            items.push(search::Item {
+                kind: search::Kind::Settings(index as u8),
+                section: "设置",
+                title: (*name).into(),
+                detail: "设置分类".into(),
+            });
+        }
+        items
+    }
+
+    fn search_update(&mut self, message: search::Message) -> Task<Message> {
+        match message {
+            search::Message::Query(query) => {
+                self.search.set_query(query);
+                Task::none()
+            }
+            search::Message::Submit => {
+                let items = self.search_items();
+                if let Some(item) = self.search.first(&items) {
+                    return self.open_quick_item(item);
+                }
+                Task::none()
+            }
+            search::Message::Pick(item) => self.open_quick_item(item),
+        }
+    }
+
+    fn open_quick_item(&mut self, item: search::Item) -> Task<Message> {
+        self.search.close();
+        match item.kind {
+            search::Kind::Host(id) => {
+                let task = self.update(Message::ShowPage(Page::Hosts));
+                self.hosts.quick_open(id);
+                task
+            }
+            search::Kind::Note(id) => {
+                let task = self.update(Message::ShowPage(Page::Notes));
+                self.notes.quick_open(id);
+                task
+            }
+            search::Kind::Command(id) => {
+                let task = self.update(Message::ShowPage(Page::CommandTemplates));
+                self.commands.quick_open(id);
+                task
+            }
+            search::Kind::Settings(index) => {
+                let task = self.update(Message::ShowPage(Page::Settings));
+                let section = match index {
+                    0 => Section::Basic,
+                    1 => Section::Shortcuts,
+                    2 => Section::Security,
+                    3 => Section::Sync,
+                    _ => Section::About,
+                };
+                self.settings.update(settings::Message::Section(section));
+                task
+            }
         }
     }
 
@@ -176,6 +271,54 @@ impl Desktop {
                             &mut self.hosts,
                         );
                         self.navigate_terminal(navigation)
+                    }
+                    hosts::Effect::ConnectSplit(request) => {
+                        let navigation = self.terminals.open_ssh(
+                            request,
+                            style::is_light(&self.theme),
+                            &mut self.hosts,
+                        );
+                        if let Navigation::Select(id) = navigation {
+                            let (navigation, split) = self.terminals.update(
+                                terminal::Message::Split(terminal::SplitLayout::SideBySide),
+                                Some(id),
+                                style::is_light(&self.theme),
+                                &mut self.hosts,
+                                &self.commands,
+                            );
+                            return Task::batch([
+                                self.navigate_terminal(navigation),
+                                split.map(Message::Terminal),
+                            ]);
+                        }
+                        self.navigate_terminal(navigation)
+                    }
+                    hosts::Effect::ConnectAll(requests) => {
+                        let mut task = Task::none();
+                        for request in requests {
+                            let navigation = self.terminals.open_ssh(
+                                request,
+                                style::is_light(&self.theme),
+                                &mut self.hosts,
+                            );
+                            task = Task::batch([task, self.navigate_terminal(navigation)]);
+                        }
+                        task
+                    }
+                    hosts::Effect::OpenFiles(id) => {
+                        let Some(name) = self.hosts.host_name(id) else {
+                            return Task::none();
+                        };
+                        let pick = self
+                            .files
+                            .update(files::Message::Pick(files::HostChoice { id, name }))
+                            .map(Message::Files);
+                        self.page = Page::Files;
+                        return Task::batch([
+                            pick,
+                            self.files.enter().map(Message::Files),
+                            self.refresh_file_connection(),
+                        ]);
                     }
                     hosts::Effect::OpenSyncSettings => {
                         self.settings
@@ -308,7 +451,7 @@ impl Desktop {
                     crate::business::sync::Message::Transferred(
                         _,
                         Ok(crate::business::sync::Transfer::Restored(..))
-                    )
+                    ) | crate::business::sync::Message::AutoSynced(_, Ok(_))
                 ) {
                     self.hosts.reload();
                 }
@@ -317,10 +460,17 @@ impl Desktop {
             Message::Settings(settings::Message::MultilinePaste(policy)) => {
                 self.terminals.set_paste_policy(policy)
             }
-            Message::Settings(settings::Message::Copy(value)) => return iced::clipboard::write(value),
+            Message::Settings(settings::Message::Copy(value)) => {
+                return iced::clipboard::write(value);
+            }
             Message::Settings(settings::Message::Background(
                 edit @ (settings::BackgroundEdit::Choose | settings::BackgroundEdit::Import),
-            )) => return self.settings.import_background(matches!(edit, settings::BackgroundEdit::Choose)).map(Message::Settings),
+            )) => {
+                return self
+                    .settings
+                    .import_background(matches!(edit, settings::BackgroundEdit::Choose))
+                    .map(Message::Settings);
+            }
             Message::Settings(message) => self.update_settings(message),
             Message::Window(WindowAction::Close) | Message::RequestClose => {
                 return self.request_close();
@@ -369,29 +519,15 @@ impl Desktop {
                 ]);
             }
             Message::FocusSearch
-                if self.terminals.has_prompt() || self.terminals.has_paste_prompt() => {}
+                if self.terminals.has_prompt()
+                    || self.terminals.has_paste_prompt()
+                    || self.close_prompt.is_some() => {}
             Message::FocusSearch => {
-                if self.page == Page::CommandTemplates {
-                    return self.commands.focus_search().map(Message::Commands);
-                }
-                if self.page == Page::Notes {
-                    return self.notes.focus_search().map(Message::Notes);
-                }
-                if self.page == Page::Ai {
-                    if self.mcp_panel && self.ai_work_area < 950.0 {
-                        return Task::none();
-                    }
-                    return self.assistant.focus_search().map(Message::Assistant);
-                }
-                if self.page == Page::Settings {
-                    return self.settings.focus_search().map(Message::Settings);
-                }
-                self.terminals.discard_paste();
-                self.page = Page::Hosts;
-                if !self.hosts.dialog_open() {
-                    return self.hosts.focus_search().map(Message::Hosts);
-                }
+                self.quick_items = self.search_items();
+                return self.search.open().map(Message::Search);
             }
+            Message::Search(message) => return self.search_update(message),
+            Message::Escape if self.search.is_open() => self.search.close(),
             Message::Escape if self.close_prompt.is_some() => self.close_prompt = None,
             Message::Escape if self.terminals.has_paste_prompt() => self.terminals.discard_paste(),
             Message::Escape if self.terminals.has_prompt() => {
@@ -451,10 +587,19 @@ impl Desktop {
 
     fn confirm_close(&mut self) -> Task<Message> {
         use config::CloseBehavior;
-        let Some(prompt) = self.close_prompt else { return Task::none(); };
-        let behavior = if prompt.exit { CloseBehavior::Exit } else { CloseBehavior::Tray };
+        let Some(prompt) = self.close_prompt else {
+            return Task::none();
+        };
+        let behavior = if prompt.exit {
+            CloseBehavior::Exit
+        } else {
+            CloseBehavior::Tray
+        };
         if !self.settings.save_close_behavior(behavior) {
-            self.close_prompt = Some(ClosePrompt { save_failed: true, ..prompt });
+            self.close_prompt = Some(ClosePrompt {
+                save_failed: true,
+                ..prompt
+            });
             return Task::none();
         }
         self.close_prompt = None;
@@ -462,7 +607,9 @@ impl Desktop {
     }
 
     fn hide_to_tray(&mut self) -> Task<Message> {
-        if !self.tray_ready || (cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some()) {
+        if !self.tray_ready
+            || (cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some())
+        {
             // On Wayland winit cannot set window visibility; keep the taskbar recovery path.
             return WindowAction::Minimize.run();
         }
@@ -683,6 +830,20 @@ impl Desktop {
                     .map(|_| Message::Mcp(mcp::Message::Tick)),
             );
         }
+        if self.settings.auto_sync_enabled() {
+            subscriptions.push(
+                iced::time::every(Duration::from_secs(300)).map(|_| {
+                    Message::Settings(settings::Message::Sync(
+                        crate::business::sync::Message::AutoTick,
+                    ))
+                }),
+            );
+            subscriptions.push(window::open_events().map(|_| {
+                Message::Settings(settings::Message::Sync(
+                    crate::business::sync::Message::AutoTick,
+                ))
+            }));
+        }
         if cfg!(target_os = "linux") {
             subscriptions.push(window::events().filter_map(|(id, event)| match event {
                 window::Event::Opened { .. } | window::Event::Resized(_) => {
@@ -713,20 +874,24 @@ impl Desktop {
                 shortcuts.chord(crate::shortcuts::Action::Dismiss),
                 self.page.terminal().is_none(),
             );
-            subscriptions.push(iced::event::listen_with(|event, _, _| match event {
-                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
-                    Some((key, modifiers))
-                }
-                _ => None,
-            }).with(bindings).filter_map(|(bindings, (key, modifiers))| {
-                if bindings.1.matches(&key, modifiers) {
-                    Some(Message::Escape)
-                } else if bindings.2 && bindings.0.matches(&key, modifiers) {
-                    Some(Message::FocusSearch)
-                } else {
-                    None
-                }
-            }));
+            subscriptions.push(
+                iced::event::listen_with(|event, _, _| match event {
+                    iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                        key, modifiers, ..
+                    }) => Some((key, modifiers)),
+                    _ => None,
+                })
+                .with(bindings)
+                .filter_map(|(bindings, (key, modifiers))| {
+                    if bindings.1.matches(&key, modifiers) {
+                        Some(Message::Escape)
+                    } else if bindings.2 && bindings.0.matches(&key, modifiers) {
+                        Some(Message::FocusSearch)
+                    } else {
+                        None
+                    }
+                }),
+            );
         }
         Subscription::batch(subscriptions)
     }
@@ -754,9 +919,14 @@ impl Desktop {
 
     fn view(&self) -> Element<'_, Message> {
         let light = style::is_light(&self.theme);
-        let mut layout = column![chrome::titlebar(self.page, self.settings.shortcuts().text(crate::shortcuts::Action::Search))]
-            .width(Fill)
-            .height(Fill);
+        let mut layout = column![chrome::titlebar(
+            self.page,
+            self.settings
+                .shortcuts()
+                .text(crate::shortcuts::Action::Search)
+        )]
+        .width(Fill)
+        .height(Fill);
         let status_elapsed = self.footer_pulse.map_or(0.0, |(_, elapsed)| elapsed);
         let footer = chrome::footer(
             self.hosts.counts(),
@@ -777,10 +947,13 @@ impl Desktop {
                 .settings
                 .view(self.terminals.paste_policy())
                 .map(Message::Settings),
-            Page::Terminal(id) => self.terminals.view(id, &self.commands, self.settings.shortcuts().terminal()).map_or_else(
-                || self.hosts.view(status_elapsed).map(Message::Hosts),
-                |terminal| terminal.map(Message::Terminal),
-            ),
+            Page::Terminal(id) => self
+                .terminals
+                .view(id, &self.commands, self.settings.shortcuts().terminal())
+                .map_or_else(
+                    || self.hosts.view(status_elapsed).map(Message::Hosts),
+                    |terminal| terminal.map(Message::Terminal),
+                ),
             Page::Files => self
                 .files
                 .view(
@@ -809,7 +982,9 @@ impl Desktop {
                             self.navigation.value(),
                             self.navigation.interpolate(0.0, 1.0, self.navigation_frame),
                             self.terminals.count(),
-                            self.settings.shortcuts().text(crate::shortcuts::Action::Search),
+                            self.settings
+                                .shortcuts()
+                                .text(crate::shortcuts::Action::Search),
                         ),
                         body,
                     ]
@@ -832,6 +1007,11 @@ impl Desktop {
         } else {
             shell
         };
+        let shell = if let Some(search) = self.search.view(&self.quick_items) {
+            stack![shell, search.map(Message::Search)].into()
+        } else {
+            shell
+        };
         chrome::window_surface(shell, self.maximized)
     }
 }
@@ -847,27 +1027,49 @@ impl ClosePrompt {
         use iced::widget::{Space, checkbox, container, opaque};
         let mut body = column![
             style::heading("关闭 oShell 窗口？"),
-            style::caption("不勾选会收起到托盘，现有会话继续运行。勾选后，本次和以后点叉号都会直接退出。"),
-            checkbox(self.exit).label("以后直接退出")
+            style::caption(
+                "不勾选会收起到托盘，现有会话继续运行。勾选后，本次和以后点叉号都会直接退出。"
+            ),
+            checkbox(self.exit)
+                .label(crate::i18n::localize("以后直接退出"))
                 .font(config::typography().font())
                 .text_shaping(iced::widget::text::Shaping::Advanced)
                 .text_line_height(style::line_height())
                 .on_toggle(Message::ChooseExit),
-        ].spacing(14);
+        ]
+        .spacing(14);
         if self.save_failed {
             body = body.push(style::caption("无法保存设置，窗口未关闭。"));
         }
-        body = body.push(row![
-            Space::new().width(Fill),
-            style::control::button(style::ui_text("取消")).style(style::quiet)
-                .padding([8, 12]).on_press(Message::CancelClose),
-            style::control::button(style::ui_text(if self.exit { "直接退出" } else { "收起到托盘" }))
-                .style(style::primary).padding([8, 12]).on_press(Message::ConfirmClose),
-        ].spacing(7));
-        let panel = container(body).padding(19).width(Fill).max_width(480)
+        body = body.push(
+            row![
+                Space::new().width(Fill),
+                style::control::button(style::ui_text("取消"))
+                    .style(style::quiet)
+                    .padding([8, 12])
+                    .on_press(Message::CancelClose),
+                style::control::button(style::ui_text(if self.exit {
+                    "直接退出"
+                } else {
+                    "收起到托盘"
+                }))
+                .style(style::primary)
+                .padding([8, 12])
+                .on_press(Message::ConfirmClose),
+            ]
+            .spacing(7),
+        );
+        let panel = container(body)
+            .padding(19)
+            .width(Fill)
+            .max_width(480)
             .style(|theme| style::card(theme, style::PANEL, 11));
-        opaque(container(panel).center(Fill).padding(16)
-            .style(|theme| style::surface(theme, style::SCRIM, 0)))
+        opaque(
+            container(panel)
+                .center(Fill)
+                .padding(16)
+                .style(|theme| style::surface(theme, style::SCRIM, 0)),
+        )
     }
 }
 

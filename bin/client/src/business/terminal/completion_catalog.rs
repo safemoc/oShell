@@ -163,7 +163,7 @@ impl Catalog {
         self.recent.truncate(RECENT_LIMIT);
     }
 
-    pub(super) fn list(&self, input: &str, library: &Commands) -> Vec<Suggestion> {
+    pub(super) fn list(&self, input: &str, library: &Commands, local: bool) -> Vec<Suggestion> {
         let mut result = vec![];
         let mut seen = BTreeSet::new();
         let mut push = |command: String, hint: String| {
@@ -177,70 +177,72 @@ impl Catalog {
         };
         // Reserve up to three leading slots for matching recent commands, without skipping
         // levels in the Docker/APT command tree. Only the sanitized in-memory paths are used.
-        for entry in self
-            .recent
-            .iter()
-            .filter(|entry| {
-                entry.strip_prefix(input).is_some_and(|suffix| {
-                    if suffix.is_empty() {
-                        return !entry.contains(' ');
-                    }
-                    !suffix.trim_start_matches(' ').contains(' ')
+        if local {
+            for entry in self
+                .recent
+                .iter()
+                .filter(|entry| {
+                    entry.strip_prefix(input).is_some_and(|suffix| {
+                        if suffix.is_empty() {
+                            return !entry.contains(' ');
+                        }
+                        !suffix.trim_start_matches(' ').contains(' ')
+                    })
                 })
-            })
-            .take(3)
-        {
-            push(format!("{entry} "), "最近使用".into());
-        }
-        if input.len() < "docker".len() && "docker".starts_with(input) {
-            push("docker ".into(), "Docker · 管理容器和镜像".into());
-        }
-        for (root, hint) in [
-            ("apt", "APT · 管理 Debian / Ubuntu 软件包"),
-            ("apt-cache", "APT · 查询软件包缓存"),
-            ("sudo apt", "APT · 以管理员身份管理软件包"),
-        ] {
-            if (root != "sudo apt" || input.starts_with("sudo a"))
-                && input.len() < root.len()
-                && root.starts_with(input)
+                .take(3)
             {
-                push(format!("{root} "), hint.into());
+                push(format!("{entry} "), "最近使用".into());
             }
-        }
-        for parent in [
-            "sudo apt list",
-            "apt list",
-            "sudo apt",
-            "apt-cache",
-            "apt",
-            "docker image",
-            "docker container",
-            "docker compose",
-            "docker network",
-            "docker volume",
-            "docker",
-        ] {
-            if input == parent
-                || input
-                    .strip_prefix(parent)
-                    .is_some_and(|s| s.starts_with(' ') && !s[1..].contains(' '))
-            {
-                for (name, hint) in children(parent) {
-                    let path = format!("{parent} {name}");
-                    let hint = if self.recent.contains(&path) {
-                        format!("{hint} · 最近使用")
-                    } else {
-                        (*hint).into()
-                    };
-                    push(format!("{path} "), hint);
+            if input.len() < "docker".len() && "docker".starts_with(input) {
+                push("docker ".into(), "Docker · 管理容器和镜像".into());
+            }
+            for (root, hint) in [
+                ("apt", "APT · 管理 Debian / Ubuntu 软件包"),
+                ("apt-cache", "APT · 查询软件包缓存"),
+                ("sudo apt", "APT · 以管理员身份管理软件包"),
+            ] {
+                if (root != "sudo apt" || input.starts_with("sudo a"))
+                    && input.len() < root.len()
+                    && root.starts_with(input)
+                {
+                    push(format!("{root} "), hint.into());
                 }
-                break;
+            }
+            for parent in [
+                "sudo apt list",
+                "apt list",
+                "sudo apt",
+                "apt-cache",
+                "apt",
+                "docker image",
+                "docker container",
+                "docker compose",
+                "docker network",
+                "docker volume",
+                "docker",
+            ] {
+                if input == parent
+                    || input
+                        .strip_prefix(parent)
+                        .is_some_and(|s| s.starts_with(' ') && !s[1..].contains(' '))
+                {
+                    for (name, hint) in children(parent) {
+                        let path = format!("{parent} {name}");
+                        let hint = if self.recent.contains(&path) {
+                            format!("{hint} · 最近使用")
+                        } else {
+                            (*hint).into()
+                        };
+                        push(format!("{path} "), hint);
+                    }
+                    break;
+                }
             }
         }
         for (name, command) in library.completions(input) {
             push(command.into(), format!("命令库 · {name}"));
         }
-        if !input.contains(' ') {
+        if local && !input.contains(' ') {
             for name in self
                 .executables
                 .range(input.to_owned()..)
@@ -321,15 +323,15 @@ mod tests {
         let mut c = Catalog::default();
         c.executables.insert("dot".into());
         let library = Commands::default();
-        let list = c.list("do", &library);
+        let list = c.list("do", &library, true);
         assert_eq!(list[0].command, "docker ");
         assert!(list.iter().any(|s| s.command == "dot "));
         for input in ["docker", "docker "] {
-            let list = c.list(input, &library);
+            let list = c.list(input, &library, true);
             assert_eq!(list[0].command, "docker image ");
             assert_eq!(list[1].command, "docker run ");
         }
-        let list = c.list("docker image ", &library);
+        let list = c.list("docker image ", &library, true);
         assert_eq!(list[0].command, "docker image ls ");
         assert_eq!(list[1].command, "docker image rm ");
         assert_eq!(list[2].command, "docker image pull ");
@@ -351,7 +353,7 @@ mod tests {
             ("apt-cache p", "apt-cache policy "),
             ("sudo apt pu", "sudo apt purge "),
         ] {
-            let results = catalog.list(input, &library);
+            let results = catalog.list(input, &library, true);
             assert_eq!(results[0].command, expected, "{input}");
             assert!(
                 results
@@ -359,7 +361,7 @@ mod tests {
                     .all(|item| !item.command.contains("{{") && !item.command.contains(" -y"))
             );
         }
-        assert!(catalog.list("apt install pr", &library).is_empty());
+        assert!(catalog.list("apt install pr", &library, true).is_empty());
     }
 
     #[test]
@@ -372,14 +374,30 @@ mod tests {
         c.record("private-token");
         assert_eq!(c.recent, ["curl", "docker image pull"]);
         let library = Commands::default();
-        let results = c.list("docker image ", &library);
+        let results = c.list("docker image ", &library, true);
         assert_eq!(results[0].command, "docker image pull ");
         assert_eq!(results[0].hint, "最近使用");
-        assert_eq!(c.list("cu", &library)[0].hint, "最近使用");
+        assert_eq!(c.list("cu", &library, true)[0].hint, "最近使用");
         assert!(
-            !c.list("docker ", &library)
+            !c.list("docker ", &library, true)
                 .iter()
                 .any(|item| item.command == "docker image pull ")
         );
+    }
+
+    #[test]
+    fn remote_completion_only_uses_command_library() {
+        let mut catalog = Catalog::default();
+        catalog.executables.insert("curl".into());
+        catalog.record("curl --header Authorization:private http://example.test");
+        let library = Commands::default();
+        for input in ["c", "do"] {
+            assert!(
+                catalog
+                    .list(input, &library, false)
+                    .iter()
+                    .all(|item| item.hint.starts_with("命令库"))
+            );
+        }
     }
 }

@@ -45,10 +45,24 @@ impl UiColor {
         } else {
             let base = self.for_mode(light);
             let canvas = CANVAS.for_mode(light);
-            let toned = Color { a: 1.0, ..theme.palette().background };
-            if toned != canvas && [CANVAS, SIDEBAR, HOSTS_PANEL, LARGE_PANEL, TERMINAL_CANVAS,
-                TERMINAL_MONITOR_PANEL, PANEL, FIELD, BORDER]
-                .iter().any(|role| role.dark == self.dark && role.light == self.light)
+            let toned = Color {
+                a: 1.0,
+                ..theme.palette().background
+            };
+            if toned != canvas
+                && [
+                    CANVAS,
+                    SIDEBAR,
+                    HOSTS_PANEL,
+                    LARGE_PANEL,
+                    TERMINAL_CANVAS,
+                    TERMINAL_MONITOR_PANEL,
+                    PANEL,
+                    FIELD,
+                    BORDER,
+                ]
+                .iter()
+                .any(|role| role.dark == self.dark && role.light == self.light)
             {
                 tone_surface(base, canvas, toned)
             } else {
@@ -158,11 +172,14 @@ pub(crate) fn accent_swatch(accent: config::Accent) -> Color {
 }
 
 fn tone_surface(base: Color, neutral: Color, toned: Color) -> Color {
-    Color { a: base.a, ..Color::from_rgb(
-        (base.r + toned.r - neutral.r).clamp(0.0, 1.0),
-        (base.g + toned.g - neutral.g).clamp(0.0, 1.0),
-        (base.b + toned.b - neutral.b).clamp(0.0, 1.0),
-    ) }
+    Color {
+        a: base.a,
+        ..Color::from_rgb(
+            (base.r + toned.r - neutral.r).clamp(0.0, 1.0),
+            (base.g + toned.g - neutral.g).clamp(0.0, 1.0),
+            (base.b + toned.b - neutral.b).clamp(0.0, 1.0),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -191,7 +208,10 @@ pub(super) fn theme_with_panel_opacity(appearance: config::Appearance, panel_opa
     Theme::custom(
         if light { "oShell Light" } else { "oShell Dark" },
         Palette {
-            background: Color { a: f32::from(panel_opacity) / 100.0, ..background },
+            background: Color {
+                a: f32::from(panel_opacity) / 100.0,
+                ..background
+            },
             text: TEXT.for_mode(light),
             primary,
             success: SUCCESS.for_mode(light),
@@ -282,18 +302,37 @@ pub(crate) fn line_height() -> text::LineHeight {
     text::LineHeight::Relative(config::typography().line_height)
 }
 
-pub(crate) fn ui_text<'a>(value: impl text::IntoFragment<'a>) -> text::Text<'a> {
-    text(value)
+pub(crate) fn ui_text<'a>(value: impl Into<String>) -> text::Text<'a> {
+    raw_text(crate::i18n::localize(&value.into()))
+}
+
+/// User data (host names, notes, commands, file names) must never be translated.
+pub(crate) fn raw_text<'a>(value: impl Into<String>) -> text::Text<'a> {
+    text(value.into())
         .font(config::typography().font())
         .line_height(line_height())
         .shaping(text::Shaping::Advanced)
+}
+
+pub(crate) fn raw_heading<'a>(value: impl Into<String>) -> text::Text<'a> {
+    raw_text(value)
+        .font(Font {
+            weight: font::Weight::Semibold,
+            ..config::typography().font()
+        })
+        .style(TEXT.text_style())
+}
+
+pub(crate) fn raw_caption<'a>(value: impl Into<String>) -> text::Text<'a> {
+    raw_text(value).style(MUTED.text_style())
 }
 
 pub(crate) fn ui_input<'a, Message: Clone>(
     placeholder: &str,
     value: &str,
 ) -> text_input::TextInput<'a, Message> {
-    text_input(placeholder, value)
+    let placeholder = crate::i18n::localize(placeholder);
+    text_input(&placeholder, value)
         .font(config::typography().font())
         .line_height(line_height())
 }
@@ -366,7 +405,7 @@ fn picker_menu(theme: &Theme) -> menu::Style {
     }
 }
 
-pub(crate) fn heading<'a>(value: impl text::IntoFragment<'a>) -> text::Text<'a> {
+pub(crate) fn heading<'a>(value: impl Into<String>) -> text::Text<'a> {
     ui_text(value)
         .font(Font {
             weight: font::Weight::Semibold,
@@ -375,7 +414,7 @@ pub(crate) fn heading<'a>(value: impl text::IntoFragment<'a>) -> text::Text<'a> 
         .style(TEXT.text_style())
 }
 
-pub(crate) fn section_heading<'a>(value: impl text::IntoFragment<'a>) -> text::Text<'a> {
+pub(crate) fn section_heading<'a>(value: impl Into<String>) -> text::Text<'a> {
     heading(value)
         .font(Font {
             weight: font::Weight::Bold,
@@ -384,7 +423,7 @@ pub(crate) fn section_heading<'a>(value: impl text::IntoFragment<'a>) -> text::T
         .style(MUTED.text_style())
 }
 
-pub(crate) fn caption<'a>(value: impl text::IntoFragment<'a>) -> text::Text<'a> {
+pub(crate) fn caption<'a>(value: impl Into<String>) -> text::Text<'a> {
     ui_text(value).style(MUTED.text_style())
 }
 
@@ -541,7 +580,9 @@ pub(crate) fn icon<'a, M: 'a>(kind: Icon, color: impl Into<UiColor>, size: u32) 
         Icon::Check => "m5 12 4 4L19 6",
         Icon::Server => "M4 3h16v7H4zM4 14h16v7H4zM8 7h.01M8 18h.01M13 7h4M13 18h4",
         Icon::Tag => "M3 4h8l10 10-7 7L3 10zM7.5 8h.01",
-        Icon::Star | Icon::StarFilled => "m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-2.9-5.6 2.9 1.1-6.2L3 9.6l6.2-.9z",
+        Icon::Star | Icon::StarFilled => {
+            "m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-2.9-5.6 2.9 1.1-6.2L3 9.6l6.2-.9z"
+        }
         Icon::Clock => "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0zM12 7v5l3 2",
         Icon::Offline => "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0zM6 18 18 6",
         Icon::More => "M5 12h.1M12 12h.1M19 12h.1",
@@ -643,11 +684,23 @@ mod appearance_tests {
 
     #[test]
     fn additional_themes_change_surfaces_without_overriding_custom_accents() {
-        for tone in [config::PaletteTone::Ocean, config::PaletteTone::Fog, config::PaletteTone::Warm] {
+        for tone in [
+            config::PaletteTone::Ocean,
+            config::PaletteTone::Fog,
+            config::PaletteTone::Warm,
+        ] {
             let light = tone.is_light().unwrap();
             let accent = Some(config::Accent(0, 128, 255));
-            let themed = theme(config::Appearance { light, tone, accent });
-            let neutral = theme(config::Appearance { light, accent, ..config::Appearance::default() });
+            let themed = theme(config::Appearance {
+                light,
+                tone,
+                accent,
+            });
+            let neutral = theme(config::Appearance {
+                light,
+                accent,
+                ..config::Appearance::default()
+            });
             assert_eq!(is_light(&themed), light);
             assert_ne!(PANEL.resolve(&themed), PANEL.resolve(&neutral));
             assert!(contrast(ACCENT.resolve(&themed), FIELD.resolve(&themed)) >= 4.5);

@@ -3,7 +3,7 @@ use super::{
     PANEL, Path, PathBuf, RED, ROWS, Space, Task, Wrapping, action_row, caption, compact_action,
     container, file_action_prompt, heading, host_picker, icon, modified, mouse_area,
     navigation_row, pane_card, pane_heading, readable_size, rule, scrollable, style, surface,
-    table_header, thin_rule, ui_input, ui_text,
+    raw_caption, raw_text, table_header, thin_rule, ui_input,
 };
 use crate::system::ssh::Endpoint;
 use crate::system::transfer::sftp::{self, Directory, Entry as RemoteEntry, Target};
@@ -264,8 +264,8 @@ impl Files {
             let label = hosts
                 .iter()
                 .find(|h| Some(h.id) == self.remote)
-                .map_or_else(|| "SSH 主机".into(), |host| host.name.clone());
-            container(caption(label).wrapping(Wrapping::None))
+                .map_or_else(|| crate::i18n::localize("SSH 主机"), |host| host.name.clone());
+            container(raw_caption(label).wrapping(Wrapping::None))
                 .padding([6, 8])
                 .width(Fill)
                 .clip(true)
@@ -337,7 +337,7 @@ impl Files {
         let actions = action_row([
             (
                 "下载",
-                (self.sftp.selected_file().is_some()
+                (self.sftp.selected_entry().is_some()
                     && self.sftp.can_transfer()
                     && self.listing.is_some()
                     && !self.loading
@@ -418,7 +418,7 @@ impl Files {
                 if folder { GOLD } else { MUTED },
                 14
             ),
-            ui_text(&entry.name).wrapping(Wrapping::None).width(Fill),
+            raw_text(&entry.name).wrapping(Wrapping::None).width(Fill),
         ]
         .spacing(6)
         .width(Fill)
@@ -699,32 +699,34 @@ impl Pane {
             self.test_notice = Some(result);
         }
     }
-    fn selected_file(&self) -> Option<&RemoteEntry> {
+    fn selected_entry(&self) -> Option<&RemoteEntry> {
         let path = self.selected.as_ref()?;
         self.directory
             .as_ref()?
             .entries
             .iter()
-            .find(|entry| &entry.path == path && entry.kind == Kind::File)
+            .find(|entry| &entry.path == path && matches!(entry.kind, Kind::File | Kind::Folder))
     }
 
-    pub(super) fn upload(&mut self, source: PathBuf) -> Task<Message> {
+    pub(super) fn upload(&mut self, source: PathBuf, kind: Kind) -> Task<Message> {
         let Some(target) = self.target.clone().filter(|_| self.can_transfer()) else {
             return Task::none();
         };
-        let Some(dest) = source
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| sftp::child(&self.current(), name))
-        else {
+        let Some(name) = source.file_name().and_then(|name| name.to_str()) else {
             self.error = Some("不支持此文件名。".into());
             return Task::none();
         };
+        if sftp::child(&self.current(), name).is_none() {
+            self.error = Some("不支持此文件名。".into());
+            return Task::none();
+        }
+        let dest_dir = self.current();
         let nonce = self.start_transfer();
         Task::perform(
             async move {
-                sftp::upload(target, source, dest)
+                sftp::upload_tree(target, source, dest_dir, kind)
                     .await
+                    .map(|report| (report.bytes, report.files, report.skipped))
                     .map_err(|e| e.to_string())
             },
             move |r| Message::TransferDone(nonce, Direction::Upload, r),
@@ -735,7 +737,7 @@ impl Pane {
         let Some(target) = self.target.clone().filter(|_| self.can_transfer()) else {
             return Task::none();
         };
-        let Some(entry) = self.selected_file() else {
+        let Some(entry) = self.selected_entry() else {
             return Task::none();
         };
         let component = Path::new(&entry.name);
@@ -749,12 +751,14 @@ impl Pane {
             return Task::none();
         }
         let source = entry.path.clone();
+        let kind = entry.kind;
         let dest = folder.join(component);
         let nonce = self.start_transfer();
         Task::perform(
             async move {
-                sftp::download(target, source, dest)
+                sftp::download_tree(target, source, dest, kind)
                     .await
+                    .map(|report| (report.bytes, report.files, report.skipped))
                     .map_err(|e| e.to_string())
             },
             move |r| Message::TransferDone(nonce, Direction::Download, r),
@@ -771,23 +775,27 @@ impl Pane {
         &mut self,
         nonce: u64,
         direction: Direction,
-        result: Result<u64, String>,
+        result: Result<(u64, usize, usize), String>,
     ) -> bool {
         if nonce != self.nonce {
             return false;
         }
         self.transferring = false;
-        let label = match direction {
+        let label = crate::i18n::localize(match direction {
             Direction::Upload => "上传",
             Direction::Download => "下载",
-        };
+        });
         match result {
-            Ok(bytes) => {
-                self.notice = Some(format!("{label}完成 · {}", readable_size(bytes)));
+            Ok((bytes, files, skipped)) => {
+                let mut notice = format!("{label}完成 · {files} 个文件 · {}", readable_size(bytes));
+                if skipped > 0 {
+                    notice.push_str(&crate::i18n::localize(&format!(" · 跳过 {skipped} 个同名或不支持条目")));
+                }
+                self.notice = Some(notice);
                 true
             }
             Err(error) => {
-                self.error = Some(format!("{label}失败：{error}"));
+                self.error = Some(format!("{label}失败：{}", crate::i18n::localize(&error)));
                 false
             }
         }

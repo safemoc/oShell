@@ -1,4 +1,5 @@
 use crate::config::{CloseBehavior, MultilinePaste};
+use crate::i18n::Language;
 use crate::shortcuts::{Action as ShortcutAction, Bindings as ShortcutBindings};
 use crate::style::{self as style, control::button};
 mod appearance;
@@ -11,7 +12,7 @@ use appearance::Preferences;
 
 use iced::{
     Element, Fill, Task,
-    widget::{column, container, operation, row, rule, scrollable},
+    widget::{column, container, row, rule, scrollable},
 };
 
 use super::sync;
@@ -70,7 +71,8 @@ impl Section {
             Self::Sync => "同步 sync",
             Self::About => "版本 about version",
         };
-        self.name().contains(query) || alias.contains(query)
+        let name = crate::i18n::search_terms(self.name());
+        name.contains(query) || alias.contains(query)
     }
 }
 
@@ -107,6 +109,8 @@ pub(crate) enum Message {
     MultilinePaste(MultilinePaste),
     Highlight(highlights::Message),
     Startup(Startup),
+    Gpu(crate::config::GpuMode),
+    Language(Language),
     CloseBehavior(CloseBehavior),
     ConfigPath(String),
     ShortcutEdited(ShortcutAction, String),
@@ -127,6 +131,8 @@ pub(crate) struct Settings {
     highlights: highlights::Editor,
     sync: sync::Settings,
     startup: Result<Startup, String>,
+    gpu: crate::config::GpuMode,
+    language: Language,
     config_path: String,
     config_pending: bool,
     config_notice: String,
@@ -149,6 +155,8 @@ impl Default for Settings {
             highlights: highlights::Editor::default(),
             sync: sync::Settings::default(),
             startup: autostart::get().map_err(|error| error.to_string()),
+            gpu: crate::config::gpu_mode(),
+            language: crate::config::language(),
             config_path: String::new(),
             config_pending: false,
             config_notice: String::new(),
@@ -212,7 +220,8 @@ impl Settings {
             self.config_pending = false;
             self.config_notice.clear();
             self.background.abandon_draft();
-            if self.entry == Some("高亮设置") && !matches!(message, Message::Open("高亮设置")) {
+            if self.entry == Some("高亮设置") && !matches!(message, Message::Open("高亮设置"))
+            {
                 self.highlights.discard();
             }
         }
@@ -259,8 +268,28 @@ impl Settings {
                     Err(error) => format!("未保存：{error}"),
                 };
             }
+            Message::Language(value) => {
+                self.config_notice = match crate::config::save_language(value) {
+                    Ok(()) => {
+                        self.language = value;
+                        crate::i18n::set_language(value);
+                        "已保存，立即生效。".into()
+                    }
+                    Err(error) => format!("未保存：{error}"),
+                };
+            }
+            Message::Gpu(value) => {
+                self.config_notice = match crate::config::save_gpu_mode(value) {
+                    Ok(()) => {
+                        self.gpu = value;
+                        "已保存，重启 oShell 后生效；硬件不可用时会自动回退。".into()
+                    }
+                    Err(error) => format!("未保存：{error}"),
+                };
+            }
             Message::ShortcutEdited(action, value) => {
-                self.shortcut_draft.change(action, value.chars().take(64).collect());
+                self.shortcut_draft
+                    .change(action, value.chars().take(64).collect());
                 self.shortcut_notice.clear();
             }
             Message::SaveShortcuts | Message::ResetShortcuts => {
@@ -318,8 +347,11 @@ impl Settings {
                     self.shortcut_draft = self.shortcuts.clone();
                     self.shortcut_notice.clear();
                 }
-                let (palette, font, paste, close_behavior) = config::saved_preferences();
+                let (palette, font, paste, close_behavior, gpu) = config::saved_preferences();
                 self.close_behavior = close_behavior;
+                self.gpu = gpu;
+                self.language = config::language();
+                crate::i18n::set_language(self.language);
                 self.appearance.replace_saved(palette, &font);
                 self.imported_paste = Some(paste);
                 "已保存。主题与粘贴规则即刻生效，字体重启后生效。".into()
@@ -388,7 +420,7 @@ impl Settings {
                 "开启后，点右上角叉号会直接退出并结束会话；关闭后，点叉号只收起窗口，终端继续运行。"
             ),
             iced::widget::toggler(self.close_behavior == CloseBehavior::Exit)
-                .label("点叉号时直接退出")
+                .label(crate::i18n::localize("点叉号时直接退出"))
                 .font(crate::config::typography().font())
                 .text_shaping(iced::widget::text::Shaping::Advanced)
                 .text_line_height(style::line_height())
@@ -463,14 +495,17 @@ impl Settings {
         self.sync.update(message).map(Message::Sync)
     }
 
-    pub(crate) fn leave(&mut self) {
-        if self.entry == Some("高亮设置") { self.highlights.discard(); self.entry = None; }
-        self.sync.discard_input();
-        self.config_pending = false;
+    pub(crate) fn auto_sync_enabled(&self) -> bool {
+        self.sync.auto_sync_enabled()
     }
 
-    pub(crate) fn focus_search(&self) -> Task<Message> {
-        operation::focus(iced::widget::Id::new(SEARCH_ID))
+    pub(crate) fn leave(&mut self) {
+        if self.entry == Some("高亮设置") {
+            self.highlights.discard();
+            self.entry = None;
+        }
+        self.sync.discard_input();
+        self.config_pending = false;
     }
 
     pub(crate) fn view(&self, paste: MultilinePaste) -> Element<'_, Message> {
@@ -537,7 +572,9 @@ impl Settings {
                     ui_input("例如 Ctrl+K", self.shortcut_draft.text(action))
                         .on_input(move |value| Message::ShortcutEdited(action, value))
                         .width(180),
-                ].spacing(12).align_y(iced::Center),
+                ]
+                .spacing(12)
+                .align_y(iced::Center),
             );
         }
         view.push(row![action("保存", Message::SaveShortcuts),
@@ -554,7 +591,7 @@ impl Settings {
                 caption(
                     "首次 SSH 连接需核对主机指纹。已保存的 SSH 密码和 AI API Key 使用操作系统凭据库。"
                 ),
-                ui_text(format!("当前多行粘贴规则：{}", paste.title())),
+                ui_text(format!("当前多行粘贴规则：{}", crate::i18n::localize(paste.title()))),
                 action("调整多行粘贴", Message::Open("多行粘贴")),
                 action("查看加密备份设置", Message::Section(Section::Sync)),
             ],
@@ -565,11 +602,11 @@ impl Settings {
                     "当前系统：{} / {} · {}版",
                     std::env::consts::OS,
                     std::env::consts::ARCH,
-                    if cfg!(debug_assertions) {
+                    crate::i18n::localize(if cfg!(debug_assertions) {
                         "调试"
                     } else {
                         "正式"
-                    }
+                    })
                 )),
                 action(
                     "复制版本信息",
@@ -599,7 +636,7 @@ impl Settings {
         } else if self.section == Section::About {
             "关于 oShell".to_owned()
         } else {
-            format!("{}设置", self.section.name())
+            format!("{}设置", crate::i18n::localize(self.section.name()))
         };
         let glyph = if query.is_empty() {
             self.section.glyph()
@@ -640,20 +677,41 @@ impl Settings {
                 "导入配置文件" | "导出配置文件" | "恢复应用设置" => {
                     self.config_view(entry)
                 }
-                "背景媒体" | "背景不透明度" | "内容底色不透明度" | "填充方式" | "背景位置" =>
-                    self.background.view(entry).map(Message::Background),
+                "背景媒体" | "背景不透明度" | "内容底色不透明度" | "填充方式" | "背景位置" => {
+                    self.background.view(entry).map(Message::Background)
+                }
                 "多行粘贴" => paste_view(paste),
                 "开机启动" => self.startup_view(),
                 "直接退出" => self.close_behavior_view(),
                 "GPU 硬件加速" => column![
                     heading("GPU 硬件加速"),
-                    caption("当前沿用系统自动选择渲染方式，暂不提供手动开关。")
+                    caption("开启时优先使用 GPU，硬件不可用时自动回退软件渲染；关闭后使用软件渲染。修改需要重启 oShell 生效。"),
+                    iced::widget::toggler(self.gpu == crate::config::GpuMode::Auto)
+                        .label(crate::i18n::localize("启用 GPU 硬件加速"))
+                        .font(crate::config::typography().font())
+                        .text_shaping(iced::widget::text::Shaping::Advanced)
+                        .text_line_height(style::line_height())
+                        .on_toggle(|enabled| Message::Gpu(if enabled {
+                            crate::config::GpuMode::Auto
+                        } else {
+                            crate::config::GpuMode::Software
+                        })),
+                    caption(&self.config_notice),
                 ]
                 .spacing(12)
                 .into(),
                 "界面语言" => column![
                     heading("界面语言"),
-                    caption("当前界面使用简体中文；暂未提供其他语言。")
+                    caption("选择界面语言，切换立即生效并保存到本机配置。"),
+                    row(Language::ALL.map(|language| {
+                        button(ui_text(language.name()))
+                            .style(if language == self.language { selected } else { secondary })
+                            .padding([7, 10])
+                            .on_press(Message::Language(language))
+                            .into()
+                    }))
+                    .spacing(8),
+                    caption(&self.config_notice),
                 ]
                 .spacing(12)
                 .into(),
@@ -724,7 +782,10 @@ fn matched_entries(query: &str) -> impl Iterator<Item = (&'static str, &'static 
         entries
             .iter()
             .copied()
-            .filter(move |entry| group.contains(query) || entry.to_lowercase().contains(query))
+            .filter(move |entry| {
+                crate::i18n::search_terms(group).contains(query)
+                    || crate::i18n::search_terms(entry).to_lowercase().contains(query)
+            })
             .map(move |entry| (group, entry))
     })
 }
@@ -787,7 +848,7 @@ fn option_panel(
 }
 
 fn settings_label(label: &'static str) -> iced::widget::Text<'static> {
-    if label.contains("背景") {
+    if crate::i18n::language() == Language::Chinese && label.contains("背景") {
         // Shape these plain Han labels directly with the bundled CJK font.
         // The advanced shaping path on the variable face can overlap 背 and 景.
         ui_text(label)

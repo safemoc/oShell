@@ -1,8 +1,10 @@
-use super::{Edit, Field, Kind, Message, Profile, QueryResult, Workspace, age};
+use super::{
+    Edit, ExportFormat, Field, Kind, Message, Profile, Workspace, age,
+};
 use crate::style::control::button;
 use crate::style::{
     self, FIELD, Icon, MUTED, PANEL, RED, SUCCESS, caption, heading, icon, primary, quiet,
-    secondary, selected, surface, ui_input, ui_text,
+    raw_caption, raw_heading, raw_text, secondary, selected, surface, ui_input, ui_text,
 };
 use iced::{
     Center, Element, Fill, Length,
@@ -25,32 +27,33 @@ pub(super) fn render(ws: &Workspace) -> View<'_> {
     if ws.profiles.is_empty() {
         hosts = hosts.push(caption("还没有数据库连接").size(style::type_size(style::Type::Body)));
     }
+    let mut grouped: std::collections::BTreeMap<&str, Vec<&Profile>> =
+        std::collections::BTreeMap::new();
     for profile in &ws.profiles {
-        let chosen = ws.selected.as_deref() == Some(&profile.id);
-        let state = if chosen && ws.session.is_some() {
-            SUCCESS
-        } else {
-            MUTED
-        };
+        grouped.entry(profile.group.as_str()).or_default().push(profile);
+    }
+    let ungrouped = grouped.remove("").unwrap_or_default();
+    for (group, profiles) in grouped {
         hosts = hosts.push(
-            button(
-                row![
-                    style::leading_icon(Icon::Database, state),
-                    column![
-                        heading(short(&profile.name, 15)).size(style::type_size(style::Type::Body)),
-                        caption(profile.kind.to_string())
-                            .size(style::type_size(style::Type::Small)),
-                    ]
-                    .spacing(3),
-                ]
-                .spacing(u32::from(style::SPACE_SM))
-                .align_y(iced::Top),
-            )
-            .width(Fill)
-            .padding([7, 8])
-            .style(if chosen { selected } else { quiet })
-            .on_press_maybe(ws.busy.is_none().then(|| Message::Pick(profile.id.clone()))),
+            raw_caption(group)
+                .size(style::type_size(style::Type::Small))
+                .style(MUTED.text_style()),
         );
+        for profile in profiles {
+            hosts = hosts.push(profile_row(ws, profile));
+        }
+    }
+    if !ungrouped.is_empty() {
+        if !ws.profiles.iter().all(|p| p.group.is_empty()) {
+            hosts = hosts.push(
+                caption("未分组")
+                    .size(style::type_size(style::Type::Small))
+                    .style(MUTED.text_style()),
+            );
+        }
+        for profile in ungrouped {
+            hosts = hosts.push(profile_row(ws, profile));
+        }
     }
     let connections = style::panel::pane(
         container(column![header, scrollable(hosts).height(Fill)].spacing(8))
@@ -111,6 +114,7 @@ fn profile_form(edit: &Edit, enabled: bool) -> View<'_> {
     let mut form = column![
         heading("数据库连接").size(style::type_size(style::Type::Section)),
         field("名称", &p.name, Field::Name),
+        field("分组（可选）", &p.group, Field::Group),
         caption("数据库类型").size(style::type_size(style::Type::Body)),
         pick_list(
             [Kind::Pg, Kind::MySql, Kind::Sqlite],
@@ -142,14 +146,14 @@ fn profile_form(edit: &Edit, enabled: bool) -> View<'_> {
             .push(field("用户名", &p.user, Field::User))
             .push(
                 checkbox(p.loopback)
-                    .label("回环测试允许关闭 TLS")
+                    .label(crate::i18n::localize("回环测试允许关闭 TLS"))
                     .on_toggle(Message::Loopback),
             );
     }
     form = form
         .push(
             checkbox(p.read_only)
-                .label("只读连接（默认）")
+                .label(crate::i18n::localize("只读连接（默认）"))
                 .on_toggle(Message::ReadOnly),
         )
         .push(
@@ -196,7 +200,7 @@ fn connection_bar<'a>(ws: &'a Workspace, p: &'a Profile) -> View<'a> {
     let mut area = column![
         row![
             column![
-                heading(&p.name).size(style::type_size(style::Type::Section)),
+                raw_heading(&p.name).size(style::type_size(style::Type::Section)),
                 caption(label).size(style::type_size(style::Type::Small))
             ]
             .width(Fill)
@@ -235,6 +239,7 @@ fn editor(ws: &Workspace) -> View<'_> {
     let top = row![
         heading("SQL 编辑器").width(Fill),
         caption("每次运行一条 SQL").size(style::type_size(style::Type::Small)),
+        action("格式化", Message::Format, ws.busy.is_none(), false),
         action("执行 SQL", Message::Execute, can_execute, true),
     ]
     .spacing(8)
@@ -259,6 +264,9 @@ fn output(ws: &Workspace) -> View<'_> {
         )
         .style(if ws.show_history { selected } else { quiet })
         .on_press(Message::ShowHistory(true)),
+        button(heading("结构").size(style::type_size(style::Type::Body)))
+            .style(if ws.show_schema { selected } else { quiet })
+            .on_press(Message::ShowSchema(true)),
         Space::new().width(Fill),
     ]
     .spacing(6)
@@ -266,10 +274,12 @@ fn output(ws: &Workspace) -> View<'_> {
     column![
         switch,
         rule::horizontal(1),
-        if ws.show_history {
+        if ws.show_schema {
+            schema(ws)
+        } else if ws.show_history {
             history(ws)
         } else {
-            result(ws.result.as_ref())
+            result(ws)
         }
     ]
     .spacing(5)
@@ -307,7 +317,7 @@ fn history(ws: &Workspace) -> View<'_> {
     for (i, item) in ws.log.iter().enumerate() {
         let info = format!(
             "{} · {}",
-            if item.ok { "成功" } else { "失败" },
+            crate::i18n::localize(if item.ok { "成功" } else { "失败" }),
             age(item.timestamp)
         );
         history = history.push(
@@ -330,8 +340,8 @@ fn history(ws: &Workspace) -> View<'_> {
     scrollable(history).height(Fill).into()
 }
 
-fn result(output: Option<&QueryResult>) -> View<'_> {
-    let Some(output) = output else {
+fn result(ws: &Workspace) -> View<'_> {
+    let Some(output) = ws.result.as_ref() else {
         return caption("执行后查看结果，或切到历史。").into();
     };
     let columns = output.columns.len().min(32);
@@ -342,15 +352,24 @@ fn result(output: Option<&QueryResult>) -> View<'_> {
             "显示 {} 行 · {} 列{}",
             output.rows.len(),
             columns,
-            if output.truncated || columns < output.columns.len() {
+            crate::i18n::localize(if output.truncated || columns < output.columns.len() {
                 "（结果已截断）"
             } else {
                 ""
-            }
+            })
         )
     };
-    let mut area =
-        column![caption(caption_text).size(style::type_size(style::Type::Small))].spacing(5);
+    let mut area = column![
+        row![
+            caption(caption_text).size(style::type_size(style::Type::Small)),
+            Space::new().width(Fill),
+            action("导出 CSV", Message::Export(ExportFormat::Csv), ws.busy.is_none() && columns > 0, false),
+            action("导出 JSON", Message::Export(ExportFormat::Json), ws.busy.is_none() && columns > 0, false),
+        ]
+        .spacing(6)
+        .align_y(Center)
+    ]
+    .spacing(5);
     if columns > 0 {
         let header = output
             .columns
@@ -359,7 +378,7 @@ fn result(output: Option<&QueryResult>) -> View<'_> {
             .fold(row![].spacing(1), |row, name| {
                 row.push(
                     container(
-                        heading(short(name, 26))
+                        raw_heading(short(name, 26))
                             .size(style::type_size(style::Type::Small))
                             .wrapping(Wrapping::None),
                     )
@@ -377,7 +396,7 @@ fn result(output: Option<&QueryResult>) -> View<'_> {
                 .fold(row![].spacing(1), |line, value| {
                     line.push(
                         container(
-                            ui_text(short(value, 120))
+                            raw_text(short(value, 120))
                                 .size(style::type_size(style::Type::Small))
                                 .wrapping(Wrapping::None),
                         )
@@ -403,6 +422,94 @@ fn result(output: Option<&QueryResult>) -> View<'_> {
     area.height(Fill).into()
 }
 
+fn schema(ws: &Workspace) -> View<'_> {
+    let connected = ws.session.is_some();
+    let mut area = column![
+        row![
+            caption(if connected {
+                "结构按需读取，只读展示数据库、表/视图和列。"
+            } else {
+                "连接数据库后可查看数据库、表/视图和列。"
+            })
+            .size(style::type_size(style::Type::Small))
+            .width(Fill),
+            action("刷新结构", Message::LoadSchema, connected && ws.busy.is_none(), false),
+        ]
+        .spacing(6)
+        .align_y(Center)
+    ]
+    .spacing(5);
+    if !connected {
+        return area.into();
+    }
+    let Some(schema) = &ws.schema else {
+        area = area.push(caption(ws.busy.unwrap_or("尚未读取结构。")));
+        return area.into();
+    };
+    if schema.truncated {
+        area = area.push(caption("结构条目超过单次上限，仅显示前 2000 列。"));
+    }
+    if schema.namespaces.is_empty() {
+        area = area.push(caption("当前没有可浏览的表或视图。"));
+        return area.into();
+    }
+    let mut listing = column![].spacing(6);
+    for namespace in &schema.namespaces {
+        listing = listing.push(
+            raw_heading(short(&namespace.name, 50)).size(style::type_size(style::Type::Body)),
+        );
+        if namespace.tables.is_empty() {
+            listing = listing.push(caption("（无表）"));
+        }
+        for table in &namespace.tables {
+            listing = listing.push(
+                column![
+                    raw_text(short(&table.name, 60))
+                        .size(style::type_size(style::Type::Body))
+                        .wrapping(Wrapping::None),
+                    if table.columns.is_empty() {
+                        caption("（无列）")
+                    } else {
+                        raw_caption(table.columns.join(", "))
+                    }
+                    .size(style::type_size(style::Type::Small)),
+                ]
+                .spacing(2),
+            );
+        }
+    }
+    area = area.push(
+        scrollable(listing).height(Fill),
+    );
+    area.height(Fill).into()
+}
+
+fn profile_row<'a>(ws: &'a Workspace, profile: &'a Profile) -> View<'a> {
+    let chosen = ws.selected.as_deref() == Some(&profile.id);
+    let state = if chosen && ws.session.is_some() {
+        SUCCESS
+    } else {
+        MUTED
+    };
+    button(
+        row![
+            style::leading_icon(Icon::Database, state),
+            column![
+                raw_heading(short(&profile.name, 15)).size(style::type_size(style::Type::Body)),
+                caption(profile.kind.to_string()).size(style::type_size(style::Type::Small)),
+            ]
+            .spacing(3),
+        ]
+        .spacing(u32::from(style::SPACE_SM))
+        .align_y(iced::Top),
+    )
+    .width(Fill)
+    .padding([7, 8])
+    .style(if chosen { selected } else { quiet })
+    .on_press_maybe(ws.busy.is_none().then(|| Message::Pick(profile.id.clone())))
+    .into()
+}
+
 fn field<'a>(label: &'static str, value: &str, kind: Field) -> View<'a> {
     column![
         caption(label).size(style::type_size(style::Type::Small)),
@@ -418,7 +525,9 @@ fn field<'a>(label: &'static str, value: &str, kind: Field) -> View<'a> {
 
 fn new_connection(enabled: bool) -> View<'static> {
     let font_size = style::type_size(style::Type::Body);
-    let line_box = (font_size * crate::config::typography().line_height).ceil().max(16.0);
+    let line_box = (font_size * crate::config::typography().line_height)
+        .ceil()
+        .max(16.0);
     button(
         heading("新建连接")
             .size(font_size)

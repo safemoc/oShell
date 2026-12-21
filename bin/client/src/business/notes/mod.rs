@@ -153,6 +153,22 @@ impl Default for Notes {
 }
 
 impl Notes {
+    pub(crate) fn quick_open_items(&self) -> Vec<(usize, String, String)> {
+        self.notes
+            .iter()
+            .map(|note| (note.id, note.title.clone(), note.host.clone()))
+            .collect()
+    }
+
+    pub(crate) fn quick_open(&mut self, id: usize) {
+        self.filter = Filter::All;
+        self.query.clear();
+        self.selected = Some(id);
+        self.show_menu = false;
+        self.confirm_delete = false;
+        self.draft = None;
+    }
+
     pub(crate) fn new() -> Self {
         Store::open()
             .and_then(Self::with_store)
@@ -201,7 +217,7 @@ impl Notes {
     fn picker(&self, draft: &Draft) -> (Vec<HostChoice>, HostChoice) {
         let none = HostChoice {
             id: None,
-            name: "不关联主机".into(),
+            name: crate::i18n::localize("不关联主机"),
         };
         let mut choices = vec![none.clone()];
         choices.extend(self.host_options.iter().cloned());
@@ -211,7 +227,7 @@ impl Notes {
             } else {
                 let missing = HostChoice {
                     id: Some(id.clone()),
-                    name: format!("{}（主机已移除）", draft.host),
+                    name: crate::i18n::localize(&format!("{}（主机已移除）", draft.host)),
                 };
                 choices.push(missing.clone());
                 missing
@@ -240,10 +256,6 @@ impl Notes {
                 .err()
                 .map(|_| "保存失败，修改仅保留在本次会话");
         }
-    }
-
-    pub(crate) fn focus_search(&self) -> Task<Message> {
-        operation::focus(SEARCH_ID)
     }
 
     pub(crate) fn dismiss(&mut self) {

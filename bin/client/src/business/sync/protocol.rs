@@ -170,11 +170,28 @@ pub(crate) struct Session {
     sequence: AtomicU64,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Slot {
+    Full,
+    Auto,
+}
+
 impl Session {
     pub(super) async fn connect(endpoint: Url, phrase: Secret) -> Result<Self, String> {
+        Self::connect_slot(endpoint, phrase, Slot::Full).await
+    }
+
+    pub(super) async fn connect_auto(endpoint: Url, phrase: Secret) -> Result<Self, String> {
+        Self::connect_slot(endpoint, phrase, Slot::Auto).await
+    }
+
+    async fn connect_slot(endpoint: Url, phrase: Secret, slot: Slot) -> Result<Self, String> {
         let client = sync_client(&endpoint)?;
         let url = endpoint
-            .join(wire::SNAPSHOT)
+            .join(match slot {
+                Slot::Full => wire::SNAPSHOT,
+                Slot::Auto => wire::AUTO_SNAPSHOT,
+            })
             .map_err(|_| "快照地址无效。")?;
         let session = handshake(&client, endpoint, phrase).await?;
         Ok(Self {
@@ -450,6 +467,10 @@ mod tests {
         assert_eq!(
             server.join(wire::START).unwrap().as_str(),
             "https://sync.example.com/oshell/v1/auth/start"
+        );
+        assert_eq!(
+            server.join(wire::AUTO_SNAPSHOT).unwrap().as_str(),
+            "https://sync.example.com/oshell/v1/auto-snapshot"
         );
     }
 }

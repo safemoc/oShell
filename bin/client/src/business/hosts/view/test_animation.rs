@@ -41,7 +41,9 @@ impl TestIndicator {
         };
         Self(TestState::Result {
             outcome,
-            elapsed: now.saturating_duration_since(result.finished).min(TEST_RESULT_DURATION),
+            elapsed: now
+                .saturating_duration_since(result.finished)
+                .min(TEST_RESULT_DURATION),
         })
     }
 

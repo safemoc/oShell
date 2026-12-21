@@ -1,8 +1,8 @@
 use super::{Draft, Filter, Message, Note, Notes, SEARCH_ID, TITLE_ID};
 use crate::style::control::button;
 use crate::style::{
-    self, BORDER, FIELD, GOLD, Icon, MUTED, RED, TEXT, caption, heading, icon, quiet, secondary,
-    ui_input, ui_text,
+    self, BORDER, FIELD, GOLD, Icon, MUTED, RED, TEXT, caption, heading, icon, quiet, raw_caption,
+    raw_heading, raw_text, secondary, ui_input, ui_text,
 };
 use iced::{
     Color, Element, Fill, Length, Padding, Theme, color,
@@ -254,7 +254,7 @@ fn list<'a>(notes: &'a Notes, visible: &[&'a Note], width: f32) -> Element<'a, M
     }
     for note in visible {
         let title = row![
-            heading(shorten(&note.title, if compact { 11 } else { 17 }))
+            raw_heading(shorten(&note.title, if compact { 11 } else { 17 }))
                 .size(style::type_size(style::Type::Body))
                 .width(Fill),
             if note.pinned {
@@ -276,9 +276,9 @@ fn list<'a>(notes: &'a Notes, visible: &[&'a Note], width: f32) -> Element<'a, M
             button(
                 column![
                     title,
-                    caption(shorten(summary, if compact { 11 } else { 17 }))
+                    raw_caption(shorten(summary, if compact { 11 } else { 17 }))
                         .size(style::type_size(style::Type::Small)),
-                    caption(shorten(&descriptor, if compact { 11 } else { 17 }))
+                    raw_caption(shorten(&descriptor, if compact { 11 } else { 17 }))
                         .size(style::type_size(style::Type::Small)),
                 ]
                 .spacing(2),
@@ -298,7 +298,7 @@ fn list<'a>(notes: &'a Notes, visible: &[&'a Note], width: f32) -> Element<'a, M
 
 fn metadata(note: &Note) -> String {
     match (note.host.is_empty(), note.tags.is_empty()) {
-        (true, true) => "独立笔记".into(),
+        (true, true) => crate::i18n::localize("独立笔记"),
         (true, false) => note.tags.clone(),
         (false, true) => note.host.clone(),
         (false, false) => format!("{} · {}", note.host, note.tags),
@@ -365,13 +365,13 @@ fn detail(notes: &Notes) -> Element<'_, Message> {
     .align_y(iced::Center);
     let mut body = column![
         row![
-            heading(&note.title)
+            raw_heading(&note.title)
                 .size(style::type_size(style::Type::Title))
                 .width(Fill),
             buttons
         ]
         .spacing(4),
-        caption(metadata(note)).size(style::type_size(style::Type::Body)),
+        raw_caption(metadata(note)).size(style::type_size(style::Type::Body)),
     ]
     .spacing(12);
     if notes.confirm_delete {
@@ -393,11 +393,11 @@ fn detail(notes: &Notes) -> Element<'_, Message> {
     }
     body = body.push(style::panel::card(
         container(
-            ui_text(if note.body.is_empty() {
-                "暂无正文"
+            if note.body.is_empty() {
+                caption("暂无正文")
             } else {
-                &note.body
-            })
+                raw_text(&note.body)
+            }
             .wrapping(Wrapping::WordOrGlyph),
         )
         .padding(style::SPACE_MD)
@@ -447,7 +447,7 @@ fn editor<'a>(notes: &'a Notes, draft: &'a Draft) -> Element<'a, Message> {
             .width(Fill)
             .padding(7),
         style::ui_editor(&draft.body)
-            .placeholder("输入笔记正文")
+            .placeholder(crate::i18n::localize("输入笔记正文"))
             .on_action(Message::Body)
             .height(Length::Fixed(154.0)),
         caption("不要填写密码、令牌或密钥。").size(style::type_size(style::Type::Small)),

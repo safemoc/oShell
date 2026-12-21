@@ -7,18 +7,18 @@ use iced::{
 };
 
 use super::{
-    GROUP_COLORS, GroupChoice, PAGE_INSET, View, control_icon, divider, dot, field, group_color,
-    icon_button, labeled, panel, panel_scroll, selection_checkbox, status_light,
+    GROUP_COLORS, GroupChoice, PAGE_INSET, View, control_icon, dialog, divider, dot, field,
+    group_color, icon_button, labeled, panel, panel_scroll, selection_checkbox, status_light,
 };
 use crate::{
     business::hosts::{
         Category, CategoryManager, Dialog, Event, Group, Host, Library, Message, TagEditor,
-        model::valid_name,
+        model::{ssh_command, valid_name},
     },
     style::{
         ACCENT, BORDER, FIELD, Icon, MUTED, ON_PRIMARY, PANEL, RED, SCRIM, SIDEBAR, TEXT, UiColor,
-        caption, card, heading, icon, input, line_height, primary, quiet, secondary, selected,
-        surface, ui_input, ui_text,
+        caption, card, heading, icon, input, line_height, primary, quiet, raw_caption, raw_heading,
+        raw_text, secondary, selected, surface, ui_input, ui_text,
     },
 };
 
@@ -115,10 +115,9 @@ impl Library {
             .width(Length::FillPortion(2))
             .style(|theme| card(theme, PANEL, 9));
         let details = if groups {
-            manager
-                .group
-                .as_ref()
-                .map(|group| self.managed_group(group, manager.group_color_error.as_deref()))
+            manager.group.as_ref().map(|group| {
+                self.managed_group(group, manager, manager.group_color_error.as_deref())
+            })
         } else {
             manager
                 .tag
@@ -181,7 +180,12 @@ impl Library {
         )
     }
 
-    fn managed_group<'a>(&'a self, draft: &'a Group, color_error: Option<&'a str>) -> View<'a> {
+    fn managed_group<'a>(
+        &'a self,
+        draft: &'a Group,
+        manager: &'a CategoryManager,
+        color_error: Option<&'a str>,
+    ) -> View<'a> {
         let group = self
             .inventory
             .groups
@@ -278,16 +282,63 @@ impl Library {
         .spacing(6)
         .width(Fill)
         .wrap();
-        let actions = row![
-            navigation,
-            outline_action(Icon::Trash, "删除…", RED, Event::Noop)
+        let delete = if let Some(group_id) = group.id {
+            if manager.confirming_group_delete {
+                column![
+                    caption(if host_count + children == 0 {
+                        "确认删除这个空分组？".to_owned()
+                    } else {
+                        format!(
+                            "非空分组不能删除：仍包含 {host_count} 台主机、{children} 个子分组。"
+                        )
+                    }),
+                    row![
+                        outline_action(Icon::Close, "取消", TEXT, Event::ConfirmGroupDelete(false)),
+                        outline_action(
+                            Icon::Trash,
+                            "确认删除",
+                            RED,
+                            Event::DeleteManagedGroup(group_id)
+                        ),
+                    ]
+                    .spacing(6),
+                ]
+                .spacing(6)
+            } else if host_count + children == 0 {
+                column![outline_action(
+                    Icon::Trash,
+                    "删除…",
+                    RED,
+                    Event::ConfirmGroupDelete(true)
+                )]
+            } else {
+                column![
+                    caption(format!(
+                        "非空分组不能删除：仍包含 {host_count} 台主机、{children} 个子分组。"
+                    )),
+                    button(labeled(Icon::Trash, "删除", MUTED))
+                        .style(quiet)
+                        .padding([5, 8]),
+                ]
+                .spacing(6)
+            }
+        } else {
+            column![]
+        };
+        let delete = if let Some(error) = &manager.delete_error {
+            delete.push(ui_text(error).style(RED.text_style()))
+        } else {
+            delete
+        };
+        column![
+            panel_scroll(form, true),
+            row![navigation, container(delete).align_right(Fill)]
+                .align_y(iced::Center)
+                .spacing(6)
         ]
-        .align_y(iced::Center)
-        .spacing(6);
-        column![panel_scroll(form, true), actions]
-            .spacing(8)
-            .height(Fill)
-            .into()
+        .spacing(8)
+        .height(Fill)
+        .into()
     }
 
     fn managed_tag<'a>(&self, tag: &str, manager: &'a CategoryManager) -> View<'a> {
@@ -390,7 +441,7 @@ impl Library {
                 selection_checkbox(checked, |_| Message(Event::ToggleHostTag(tag.clone())))
                     .size(14),
                 dot(MUTED),
-                ui_text(tag.as_str())
+                raw_text(tag.as_str())
                     .width(Fill)
                     .wrapping(text::Wrapping::WordOrGlyph),
                 caption(count.to_string()),
@@ -494,22 +545,13 @@ impl Library {
     pub(super) fn host_details<'a>(&'a self, host: &'a Host) -> View<'a> {
         let endpoint = &host.endpoint;
         let id = host.id;
-        let destination = if endpoint.user.is_empty() {
-            endpoint.address.clone()
-        } else {
-            format!("{}@{}", endpoint.user, endpoint.address)
-        };
-        let destination = shell_words::quote(&destination);
-        let command = if endpoint.port == 22 {
-            format!("ssh {destination}")
-        } else {
-            format!("ssh -p {} {destination}", endpoint.port)
-        };
+        let command = ssh_command(host, &self.inventory);
         let (status, color) = if self.probing_hosts.contains(&id) {
             ("正在探测", MUTED)
         } else {
             (host.status.label(), status_light(host.status).color())
         };
+        let status = crate::i18n::localize(status);
         let actions_open = matches!(
             self.dialog,
             Some(Dialog::HostDetailActions(..) | Dialog::HostTags(_))
@@ -518,7 +560,7 @@ impl Library {
             container(icon(Icon::Server, MUTED, 22))
                 .padding(10)
                 .style(|theme| card(theme, PANEL, 12)),
-            heading(&host.name)
+            raw_heading(&host.name)
                 .size(18)
                 .align_x(iced::Center)
                 .wrapping(text::Wrapping::WordOrGlyph),
@@ -533,8 +575,17 @@ impl Library {
                 button(ui_text("文件"))
                     .style(secondary)
                     .padding([5, 9])
-                    .on_press(Message(Event::Noop)),
-                outline_action(Icon::Star, "", TEXT, Event::Noop),
+                    .on_press(Message(Event::OpenHostFiles(id))),
+                outline_action(
+                    if host.favorite {
+                        Icon::StarFilled
+                    } else {
+                        Icon::Star
+                    },
+                    "",
+                    TEXT,
+                    Event::ToggleFavorite(id),
+                ),
                 button(icon(Icon::More, TEXT, 17))
                     .style(if actions_open { selected } else { secondary })
                     .padding([4, 7])
@@ -565,6 +616,21 @@ impl Library {
         .padding(10)
         .width(Fill)
         .style(|theme| card(theme, PANEL, 10));
+        let chain = if host.jump_ids.is_empty() {
+            "直连".to_owned()
+        } else {
+            host.jump_ids
+                .iter()
+                .map(|jump_id| {
+                    self.inventory
+                        .hosts
+                        .iter()
+                        .find(|host| host.id == *jump_id)
+                        .map_or("未知主机".to_owned(), |host| host.name.clone())
+                })
+                .collect::<Vec<_>>()
+                .join(" → ")
+        };
         let connection = detail_box(
             [
                 ("地址", endpoint.address.clone()),
@@ -572,15 +638,15 @@ impl Library {
                 (
                     "用户",
                     if endpoint.user.is_empty() {
-                        "系统默认".to_owned()
+                        crate::i18n::localize("系统默认")
                     } else {
                         endpoint.user.clone()
                     },
                 ),
                 ("认证", endpoint.auth.to_string()),
-                ("连接链路", "直连".to_owned()),
+                ("连接链路", chain),
             ],
-            Some(command),
+            Some((command, Event::CopyHostSshCommand(id))),
         );
         let info = detail_box(
             [
@@ -593,17 +659,17 @@ impl Library {
                         host.tags.join(" · ")
                     },
                 ),
-                ("配置", "未采集".to_owned()),
-                ("运行时间", "未采集".to_owned()),
+                ("配置", crate::i18n::localize("未采集")),
+                ("运行时间", crate::i18n::localize("未采集")),
             ],
             None,
         );
         let notes = container(
-            caption(if host.notes.trim().is_empty() {
-                "暂无备注"
+            if host.notes.trim().is_empty() {
+                caption("暂无备注")
             } else {
-                &host.notes
-            })
+                raw_caption(&host.notes)
+            }
             .wrapping(text::Wrapping::WordOrGlyph),
         )
         .padding(10)
@@ -638,6 +704,141 @@ impl Library {
                 .into(),
         )
     }
+
+    pub(super) fn move_hosts_dialog<'a>(
+        &'a self,
+        ids: &'a [i64],
+        error: Option<&'a str>,
+    ) -> View<'a> {
+        let mut choices = column![].spacing(4);
+        for group in self
+            .inventory
+            .groups
+            .iter()
+            .filter(|group| group.id.is_some())
+        {
+            let group_id = group.id;
+            choices = choices.push(
+                button(
+                    row![
+                        icon(Icon::Folder, TEXT, 15),
+                        raw_text(group.name.clone()).style(TEXT.text_style()),
+                    ]
+                    .spacing(6)
+                    .align_y(iced::Center),
+                )
+                .padding([5, 8])
+                .width(Fill)
+                .style(quiet)
+                .on_press(Message(Event::MoveHostsToGroup(group_id))),
+            );
+        }
+        choices = choices.push(
+            button(labeled(Icon::Folder, "未分组", TEXT))
+                .padding([5, 8])
+                .width(Fill)
+                .style(quiet)
+                .on_press(Message(Event::MoveHostsToGroup(None))),
+        );
+        let mut body =
+            column![caption(format!("将 {} 台主机移动到：", ids.len())), choices].spacing(8);
+        if let Some(error) = error {
+            body = body.push(ui_text(error).style(RED.text_style()));
+        }
+        dialog(
+            "移动主机",
+            body.into(),
+            container(
+                button(ui_text("取消"))
+                    .style(secondary)
+                    .padding([6, 12])
+                    .on_press(Message(Event::CloseDialog)),
+            )
+            .align_right(Fill)
+            .into(),
+            360,
+            340,
+        )
+    }
+
+    pub(super) fn delete_hosts_dialog<'a>(
+        &'a self,
+        ids: Vec<i64>,
+        error: Option<&'a str>,
+    ) -> View<'a> {
+        let names = ids
+            .iter()
+            .filter_map(|id| self.inventory.hosts.iter().find(|host| host.id == *id))
+            .map(|host| host.name.as_str())
+            .collect::<Vec<_>>()
+            .join("、");
+        let mut body = column![
+            ui_text(format!("确定删除选中的 {} 台主机吗？", ids.len())),
+            raw_caption(names),
+            caption("此操作会同时移除这些主机的标签和跳板关联，但不会删除系统凭据。"),
+        ]
+        .spacing(8);
+        if let Some(error) = error {
+            body = body.push(ui_text(error).style(RED.text_style()));
+        }
+        dialog(
+            "删除主机",
+            body.into(),
+            row![
+                button(ui_text("取消"))
+                    .style(secondary)
+                    .padding([6, 12])
+                    .on_press(Message(Event::CloseDialog)),
+                button(ui_text("确认删除").color(ON_PRIMARY))
+                    .style(primary)
+                    .padding([6, 12])
+                    .on_press(Message(Event::ConfirmDeleteHosts)),
+            ]
+            .spacing(6)
+            .into(),
+            400,
+            260,
+        )
+    }
+
+    pub(super) fn batch_tags_dialog<'a>(
+        &'a self,
+        ids: Vec<i64>,
+        tag: &'a str,
+        error: Option<&'a str>,
+    ) -> View<'a> {
+        let input = ui_input("标签名称", tag)
+            .id("batch-tag")
+            .padding([6, 8])
+            .style(input)
+            .on_input(|value| Message(Event::BatchTagInput(value)));
+        let mut body = column![
+            caption(format!("为选中的 {} 台主机添加标签：", ids.len())),
+            input,
+        ]
+        .spacing(8);
+        if let Some(error) = error {
+            body = body.push(ui_text(error).style(RED.text_style()));
+        }
+        dialog(
+            "添加标签",
+            body.into(),
+            row![
+                button(ui_text("取消"))
+                    .style(secondary)
+                    .padding([6, 12])
+                    .on_press(Message(Event::CloseDialog)),
+                button(ui_text("添加"))
+                    .style(primary)
+                    .padding([6, 12])
+                    .on_press(Message(Event::ApplyBatchTag)),
+            ]
+            .spacing(6)
+            .into(),
+            360,
+            230,
+        )
+    }
 }
 
 fn category_input<'a>(
@@ -663,7 +864,7 @@ fn category_row<'a>(
         row![
             Space::new().width((depth.min(6) * 11) as u32),
             dot(color),
-            ui_text(name)
+            raw_text(name)
                 .style(TEXT.text_style())
                 .wrapping(text::Wrapping::WordOrGlyph)
                 .width(Fill),
@@ -689,7 +890,7 @@ fn category_summary<'a>(glyph: Icon, color: UiColor, name: &'a str, count: Strin
                 style
             }),
         column![
-            heading(name).size(17).wrapping(text::Wrapping::WordOrGlyph),
+            raw_heading(name).size(17).wrapping(text::Wrapping::WordOrGlyph),
             caption(count)
         ]
         .spacing(3),
@@ -719,7 +920,7 @@ fn outline_action(glyph: Icon, label: &'static str, color: UiColor, event: Event
 
 fn detail_box<'a>(
     fields: impl IntoIterator<Item = (&'static str, String)>,
-    command: Option<String>,
+    command: Option<(String, Event)>,
 ) -> View<'a> {
     let mut content = column![];
     for (index, (label, value)) in fields.into_iter().enumerate() {
@@ -730,7 +931,7 @@ fn detail_box<'a>(
             container(
                 row![
                     caption(label),
-                    heading(value)
+                    raw_heading(value)
                         .width(Fill)
                         .align_x(iced::Right)
                         .wrapping(text::Wrapping::WordOrGlyph),
@@ -741,15 +942,15 @@ fn detail_box<'a>(
             .padding([4, 9]),
         );
     }
-    if let Some(command) = command {
+    if let Some((command, copy)) = command {
         content = content.push(divider()).push(
             container(
                 row![
-                    caption(command)
+                    raw_caption(command)
                         .size(12)
                         .width(Fill)
                         .wrapping(text::Wrapping::WordOrGlyph),
-                    icon_button(Icon::Copy, Event::Noop, false),
+                    icon_button(Icon::Copy, copy, false),
                 ]
                 .align_y(iced::Center),
             )

@@ -361,8 +361,8 @@ pub(crate) fn choose() -> Result<Option<PrivateKey>, &'static str> {
         let mut cmd = std::process::Command::new("zenity");
         cmd.args([
             "--file-selection",
-            "--title=选择 SSH 私钥",
-            "--file-filter=所有文件 | *",
+            &format!("--title={}", crate::i18n::localize("选择 SSH 私钥")),
+            &format!("--file-filter={}", crate::i18n::localize("所有文件 | *")),
         ]);
         cmd
     };

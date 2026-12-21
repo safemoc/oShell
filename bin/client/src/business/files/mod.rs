@@ -4,7 +4,7 @@ mod remote;
 use crate::{
     style::{
         self, ACCENT, CANVAS, GOLD, HOSTS_PANEL, Icon, MUTED, PANEL, RED, TEXT, caption, heading,
-        icon, quiet, secondary, surface, ui_input, ui_pick_list, ui_text,
+        icon, quiet, raw_caption, raw_text, secondary, surface, ui_input, ui_pick_list, ui_text,
     },
     system::transfer::{self, Entry, Kind, Listing},
 };
@@ -83,7 +83,7 @@ pub(crate) enum Message {
     RemoteLoaded(u64, Move, Result<transfer::sftp::Directory, String>),
     Upload,
     Download,
-    TransferDone(u64, remote::Direction, Result<u64, String>),
+    TransferDone(u64, remote::Direction, Result<(u64, usize, usize), String>),
     Loaded(u64, PathBuf, Move, Result<Listing, String>),
 }
 
@@ -280,9 +280,9 @@ impl Files {
             Message::RemoteLoaded(id, direction, result) => self.sftp.loaded(id, direction, result),
             Message::Upload => {
                 if !self.editing_local
-                    && let Some(file) = self.local_upload()
+                    && let Some((file, kind)) = self.local_upload()
                 {
-                    return self.sftp.upload(file.to_path_buf());
+                    return self.sftp.upload(file, kind);
                 }
             }
             Message::Download if !self.editing_local => {
@@ -508,7 +508,7 @@ impl Files {
                 },
                 14
             ),
-            ui_text(&entry.name).wrapping(Wrapping::None).width(Fill)
+            raw_text(&entry.name).wrapping(Wrapping::None).width(Fill)
         ]
         .align_y(iced::Center)
         .spacing(6)
@@ -579,14 +579,16 @@ impl Files {
         )
     }
 
-    fn local_upload(&self) -> Option<&Path> {
+    fn local_upload(&self) -> Option<(PathBuf, Kind)> {
         let selected = self.selected.as_ref()?;
         self.listing
             .as_ref()?
             .entries
             .iter()
-            .find(|entry| &entry.path == selected && entry.kind == Kind::File)
-            .map(|entry| entry.path.as_path())
+            .find(|entry| {
+                &entry.path == selected && matches!(entry.kind, Kind::File | Kind::Folder)
+            })
+            .map(|entry| (entry.path.clone(), entry.kind))
     }
 }
 
@@ -609,7 +611,7 @@ fn host_picker(hosts: Vec<HostChoice>, selected: Option<i64>) -> Element<'static
 
     let selected = hosts.iter().find(|host| Some(host.id) == selected).cloned();
     ui_pick_list(hosts, selected, Message::Pick)
-        .placeholder("选择 SSH 主机")
+        .placeholder(crate::i18n::localize("选择 SSH 主机"))
         .padding([6, 8])
         .text_size(12)
         .into()

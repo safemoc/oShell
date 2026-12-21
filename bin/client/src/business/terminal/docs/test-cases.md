@@ -30,6 +30,8 @@
 | 本地 Bash 依次输入 `do`、`docker`、`docker image` | 依次显示本机程序或模板、Docker 子命令、镜像子命令及用途 |
 | 镜像建议出现后按 ↓ 再按 Tab | 高亮切换，输入行只补入所选命令；不会触发执行 |
 | 选择 Esc、切换标签、进入无回显输入或非 Bash | 无法确认可编辑提示符时不拦截 Shell 输入 |
+| 在远端 Shell 配置 `OSHELL_PROMPT_MARKER` 提示符标记后连接 SSH | 收到 ready 标记后才显示补全并允许填入，busy 后立即停止 |
+| SSH 未配置标记或服务端拒绝 `SendEnv` | 仅普通终端输入，不显示补全、不允许命令库填入 |
 
 | 在本地 Bash 输入 apt in、sudo apt i、apt list --up 或 apt-cache p | 建议仅匹配当前层级；补全只填入，不代为回车；最近记录无包名或路径 |
 

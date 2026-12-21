@@ -104,8 +104,87 @@ fn field(value: &str, limit: usize) -> bool {
 }
 
 impl Backup {
+    pub(crate) fn empty_metadata() -> Self {
+        Self {
+            version: 1,
+            groups: Vec::new(),
+            hosts: Vec::new(),
+            identities: Vec::new(),
+        }
+    }
+
     pub(crate) fn capture() -> Result<Self> {
         Self::capture_from_store(&Store::open()?)
+    }
+
+    /// Host-library configuration without any managed private keys or passphrases.
+    pub(crate) fn capture_metadata() -> Result<Self> {
+        let store = Store::open()?;
+        let inventory = store.read()?;
+        Self::from_inventory(inventory)
+    }
+
+    /// Canonical serialized metadata, used for automatic-sync baselines and comparisons.
+    pub(crate) fn metadata_json(&self) -> Result<Vec<u8>> {
+        let mut copy = self.clone();
+        copy.identities.clear();
+        for host in &mut copy.hosts {
+            host.identity = None;
+        }
+        let mut value = serde_json::to_value(&copy)?;
+        canonicalize_metadata(&mut value)?;
+        Ok(serde_json::to_vec(&value)?)
+    }
+
+    /// Apply only the host-library configuration from a metadata-only snapshot.
+    pub(crate) fn restore_metadata(&self) -> Result<(usize, usize)> {
+        if !self.identities.is_empty() || self.hosts.iter().any(|host| host.identity.is_some()) {
+            return Err("metadata snapshot contains credentials".into());
+        }
+        self.restore_into(&mut Store::open()?)
+    }
+
+    /// Merge host-library metadata using additions only. Any edit or deletion of
+    /// an entry already present in the baseline stops the sync instead of
+    /// propagating one side's change over the other.
+    pub(crate) fn merge_metadata(
+        base: Option<&Self>,
+        local: &Self,
+        remote: &Self,
+    ) -> std::result::Result<Self, String> {
+        for snapshot in [Some(local), Some(remote), base].into_iter().flatten() {
+            if snapshot.credential_count() != 0
+                || snapshot.hosts.iter().any(|host| host.identity.is_some())
+            {
+                return Err("自动同步只能合并不含凭证的主机配置。".into());
+            }
+        }
+        let (local_groups, local_hosts) = metadata_maps(local)?;
+        let (remote_groups, remote_hosts) = metadata_maps(remote)?;
+        let base = match base {
+            Some(base) => Some(metadata_maps(base)?),
+            None => None,
+        };
+        let groups = merge_entries(
+            "分组",
+            base.as_ref().map(|(groups, _)| groups),
+            &local_groups,
+            &remote_groups,
+        )?;
+        let hosts = merge_entries(
+            "主机",
+            base.as_ref().map(|(_, hosts)| hosts),
+            &local_hosts,
+            &remote_hosts,
+        )?;
+        let value = serde_json::json!({
+            "version": 1,
+            "groups": groups.values().cloned().collect::<Vec<_>>(),
+            "hosts": hosts.values().cloned().collect::<Vec<_>>(),
+        });
+        let merged: Self = serde_json::from_value(value).map_err(|_| "无法生成自动同步快照。")?;
+        merged.validate().map_err(|_| "自动同步快照校验失败。".to_owned())?;
+        Ok(merged)
     }
 
     fn capture_from_store(store: &Store) -> Result<Self> {
@@ -489,6 +568,126 @@ impl Backup {
     }
 }
 
+type MetadataMap = serde_json::Map<String, serde_json::Value>;
+
+fn metadata_maps(backup: &Backup) -> std::result::Result<(MetadataMap, MetadataMap), String> {
+    let bytes = backup
+        .metadata_json()
+        .map_err(|_| "无法编码自动同步快照。".to_owned())?;
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| "自动同步快照格式无效。")?;
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| "自动同步快照格式无效。".to_owned())?;
+    let to_map = |items: Option<serde_json::Value>,
+                  field: &str|
+     -> std::result::Result<MetadataMap, String> {
+        let items = items
+            .and_then(|value| value.as_array().cloned())
+            .ok_or_else(|| "自动同步快照格式无效。".to_owned())?;
+        let mut map = MetadataMap::new();
+        for item in items {
+            let key = item
+                .get(field)
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "自动同步快照格式无效。".to_owned())?
+                .to_owned();
+            if map.insert(key, item).is_some() {
+                return Err("自动同步快照包含重复条目。".into());
+            }
+        }
+        Ok(map)
+    };
+    let groups = to_map(object.remove("groups"), "name")?;
+    let hosts = to_map(object.remove("hosts"), "id")?;
+    Ok((groups, hosts))
+}
+
+fn merge_entries(
+    label: &str,
+    base: Option<&MetadataMap>,
+    local: &MetadataMap,
+    remote: &MetadataMap,
+) -> std::result::Result<MetadataMap, String> {
+    let keys = local
+        .keys()
+        .chain(remote.keys())
+        .chain(base.into_iter().flat_map(|map| map.keys()))
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut merged = MetadataMap::new();
+    for key in keys {
+        let original = base.and_then(|map| map.get(key));
+        let left = local.get(key);
+        let right = remote.get(key);
+        let value = match (original, left, right) {
+            (Some(base), Some(left), Some(right)) => {
+                if left == base && right == base {
+                    left
+                } else {
+                    return Err(format!(
+                        "自动同步只新增{label}；检测到已有{label}被修改，请先手动同步。"
+                    ));
+                }
+            }
+            (Some(_), Some(_), None) | (Some(_), None, Some(_)) => {
+                return Err(format!(
+                    "自动同步不传播{label}删除；检测到已有{label}被删除，请先手动同步。"
+                ));
+            }
+            (Some(_), None, None) => continue,
+            (None, Some(left), Some(right)) => {
+                if left != right {
+                    return Err(format!(
+                        "自动同步发现{label}冲突，请先手动同步。"
+                    ));
+                }
+                left
+            }
+            (None, Some(left), None) => left,
+            (None, None, Some(right)) => right,
+            (None, None, None) => continue,
+        };
+        merged.insert(key.clone(), value.clone());
+    }
+    Ok(merged)
+}
+
+fn canonicalize_metadata(value: &mut serde_json::Value) -> Result<()> {
+    let object = value
+        .as_object_mut()
+        .ok_or("metadata snapshot is not an object")?;
+    let groups = object
+        .get_mut("groups")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or("metadata snapshot has no groups")?;
+    groups.sort_by(|left, right| {
+        left.get("name")
+            .and_then(serde_json::Value::as_str)
+            .cmp(&right.get("name").and_then(serde_json::Value::as_str))
+    });
+    let hosts = object
+        .get_mut("hosts")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or("metadata snapshot has no hosts")?;
+    for host in hosts.iter_mut() {
+        if let Some(tags) = host
+            .get_mut("tags")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            tags.sort_by(|left, right| {
+                left.as_str()
+                    .cmp(&right.as_str())
+            });
+        }
+    }
+    hosts.sort_by(|left, right| {
+        left.get("id")
+            .and_then(serde_json::Value::as_str)
+            .cmp(&right.get("id").and_then(serde_json::Value::as_str))
+    });
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -693,6 +892,88 @@ mod tests {
                 .hosts
                 .iter()
                 .any(|h| h.name == "Example" && h.group.name == "fixture")
+        );
+    }
+
+    fn host_id(label: &str) -> String {
+        format!("{label:0>32}")
+    }
+
+    fn metadata_backup(hosts: &[(&str, &str)], groups: &[&str]) -> Backup {
+        let hosts = hosts
+            .iter()
+            .map(|(id, name)| {
+                serde_json::json!({
+                    "id": host_id(id),
+                    "name": name,
+                    "address": format!("{id}.invalid"),
+                    "port": 22,
+                    "user": "dev",
+                    "group": null,
+                    "tags": [],
+                    "jumps": [],
+                    "favorite": false
+                })
+            })
+            .collect::<Vec<_>>();
+        let groups = groups
+            .iter()
+            .map(|name| serde_json::json!({"name": name, "parent": null, "color": 0}))
+            .collect::<Vec<_>>();
+        let data = serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "groups": groups,
+            "hosts": hosts
+        }))
+        .unwrap();
+        Backup::parse(&data).unwrap()
+    }
+
+    #[test]
+    fn automatic_merge_unions_additions_from_both_sides() {
+        let base = metadata_backup(&[("a", "A")], &["shared"]);
+        let local = metadata_backup(&[("a", "A"), ("b", "B")], &["shared", "local"]);
+        let remote = metadata_backup(&[("a", "A"), ("c", "C")], &["shared", "remote"]);
+        let merged = Backup::merge_metadata(Some(&base), &local, &remote).unwrap();
+        assert_eq!(merged.hosts.len(), 3);
+        assert_eq!(merged.groups.len(), 3);
+        assert!(merged.hosts.iter().any(|host| host.id == host_id("b")));
+        assert!(merged.hosts.iter().any(|host| host.id == host_id("c")));
+    }
+
+    #[test]
+    fn automatic_merge_rejects_edits_and_deletions() {
+        let base = metadata_backup(&[("a", "A")], &["shared"]);
+        let edited = metadata_backup(&[("a", "Changed")], &["shared"]);
+        let unchanged = metadata_backup(&[("a", "A")], &["shared"]);
+        assert!(
+            Backup::merge_metadata(Some(&base), &edited, &unchanged)
+                .unwrap_err()
+                .contains("修改")
+        );
+        let deleted = metadata_backup(&[], &["shared"]);
+        assert!(
+            Backup::merge_metadata(Some(&base), &deleted, &unchanged)
+                .unwrap_err()
+                .contains("删除")
+        );
+        let both_deleted = metadata_backup(&[], &[]);
+        let merged = Backup::merge_metadata(Some(&base), &both_deleted, &both_deleted).unwrap();
+        assert!(merged.hosts.is_empty());
+    }
+
+    #[test]
+    fn automatic_merge_reports_conflicting_additions() {
+        let left = metadata_backup(&[("d", "Left")], &[]);
+        let right = metadata_backup(&[("d", "Right")], &[]);
+        assert!(
+            Backup::merge_metadata(None, &left, &right)
+                .unwrap_err()
+                .contains("冲突")
+        );
+        assert_eq!(
+            Backup::merge_metadata(None, &left, &left).unwrap().hosts.len(),
+            1
         );
     }
 }

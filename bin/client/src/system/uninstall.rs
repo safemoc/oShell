@@ -133,9 +133,10 @@ fn clean_legacy_install(root: &Path) -> io::Result<()> {
             remove_owned(&root.join(format!("{name}{suffix}")), false)?;
         }
     }
-    for name in ["config.toml", "sync-endpoint.toml"] {
+    for name in ["config.toml", "sync-endpoint.toml", "sync-auto.toml"] {
         remove_owned(&root.join(name), false)?;
     }
+    remove_owned(&root.join("sync-auto-state.json"), false)?;
     for name in ["logs", "tmp"] {
         remove_owned(&root.join(name), true)?;
     }
@@ -155,7 +156,11 @@ fn remove_owned(path: &Path, directory: bool) -> io::Result<()> {
 #[cfg(target_os = "macos")]
 fn remove_credentials() -> io::Result<()> {
     use security_framework::item::{ItemClass, ItemSearchOptions};
-    for service in [super::PROFILE.ssh_service, super::PROFILE.ai_service] {
+    for service in [
+        super::PROFILE.ssh_service,
+        super::PROFILE.ai_service,
+        super::PROFILE.sync_service,
+    ] {
         match ItemSearchOptions::new()
             .class(ItemClass::generic_password())
             .service(service)
@@ -176,6 +181,7 @@ fn remove_credentials() -> io::Result<()> {
 #[cfg(any(windows, test))]
 fn owned_windows_target(target: &str) -> bool {
     target == "anthropic-api-key.com.safemoc.oshell.ai"
+        || target == "auto-sync-phrase.com.safemoc.oshell.sync"
         || target
             .strip_suffix(".com.safemoc.oshell.ssh")
             .is_some_and(|account| uuid::Uuid::parse_str(account).is_ok())
@@ -270,12 +276,18 @@ mod tests {
         assert!(owned_windows_target(
             "anthropic-api-key.com.safemoc.oshell.ai"
         ));
+        assert!(owned_windows_target(
+            "auto-sync-phrase.com.safemoc.oshell.sync"
+        ));
         assert!(!owned_windows_target(&format!(
             "{id}.com.safemoc.oshell.dev.ssh"
         )));
         assert!(!owned_windows_target("user.com.safemoc.oshell.ssh"));
         assert!(!owned_windows_target(
             "anthropic-api-key.com.safemoc.oshell.dev.ai"
+        ));
+        assert!(!owned_windows_target(
+            "auto-sync-phrase.com.safemoc.oshell.dev.sync"
         ));
     }
     #[cfg(unix)]

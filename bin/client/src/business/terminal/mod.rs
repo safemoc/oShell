@@ -222,7 +222,7 @@ impl Terminals {
         let id = self.last_selected?;
         self.sessions
             .iter()
-            .find(|s| s.terminal.id == id && s.ssh.is_none() && s.prompt_hook.is_some())
+            .find(|s| s.terminal.id == id && s.prompt_hook.is_some() && s.line.entered().is_some())
             .map(|s| (id, s.title.clone()))
     }
 
@@ -237,8 +237,7 @@ impl Terminals {
         let Some(session) = self.sessions.iter_mut().find(|s| s.terminal.id == id) else {
             return false;
         };
-        if session.ssh.is_some()
-            || session.prompt_hook.is_none()
+        if session.prompt_hook.is_none()
             || session.line.entered() != Some("")
             || session.terminal.completion_anchor("").is_none()
         {
@@ -490,7 +489,10 @@ impl Terminals {
                     && let Some(input) = session.line.query()
                     && session.terminal.completion_anchor(input).is_some()
                 {
-                    let count = self.catalog.list(input, commands).len();
+                    let count = self
+                        .catalog
+                        .list(input, commands, session.ssh.is_none())
+                        .len();
                     session.line.move_choice(delta, count);
                 }
                 Navigation::Stay
@@ -601,7 +603,7 @@ impl Terminals {
                     && let Some(query) = session.line.query()
                     && session.terminal.completion_anchor(query).is_some()
                     && let Some(suggestion) = {
-                        let list = self.catalog.list(query, commands);
+                        let list = self.catalog.list(query, commands, session.ssh.is_none());
                         let index = session
                             .line
                             .choice
@@ -671,7 +673,8 @@ impl Terminals {
                                     }
                                 }
                                 BackendCommand::Write(bytes) if active == Some(id) => {
-                                    if matches!(bytes.as_slice(), [b'\r' | b'\n'])
+                                    if session.ssh.is_none()
+                                        && matches!(bytes.as_slice(), [b'\r' | b'\n'])
                                         && let Some(line) = session.line.entered()
                                     {
                                         self.catalog.record(line);
@@ -857,8 +860,16 @@ impl Terminals {
         let credential = std::mem::take(&mut request.credential);
         match SshSession::open(self.next_id, &request.endpoint, &request.hops, credential) {
             Ok((terminal, ssh)) => {
+                let hook = ssh
+                    .prompt_marker()
+                    .map(|marker| crate::system::terminal::remote_prompt(marker.to_owned()));
                 let id =
                     self.add_terminal(terminal, request.title.clone(), Some((request, ssh)), light);
+                if let Some(hook) = hook
+                    && let Some(session) = self.sessions.last_mut()
+                {
+                    session.prompt_hook = Some(hook);
+                }
                 Navigation::Select(id)
             }
             Err(error) => {
@@ -1237,7 +1248,7 @@ impl Terminals {
         if split {
             let id = session.terminal.id;
             body = body.push(
-                button(style::caption(session.title.clone()).wrapping(Wrapping::WordOrGlyph))
+                button(style::raw_caption(session.title.clone()).wrapping(Wrapping::WordOrGlyph))
                     .width(Fill)
                     .padding([2, 6])
                     .style(if active { selected } else { quiet })
@@ -1381,7 +1392,7 @@ impl Terminals {
         let items = session
             .line
             .query()
-            .map(|query| self.catalog.list(query, commands))
+            .map(|query| self.catalog.list(query, commands, session.ssh.is_none()))
             .unwrap_or_default();
         let anchor = session
             .line
@@ -1423,7 +1434,7 @@ impl Terminals {
         ];
         for (index, item) in items.into_iter().enumerate() {
             let content = row![
-                style::heading(item.command.trim_end().to_owned())
+                style::raw_heading(item.command.trim_end().to_owned())
                     .size(11)
                     .width(140)
                     .wrapping(Wrapping::None),

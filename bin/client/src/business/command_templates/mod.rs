@@ -2,10 +2,7 @@
 mod templates;
 mod view;
 
-use iced::{
-    Element, Task,
-    widget::{operation, text_editor},
-};
+use iced::{Element, Task, widget::text_editor};
 
 use crate::system::storage::workspace_state::{Result as StoreResult, Store};
 use serde::{Deserialize, Serialize};
@@ -138,6 +135,28 @@ impl Default for Commands {
 }
 
 impl Commands {
+    pub(crate) fn quick_open_items(&self) -> Vec<(usize, String, String)> {
+        self.snippets
+            .iter()
+            .map(|snippet| {
+                (
+                    snippet.id,
+                    snippet.name.clone(),
+                    snippet.description.clone(),
+                )
+            })
+            .collect()
+    }
+
+    pub(crate) fn quick_open(&mut self, id: usize) {
+        self.filter = Filter::All;
+        self.query.clear();
+        self.menu = None;
+        self.armed = false;
+        self.select(Some(id));
+        self.refresh_selection();
+    }
+
     pub(crate) fn new() -> Self {
         Store::open()
             .and_then(Self::with_store)
@@ -195,10 +214,6 @@ impl Commands {
         if store.save(STORAGE_KEY, &saved).is_err() {
             self.notice = Some("保存失败，修改仅保留在本次会话");
         }
-    }
-
-    pub(crate) fn focus_search(&self) -> Task<Message> {
-        operation::focus(QUERY_ID)
     }
 
     pub(crate) fn dismiss(&mut self) {
@@ -471,7 +486,7 @@ impl Commands {
                                 name: if editing {
                                     s.name.clone()
                                 } else {
-                                    format!("{} 副本", s.name)
+                                    crate::i18n::localize(&format!("{} 副本", s.name))
                                 },
                                 description: s.description.clone(),
                                 command: text_editor::Content::with_text(&s.command),

@@ -20,14 +20,16 @@ use super::{
     Event, Group, Host, HostDisplay, Library, Message, NewHostButton, Scope, Status, WorkspacePage,
     model::host_address, panel,
 };
+use crate::config::HostSortKey;
 use crate::{
     config,
     style::{
-        ACCENT, ACCENT_SURFACE, BORDER, FIELD, Icon, LARGE_PANEL, MUTED, ON_PRIMARY, PANEL,
-        RED, SCRIM, SIDEBAR, TEXT, UiColor, caption, card, heading, icon, input,
-        line_height,
+        ACCENT, ACCENT_SURFACE, BORDER, FIELD, Icon, LARGE_PANEL, MUTED, ON_PRIMARY, PANEL, RED,
+        SCRIM, SIDEBAR, TEXT, UiColor, caption, card, heading, icon, input, line_height,
         panel::{PAGE_GAP, PAGE_INSET, PAGE_TOP_INSET, page_padding},
-        primary, quiet, secondary, section_heading, selected, status_dot::Light, surface, ui_input, ui_text,
+        primary, quiet, raw_caption, raw_heading, raw_text, secondary, section_heading, selected,
+        status_dot::Light,
+        surface, ui_input, ui_text,
     },
     system::{credentials::Secret, storage::hosts::SavedCredential},
 };
@@ -158,6 +160,15 @@ impl Library {
                 ))
                 .into(),
             Some(Dialog::HostTags(editor)) => layout.push(self.host_tags(editor)).into(),
+            Some(Dialog::MoveHosts { ids, error }) => layout
+                .push(self.move_hosts_dialog(ids, error.as_deref()))
+                .into(),
+            Some(Dialog::DeleteHosts { ids, error }) => layout
+                .push(self.delete_hosts_dialog(ids.clone(), error.as_deref()))
+                .into(),
+            Some(Dialog::BatchTags { ids, tag, error }) => layout
+                .push(self.batch_tags_dialog(ids.clone(), tag, error.as_deref()))
+                .into(),
             Some(Dialog::HostNotes(id)) => match self.host(*id) {
                 Some(host) => layout.push(host_notes_dialog(host)).into(),
                 None => layout.into(),
@@ -173,6 +184,8 @@ impl Library {
                         self.store.is_some()
                             && !self.inventory.hosts.is_empty()
                             && !self.refreshing_host_status,
+                        self.store.is_some() && !self.inventory.hosts.is_empty(),
+                        self.store.is_some(),
                     )))
                     .align_right(Fill)
                     .padding(
@@ -186,6 +199,28 @@ impl Library {
                             .bottom(PAGE_INSET + 8),
                     )
                     .into()
+                }))
+                .into(),
+            Some(Dialog::HostSort) => layout
+                .push(
+                    mouse_area(Space::new().width(Fill).height(Fill))
+                        .on_press(Message(Event::CloseDialog)),
+                )
+                .push(responsive(move |size| {
+                    let (_, workspace, details) = pane_widths(size.width, progress);
+                    container(opaque(host_sort_menu(self.sort, self.collection)))
+                        .align_right(Fill)
+                        .padding(
+                            Padding::ZERO
+                                .top(PAGE_TOP_INSET + HEADER_TOP + ACTION_TOP + ACTION_HEIGHT + 6)
+                                .right(
+                                    PAGE_INSET as f32
+                                        + workspace_inset(workspace)
+                                        + (details + PAGE_GAP as f32) * progress,
+                                )
+                                .bottom(PAGE_INSET + 8),
+                        )
+                        .into()
                 }))
                 .into(),
             None => layout.into(),
@@ -273,7 +308,7 @@ impl Library {
 
     fn navigation_row<'a>(
         glyph: Icon,
-        label: impl text::IntoFragment<'a>,
+        label: impl Into<String>,
         count: Option<usize>,
         active: bool,
         event: Event,
@@ -338,7 +373,7 @@ impl Library {
                 button(
                     row![
                         container(dot(group_color(group.color))).center_x(15),
-                        caption(group.name.clone())
+                        raw_caption(group.name.clone())
                             .width(Fill)
                             .wrapping(text::Wrapping::WordOrGlyph),
                         caption(total.to_string()),
@@ -357,7 +392,7 @@ impl Library {
     fn group_choices(&self, label: &str) -> Vec<GroupChoice> {
         std::iter::once(GroupChoice {
             group: Group::ungrouped(),
-            label: label.to_owned(),
+            label: crate::i18n::localize(label),
         })
         .chain(
             self.inventory
@@ -372,31 +407,20 @@ impl Library {
     }
 
     fn workspace(&self, width: f32, status_elapsed: f32) -> View<'_> {
-        let mut scoped = self
+        let scoped = self
             .inventory
             .hosts
             .iter()
             .filter(|host| self.collection.includes(host))
             .filter(|host| self.scope.matches(&self.inventory, host))
-            .collect::<Vec<_>>();
-        self.collection.order(&mut scoped);
+            .count();
         let filter = self.search.trim().to_lowercase();
-        let visible = scoped
-            .iter()
-            .copied()
-            .filter(|host| {
-                filter.is_empty()
-                    || [&host.name, &host.endpoint.address, &host.endpoint.user]
-                        .into_iter()
-                        .chain(host.tags.iter())
-                        .any(|value| value.to_lowercase().contains(&filter))
-            })
-            .collect::<Vec<_>>();
+        let visible = self.filtered_hosts();
         let compact = width < 270.0;
         let summary = if self.refreshing_host_status {
             "正在刷新主机状态…".to_owned()
         } else {
-            format!("{} 台主机", scoped.len())
+            format!("{scoped} 台主机")
         };
         let add_elapsed = self.new_host_elapsed(NewHostButton::Toolbar);
         let add_host = if compact {
@@ -460,6 +484,14 @@ impl Library {
                     .style(|theme| card(theme, PANEL, 8)),
             );
         }
+        if let Some(notice) = &self.notice {
+            body = body.push(
+                container(ui_text(notice).wrapping(text::Wrapping::WordOrGlyph))
+                    .padding(12)
+                    .width(Fill)
+                    .style(|theme| card(theme, PANEL, 8)),
+            );
+        }
         if visible.is_empty() {
             let empty = if !filter.is_empty() {
                 column![
@@ -479,9 +511,9 @@ impl Library {
                             ACCENT,
                             self.new_host_elapsed(NewHostButton::EmptyState),
                         ))
-                            .style(secondary)
-                            .padding([8, 12])
-                            .on_press(Message(Event::AnimateNewHost(NewHostButton::EmptyState)))
+                        .style(secondary)
+                        .padding([8, 12])
+                        .on_press(Message(Event::AnimateNewHost(NewHostButton::EmptyState)))
                     ],
                     Collection::Favorites => column![heading("暂无收藏的主机")],
                     Collection::Recent => column![heading("暂无最近使用的主机")],
@@ -607,25 +639,31 @@ impl Library {
                     false,
                 ));
             }
-            let controls = controls.push(control(Icon::Sort, Event::Noop, false)).push(
-                container(
-                    row![
-                        control(
-                            Icon::List,
-                            Event::SetDisplay(HostDisplay::List),
-                            self.display == HostDisplay::List
-                        ),
-                        control(
-                            Icon::Grid,
-                            Event::SetDisplay(HostDisplay::Cards),
-                            self.display == HostDisplay::Cards
-                        ),
-                    ]
-                    .spacing(2),
-                )
-                .padding(2)
-                .style(|theme| surface(theme, FIELD, 7)),
-            );
+            let controls = controls
+                .push(control(
+                    Icon::Sort,
+                    Event::OpenSortMenu,
+                    matches!(self.dialog, Some(Dialog::HostSort)),
+                ))
+                .push(
+                    container(
+                        row![
+                            control(
+                                Icon::List,
+                                Event::SetDisplay(HostDisplay::List),
+                                self.display == HostDisplay::List
+                            ),
+                            control(
+                                Icon::Grid,
+                                Event::SetDisplay(HostDisplay::Cards),
+                                self.display == HostDisplay::Cards
+                            ),
+                        ]
+                        .spacing(2),
+                    )
+                    .padding(2)
+                    .style(|theme| surface(theme, FIELD, 7)),
+                );
             if size.width >= 440.0 {
                 row![container(search).width(Fill), controls]
                     .align_y(iced::Center)
@@ -644,7 +682,7 @@ impl Library {
                 button(
                     row![
                         icon(Icon::Close, MUTED, 12),
-                        caption(self.inventory.path(group)).wrapping(text::Wrapping::WordOrGlyph),
+                        raw_caption(self.inventory.path(group)).wrapping(text::Wrapping::WordOrGlyph),
                     ]
                     .spacing(6)
                     .align_y(iced::Center),
@@ -672,7 +710,13 @@ impl Library {
         content.into()
     }
 
-    fn host_section<'a>(&self, group: &Group, hosts: Vec<&'a Host>, compact: bool, status_elapsed: f32) -> View<'a> {
+    fn host_section<'a>(
+        &self,
+        group: &Group,
+        hosts: Vec<&'a Host>,
+        compact: bool,
+        status_elapsed: f32,
+    ) -> View<'a> {
         let online = hosts
             .iter()
             .filter(|host| host.status == Status::Online)
@@ -686,7 +730,7 @@ impl Library {
         };
         let label = row![
             dot(group_color(group.color)),
-            heading(self.inventory.path(group)).wrapping(text::Wrapping::WordOrGlyph),
+            raw_heading(self.inventory.path(group)).wrapping(text::Wrapping::WordOrGlyph),
             caption(summary),
         ]
         .spacing(7)
@@ -792,7 +836,8 @@ impl Library {
                     )
                     .into()
                 }))
-            .spacing(3).wrap();
+            .spacing(3)
+            .wrap();
             let preview = if editor.name.trim().is_empty() {
                 "输入名称后预览"
             } else {
@@ -814,7 +859,7 @@ impl Library {
                     row![
                         caption("预览"),
                         dot(group_color(editor.color)),
-                        caption(preview)
+                        raw_caption(preview)
                     ]
                     .align_y(iced::Center)
                     .spacing(9),
@@ -931,14 +976,18 @@ fn credentials_page<'a>(
 }
 
 fn credential_row(credential: &SavedCredential) -> View<'_> {
-    let mut details = column![heading(&credential.name).wrapping(text::Wrapping::WordOrGlyph)]
+    let mut details = column![raw_heading(&credential.name).wrapping(text::Wrapping::WordOrGlyph)]
         .spacing(3)
         .width(Fill);
     if !credential.username.is_empty() {
-        details = details.push(caption(&credential.username).wrapping(text::Wrapping::WordOrGlyph));
+        details = details.push(raw_caption(&credential.username).wrapping(text::Wrapping::WordOrGlyph));
     }
     let (glyph, kind) = if let Some(path) = &credential.key_path {
-        details = details.push(caption(if super::identity::managed(path) { "由 oShell 管理" } else { "旧版文件引用" }));
+        details = details.push(caption(if super::identity::managed(path) {
+            "由 oShell 管理"
+        } else {
+            "旧版文件引用"
+        }));
         (
             Icon::Key,
             if credential.secret_id.is_some() {
@@ -1010,7 +1059,17 @@ fn credential_form(draft: &CredentialDraft) -> View<'_> {
     let secret_field = match draft.kind {
         CredentialKind::Password => entry("密码", "输入密码", false),
         CredentialKind::SshKey => column![
-            field("私钥", private_key_input(if draft.private_key.is_some() { "已选私钥" } else { "尚未选择私钥" }, !draft.saving)),
+            field(
+                "私钥",
+                private_key_input(
+                    if draft.private_key.is_some() {
+                        "已选私钥"
+                    } else {
+                        "尚未选择私钥"
+                    },
+                    !draft.saving
+                )
+            ),
             entry("私钥口令", "可选", true),
         ]
         .spacing(12)
@@ -1068,13 +1127,21 @@ fn credential_form(draft: &CredentialDraft) -> View<'_> {
 fn private_key_input(label: &str, enabled: bool) -> View<'_> {
     column![
         row![
-            button(ui_text("选择文件")).style(secondary).padding([7, 10])
+            button(ui_text("选择文件"))
+                .style(secondary)
+                .padding([7, 10])
                 .on_press_maybe(enabled.then_some(Message(Event::ChoosePrivateKey))),
-            button(ui_text("粘贴私钥")).style(secondary).padding([7, 10])
+            button(ui_text("粘贴私钥"))
+                .style(secondary)
+                .padding([7, 10])
                 .on_press_maybe(enabled.then_some(Message(Event::PastePrivateKey))),
-        ].align_y(iced::Center).spacing(6),
+        ]
+        .align_y(iced::Center)
+        .spacing(6),
         caption(label),
-    ].spacing(4).into()
+    ]
+    .spacing(4)
+    .into()
 }
 
 fn panel_scroll<'a>(
@@ -1185,7 +1252,13 @@ fn host_list_header(ids: Vec<i64>, all_selected: bool, some_selected: bool) -> V
     .into()
 }
 
-fn host_list_row(host: &Host, alternate: bool, active: bool, checked: bool, status_elapsed: f32) -> View<'_> {
+fn host_list_row(
+    host: &Host,
+    alternate: bool,
+    active: bool,
+    checked: bool,
+    status_elapsed: f32,
+) -> View<'_> {
     responsive(move |size| {
         let wide = size.width >= 640.0;
         let identity = host_address(host, true);
@@ -1198,12 +1271,12 @@ fn host_list_row(host: &Host, alternate: bool, active: bool, checked: bool, stat
                 tooltip::Position::Top,
             ),
             column![
-                heading(host.name.as_str()).wrapping(text::Wrapping::WordOrGlyph),
-                caption(if wide {
-                    "SSH".to_owned()
+                raw_heading(host.name.as_str()).wrapping(text::Wrapping::WordOrGlyph),
+                if wide {
+                    caption("SSH")
                 } else {
-                    identity.clone()
-                })
+                    raw_caption(identity.clone())
+                }
                 .wrapping(text::Wrapping::WordOrGlyph),
             ]
             .width(Fill),
@@ -1223,7 +1296,7 @@ fn host_list_row(host: &Host, alternate: bool, active: bool, checked: bool, stat
         .spacing(2);
         let line = if wide {
             let tags = row(host.tags.iter().map(|tag| {
-                container(caption(tag.as_str()).wrapping(text::Wrapping::WordOrGlyph))
+                container(raw_caption(tag.as_str()).wrapping(text::Wrapping::WordOrGlyph))
                     .padding([2, 6])
                     .style(|theme| surface(theme, FIELD, 4))
                     .into()
@@ -1232,7 +1305,7 @@ fn host_list_row(host: &Host, alternate: bool, active: bool, checked: bool, stat
             .wrap();
             host_list_columns([
                 name.into(),
-                ui_text(identity)
+                raw_text(identity)
                     .wrapping(text::Wrapping::WordOrGlyph)
                     .into(),
                 tags.into(),
@@ -1288,16 +1361,31 @@ fn host_selection_bar(
         .align_y(iced::Center)
         .spacing(4);
     for (glyph, label, color, action) in [
-        (Icon::Terminal, "连接", TEXT, Event::Noop),
+        (Icon::Terminal, "连接", TEXT, Event::ConnectSelected),
         (
             favorite_icon(all_favorite),
             favorite_action(all_favorite),
             TEXT,
             Event::ToggleCheckedFavorites,
         ),
-        (Icon::Folder, "移动到…", TEXT, Event::Noop),
-        (Icon::Tag, "添加标签…", TEXT, Event::Noop),
-        (Icon::Trash, "删除", RED, Event::Noop),
+        (
+            Icon::Folder,
+            "移动到…",
+            TEXT,
+            Event::OpenMoveHosts(ids.clone()),
+        ),
+        (
+            Icon::Tag,
+            "添加标签…",
+            TEXT,
+            Event::OpenBatchTags(ids.clone()),
+        ),
+        (
+            Icon::Trash,
+            "删除",
+            RED,
+            Event::RequestDeleteHosts(ids.clone()),
+        ),
     ] {
         actions = actions.push(
             button(labeled(glyph, label, color))
@@ -1360,13 +1448,13 @@ fn host_card(host: &Host, active: bool, checked: bool, status_elapsed: f32) -> V
             .spacing(6)
             .align_y(iced::Center),
             column![
-                heading(host.name.as_str())
+                raw_heading(host.name.as_str())
                     .font(iced::Font {
                         weight: iced::font::Weight::Bold,
                         ..config::typography().font()
                     })
                     .wrapping(text::Wrapping::WordOrGlyph),
-                caption(host_address(host, false)).wrapping(text::Wrapping::WordOrGlyph),
+                raw_caption(host_address(host, false)).wrapping(text::Wrapping::WordOrGlyph),
             ]
             .spacing(2),
             row![
@@ -1580,8 +1668,8 @@ fn favorite_action(favorite: bool) -> &'static str {
 fn host_context_menu(id: i64, favorite: bool, width: f32, height: f32) -> View<'static> {
     let items = [
         (Icon::Terminal, "打开终端", "Enter", Event::Connect(id)),
-        (Icon::Split, "在新标签分屏打开", "", Event::CloseDialog),
-        (Icon::Folder, "打开 SFTP 文件", "", Event::CloseDialog),
+        (Icon::Split, "在新标签分屏打开", "", Event::ConnectSplit(id)),
+        (Icon::Folder, "打开 SFTP 文件", "", Event::OpenHostFiles(id)),
         (Icon::Info, "查看详情", "", Event::OpenHostDetails(id)),
         (Icon::Pencil, "编辑", "E", Event::OpenHost(Some(id))),
         (
@@ -1590,11 +1678,26 @@ fn host_context_menu(id: i64, favorite: bool, width: f32, height: f32) -> View<'
             "F",
             Event::ToggleFavorite(id),
         ),
-        (Icon::Clipboard, "复制 SSH 命令", "", Event::CloseDialog),
-        (Icon::Copy, "复制主机信息", "", Event::CloseDialog),
-        (Icon::CopyPlus, "复制为新主机", "", Event::CloseDialog),
-        (Icon::FolderMove, "移动到分组…", "", Event::CloseDialog),
-        (Icon::Trash, "删除", "Del", Event::CloseDialog),
+        (
+            Icon::Clipboard,
+            "复制 SSH 命令",
+            "",
+            Event::CopyHostSshCommand(id),
+        ),
+        (Icon::Copy, "复制主机信息", "", Event::CopyHostInfo(id)),
+        (Icon::CopyPlus, "复制为新主机", "", Event::DuplicateHost(id)),
+        (
+            Icon::FolderMove,
+            "移动到分组…",
+            "",
+            Event::OpenMoveHosts(vec![id]),
+        ),
+        (
+            Icon::Trash,
+            "删除",
+            "Del",
+            Event::RequestDeleteHosts(vec![id]),
+        ),
     ];
     let mut menu = column![].spacing(1);
     for (glyph, label, key, event) in items {
@@ -1649,9 +1752,18 @@ fn menu_card(menu: View<'static>, width: f32, height: f32) -> View<'static> {
         .into()
 }
 
-fn host_actions_menu(can_refresh: bool) -> View<'static> {
+fn host_actions_menu(can_refresh: bool, can_export: bool, can_import: bool) -> View<'static> {
     let items = [
-        (Icon::Download, "导入", Some(Event::Noop)),
+        (
+            Icon::Download,
+            "导入",
+            can_import.then_some(Event::ImportHosts),
+        ),
+        (
+            Icon::Download,
+            "导入 SSH 配置",
+            Some(Event::ImportSshConfig),
+        ),
         (
             Icon::Refresh,
             "刷新主机状态",
@@ -1663,7 +1775,11 @@ fn host_actions_menu(can_refresh: bool) -> View<'static> {
             "管理分组与标签",
             Some(Event::OpenCategoryManager(Category::Group)),
         ),
-        (Icon::Download, "导出筛选结果", Some(Event::Noop)),
+        (
+            Icon::Download,
+            "导出筛选结果",
+            can_export.then_some(Event::ExportHosts),
+        ),
     ];
     let mut menu = column![].spacing(1);
     for (glyph, label, event) in items {
@@ -1679,6 +1795,90 @@ fn host_actions_menu(can_refresh: bool) -> View<'static> {
         );
     }
     menu_card(menu.into(), 224.0, f32::INFINITY)
+}
+
+fn host_sort_menu(
+    preferences: crate::config::HostPreferences,
+    collection: Collection,
+) -> View<'static> {
+    let default_label = if collection == Collection::Recent {
+        "默认排序（最近使用）"
+    } else {
+        "默认排序（名称）"
+    };
+    let mut menu = column![].spacing(1);
+    for (label, key) in [
+        (default_label, HostSortKey::Default),
+        ("名称", HostSortKey::Name),
+        ("地址", HostSortKey::Address),
+        ("连接状态", HostSortKey::Status),
+        ("最近使用", HostSortKey::Recent),
+    ] {
+        let selected_key = preferences.sort == key;
+        menu = menu.push(
+            button(
+                row![ui_text(label).width(Fill), icon(Icon::Check, ACCENT, 14),]
+                    .align_y(iced::Center),
+            )
+            .padding([5, 8])
+            .width(Fill)
+            .style(if selected_key { selected } else { quiet })
+            .on_press(Message(Event::SetSortKey(key))),
+        );
+    }
+    menu = menu
+        .push(container(divider()).padding([3, 4]))
+        .push(
+            button(
+                row![
+                    ui_text("升序").width(Fill),
+                    icon(
+                        Icon::Check,
+                        if preferences.descending {
+                            MUTED
+                        } else {
+                            ACCENT
+                        },
+                        14,
+                    ),
+                ]
+                .align_y(iced::Center),
+            )
+            .padding([5, 8])
+            .width(Fill)
+            .style(if preferences.descending {
+                quiet
+            } else {
+                selected
+            })
+            .on_press(Message(Event::SetSortDescending(false))),
+        )
+        .push(
+            button(
+                row![
+                    ui_text("降序").width(Fill),
+                    icon(
+                        Icon::Check,
+                        if preferences.descending {
+                            ACCENT
+                        } else {
+                            MUTED
+                        },
+                        14,
+                    ),
+                ]
+                .align_y(iced::Center),
+            )
+            .padding([5, 8])
+            .width(Fill)
+            .style(if preferences.descending {
+                selected
+            } else {
+                quiet
+            })
+            .on_press(Message(Event::SetSortDescending(true))),
+        );
+    menu_card(menu.into(), 232.0, f32::INFINITY)
 }
 
 fn control_icon(glyph: Icon, label: &'static str, action: Event, active: bool) -> View<'static> {
@@ -1740,8 +1940,8 @@ fn host_notes_dialog(host: &Host) -> View<'_> {
     dialog(
         "主机笔记",
         column![
-            heading(&host.name),
-            ui_text(notes).wrapping(text::Wrapping::WordOrGlyph)
+            raw_heading(&host.name),
+            raw_text(notes).wrapping(text::Wrapping::WordOrGlyph)
         ]
         .spacing(8)
         .into(),
@@ -1818,7 +2018,11 @@ fn status_light(status: Status) -> Light {
     }
 }
 
-fn add_host_label(label: &'static str, color: UiColor, elapsed: Option<iced::time::Duration>) -> View<'static> {
+fn add_host_label(
+    label: &'static str,
+    color: UiColor,
+    elapsed: Option<iced::time::Duration>,
+) -> View<'static> {
     row![
         connection_icons::add(color, 15, elapsed),
         ui_text(label).style(color.text_style())

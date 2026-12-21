@@ -25,6 +25,56 @@ pub(super) fn host_address(host: &Host, show_default_port: bool) -> String {
     }
 }
 
+pub(super) fn ssh_command(host: &Host, inventory: &Inventory) -> String {
+    fn target(input: &str, port: u16, user: &str) -> String {
+        let address = if input.contains(':') {
+            format!("[{input}]")
+        } else {
+            input.to_owned()
+        };
+        let host = if port == 22 {
+            address
+        } else {
+            format!("{address}:{port}")
+        };
+        if user.is_empty() {
+            host
+        } else {
+            format!("{user}@{host}")
+        }
+    }
+
+    let mut command = String::from("ssh");
+    if !host.jump_ids.is_empty() {
+        let hops = host
+            .jump_ids
+            .iter()
+            .filter_map(|id| inventory.hosts.iter().find(|candidate| candidate.id == *id))
+            .map(|jump| {
+                target(
+                    &jump.endpoint.address,
+                    jump.endpoint.port,
+                    &jump.endpoint.user,
+                )
+            })
+            .collect::<Vec<_>>();
+        if !hops.is_empty() {
+            command.push_str(" -J ");
+            command.push_str(&hops.join(","));
+        }
+    }
+    if host.endpoint.port != 22 {
+        command.push_str(&format!(" -p {}", host.endpoint.port));
+    }
+    command.push(' ');
+    command.push_str(&target(
+        &host.endpoint.address,
+        host.endpoint.port,
+        &host.endpoint.user,
+    ));
+    command
+}
+
 impl Status {
     pub(super) fn label(self) -> &'static str {
         match self {
@@ -42,12 +92,12 @@ impl Auth {
 
 impl fmt::Display for Auth {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
+        f.write_str(&crate::i18n::localize(match self {
             Self::Default => "系统默认",
             Self::Password => "密码",
             Self::Agent => "SSH Agent",
             Self::IdentityFile => "私钥文件",
-        })
+        }))
     }
 }
 
@@ -218,7 +268,11 @@ impl Draft {
             return Err("用户名含有无效字符。");
         }
         let key_path = if self.auth == Auth::IdentityFile {
-            if self.private_key.is_some() { crate::system::credentials::identity::DRAFT_IDENTITY } else { self.key_path.trim() }
+            if self.private_key.is_some() {
+                crate::system::credentials::identity::DRAFT_IDENTITY
+            } else {
+                self.key_path.trim()
+            }
         } else {
             ""
         };
@@ -305,7 +359,8 @@ impl Draft {
                     candidate.auth = Auth::IdentityFile;
                     let path = words.next().ok_or("-i 后需要私钥路径。")?;
                     if crate::system::credentials::identity::managed(path)
-                        || path == crate::system::credentials::identity::DRAFT_IDENTITY {
+                        || path == crate::system::credentials::identity::DRAFT_IDENTITY
+                    {
                         return Err("-i 后需要外部私钥文件路径。");
                     }
                     candidate.key_path = path.to_owned();
@@ -373,7 +428,6 @@ mod tests {
         assert_eq!(draft.endpoint().unwrap(), endpoint);
     }
 }
-
 
 #[cfg(test)]
 #[test]

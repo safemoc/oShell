@@ -15,8 +15,15 @@ use iced_term::{
 use crate::config;
 
 pub(crate) struct BashPrompt {
-    _startup: tempfile::NamedTempFile,
+    _startup: Option<tempfile::NamedTempFile>,
     pub(crate) marker: String,
+}
+
+pub(crate) fn remote_prompt(marker: String) -> BashPrompt {
+    BashPrompt {
+        _startup: None,
+        marker,
+    }
 }
 
 fn bash_prompt() -> io::Result<BashPrompt> {
@@ -37,7 +44,7 @@ fn bash_prompt() -> io::Result<BashPrompt> {
     writeln!(startup, "fi")?;
     startup.flush()?;
     Ok(BashPrompt {
-        _startup: startup,
+        _startup: Some(startup),
         marker,
     })
 }
@@ -66,7 +73,12 @@ pub(crate) fn open_local(id: u64) -> io::Result<(Terminal, Option<BashPrompt>)> 
     let args = hook.as_ref().map_or_else(Vec::new, |hook| {
         vec![
             "--rcfile".into(),
-            hook._startup.path().to_string_lossy().into_owned(),
+            hook._startup
+                .as_ref()
+                .expect("local prompt hook has a startup file")
+                .path()
+                .to_string_lossy()
+                .into_owned(),
         ]
     });
     open(id, program, args, environment).map(|terminal| (terminal, hook))

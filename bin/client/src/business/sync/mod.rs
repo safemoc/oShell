@@ -1,9 +1,12 @@
 //! Desktop-side setup and verification for the personal sync service.
 use crate::style::control::button;
+mod auto_sync;
 mod protocol;
 mod snapshot_crypto;
 #[cfg(test)]
-pub(crate) use snapshot_crypto::{decrypt as test_decrypt_snapshot, encrypt as test_encrypt_snapshot};
+pub(crate) use snapshot_crypto::{
+    decrypt as test_decrypt_snapshot, encrypt as test_encrypt_snapshot,
+};
 
 use crate::{
     config,
@@ -37,6 +40,9 @@ pub(crate) enum Message {
     ConfirmTransfer,
     CancelTransfer,
     Transferred(u64, Result<Transfer, String>),
+    ToggleAuto(bool),
+    AutoTick,
+    AutoSynced(u64, Result<auto_sync::Report, String>),
 }
 
 pub(crate) enum Pending {
@@ -72,6 +78,10 @@ pub(crate) struct Settings {
     info: Option<(bool, String)>,
     generation: u64,
     pending: Option<Arc<Pending>>,
+    auto_enabled: bool,
+    auto_busy: bool,
+    auto_info: Option<(bool, String)>,
+    auto_generation: u64,
 }
 
 impl Default for Settings {
@@ -84,6 +94,10 @@ impl Default for Settings {
             info: None,
             generation: 0,
             pending: None,
+            auto_enabled: auto_sync::enabled(),
+            auto_busy: false,
+            auto_info: None,
+            auto_generation: 0,
         }
     }
 }
@@ -94,6 +108,10 @@ impl Settings {
         self.pending = None;
         self.busy = false;
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub(crate) fn auto_sync_enabled(&self) -> bool {
+        self.auto_enabled
     }
 
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
@@ -149,6 +167,68 @@ impl Settings {
                     Ok(Transfer::Restored(added, existing)) => (
                         true,
                         format!("恢复完成：新增 {added} 台，跳过已有 {existing} 台。"),
+                    ),
+                    Err(reason) => (false, reason),
+                });
+            }
+            Message::ToggleAuto(on) if !on || !self.auto_busy => {
+                if on {
+                    let phrase = std::mem::take(&mut self.phrase);
+                    match auto_sync::enable(&self.endpoint, phrase) {
+                        Ok(()) => {
+                            self.auto_enabled = true;
+                            self.auto_busy = true;
+                            self.auto_info = None;
+                            self.auto_generation = self.auto_generation.wrapping_add(1);
+                            let id = self.auto_generation;
+                            return Task::perform(auto_sync::run(), move |result| {
+                                Message::AutoSynced(id, result)
+                            });
+                        }
+                        Err(reason) => {
+                            self.auto_info = Some((false, reason));
+                        }
+                    }
+                } else {
+                    match auto_sync::disable() {
+                        Ok(()) => {
+                            self.auto_enabled = false;
+                            self.auto_busy = false;
+                            self.auto_generation = self.auto_generation.wrapping_add(1);
+                            self.auto_info = Some((true, "已关闭自动同步。".into()));
+                        }
+                        Err(reason) => {
+                            self.auto_info = Some((false, reason));
+                        }
+                    }
+                }
+            }
+            Message::AutoTick if self.auto_enabled && !self.auto_busy => {
+                self.auto_busy = true;
+                self.auto_generation = self.auto_generation.wrapping_add(1);
+                let id = self.auto_generation;
+                return Task::perform(auto_sync::run(), move |result| {
+                    Message::AutoSynced(id, result)
+                });
+            }
+            Message::AutoSynced(id, result) if self.auto_generation == id => {
+                self.auto_busy = false;
+                self.auto_info = Some(match result {
+                    Ok(report) => (
+                        true,
+                        if report.uploaded {
+                            format!(
+                                "自动同步完成：合并主机配置并上传（版本 {}）。",
+                                report.revision
+                            )
+                        } else if report.restored > 0 {
+                            format!(
+                                "自动同步完成：新增 {} 台主机（版本 {}）。",
+                                report.restored, report.revision
+                            )
+                        } else {
+                            format!("自动同步已是最新（版本 {}）。", report.revision)
+                        },
                     ),
                     Err(reason) => (false, reason),
                 });
@@ -251,6 +331,39 @@ impl Settings {
                 .on_press_maybe(ready.then_some(Message::Verify)),
             ]
             .spacing(8),
+            heading("自动同步（仅主机配置）").size(style::type_size(style::Type::Body)),
+            caption("使用上方服务器地址和口令短语，每 5 分钟检查一次。只新增主机、分组和跳板关系；不传播修改或删除，不包含密码、私钥路径、备注或笔记。口令短语保存在系统钥匙串中；遇到冲突会停止并提示。"),
+            row![
+                button(ui_text(if self.auto_enabled {
+                    "关闭自动同步"
+                } else {
+                    "开启自动同步"
+                }))
+                .style(secondary)
+                .padding([6, 10])
+                .on_press_maybe(
+                    (!self.auto_busy || self.auto_enabled).then_some(Message::ToggleAuto(!self.auto_enabled))
+                ),
+                if self.auto_busy {
+                    caption("正在自动同步…")
+                } else {
+                    caption(if self.auto_enabled {
+                        "自动同步已开启"
+                    } else {
+                        "自动同步默认关闭"
+                    })
+                },
+            ]
+            .spacing(8)
+            .align_y(Center),
+            if let Some((ok, info)) = &self.auto_info {
+                ui_text(info)
+                    .style(if *ok { SUCCESS } else { RED }.text_style())
+                    .size(style::type_size(style::Type::Body))
+            } else {
+                ui_text("")
+            },
+            heading("手动加密备份").size(style::type_size(style::Type::Body)),
             row![
                 button(ui_text("备份主机库")).style(secondary).padding([6,10])
                     .on_press_maybe(ready.then_some(Message::Prepare(true))),
@@ -270,14 +383,22 @@ impl Settings {
         if let Some(pending) = &self.pending {
             let info = match pending.as_ref() {
                 Pending::Upload {
-                    revision, count, credentials, ..
+                    revision,
+                    count,
+                    credentials,
+                    ..
                 } if *revision > 0 => {
-                    format!("将用 {count} 台主机、{credentials} 条托管私钥凭证的加密备份替换服务器快照（当前版本 {revision}）。")
+                    format!(
+                        "将用 {count} 台主机、{credentials} 条托管私钥凭证的加密备份替换服务器快照（当前版本 {revision}）。"
+                    )
                 }
-                Pending::Upload { count, credentials, .. } => format!("将 {count} 台主机和 {credentials} 条托管私钥凭证加密后上传。"),
+                Pending::Upload {
+                    count, credentials, ..
+                } => format!("将 {count} 台主机和 {credentials} 条托管私钥凭证加密后上传。"),
                 Pending::Restore(backup) => format!(
                     "快照有 {} 台主机和 {} 条托管私钥凭证。确认后只新增本机缺少的记录。",
-                    backup.count(), backup.credential_count()
+                    backup.count(),
+                    backup.credential_count()
                 ),
             };
             form = form.push(caption(info)).push(
@@ -320,17 +441,23 @@ async fn prepare(
     let session = protocol::Session::connect(endpoint, phrase.clone()).await?;
     let (revision, ciphertext) = session.download().await?;
     if upload {
-        let (count, credentials, ciphertext) = tokio::task::spawn_blocking(move || -> Result<_, String> {
-            let backup = Backup::capture().map_err(|_| "无法读取本机主机库。")?;
-            if backup.count() == 0 && backup.credential_count() == 0 {
-                return Err("没有主机或托管私钥凭证可上传。".into());
-            }
-            let plain =
-                zeroize::Zeroizing::new(serde_json::to_vec(&backup).map_err(|_| "无法生成快照。")?);
-            Ok((backup.count(), backup.credential_count(), snapshot_crypto::encrypt(&phrase, plain)?))
-        })
-        .await
-        .map_err(|_| "加密备份未完成。")??;
+        let (count, credentials, ciphertext) =
+            tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let backup = Backup::capture().map_err(|_| "无法读取本机主机库。")?;
+                if backup.count() == 0 && backup.credential_count() == 0 {
+                    return Err("没有主机或托管私钥凭证可上传。".into());
+                }
+                let plain = zeroize::Zeroizing::new(
+                    serde_json::to_vec(&backup).map_err(|_| "无法生成快照。")?,
+                );
+                Ok((
+                    backup.count(),
+                    backup.credential_count(),
+                    snapshot_crypto::encrypt(&phrase, plain)?,
+                ))
+            })
+            .await
+            .map_err(|_| "加密备份未完成。")??;
         Ok(Arc::new(Pending::Upload {
             session,
             revision,
@@ -369,7 +496,8 @@ async fn transfer(pending: Arc<Pending>) -> Result<Transfer, String> {
                 .restore()
                 .map(|(added, existing)| Transfer::Restored(added, existing))
                 .map_err(|_| {
-                    "恢复失败：请检查数据库、系统凭据库，或本地的跳板与凭证冲突。没有写入部分快照。".into()
+                    "恢复失败：请检查数据库、系统凭据库，或本地的跳板与凭证冲突。没有写入部分快照。"
+                        .into()
                 })
         })
         .await
@@ -423,6 +551,10 @@ mod tests {
             info: None,
             generation: 0,
             pending: None,
+            auto_enabled: false,
+            auto_busy: false,
+            auto_info: None,
+            auto_generation: 0,
         };
         let path = tmp.path().join("sync-endpoint.toml");
         write_address(&path, &settings.endpoint).unwrap();

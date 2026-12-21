@@ -5,7 +5,7 @@ oShell Server 为单人自托管客户端提供云同步 API，没有网页、�
 - `main.rs`：服务启动和交互式 `provision` 命令。
 - `sync/mod.rs`：ENV、HTTPS 反代边界和 JSON API。
 - `sync/auth.rs`：OPAQUE 口令验证、IP 限流及短时会话与请求重放检查。
-- `sync/store.rs`：SQLite 单行快照，含单调递增版本。条件写入的读取与更新在同一写事务。
+- `sync/store.rs`：SQLite 两个独立单行快照槽位（手动 `/v1/snapshot` 与自动 `/v1/auto-snapshot`），各自含单调递增版本。条件写入的读取与更新在同一写事务。
 
 ## 部署
 
@@ -45,4 +45,5 @@ location /v1/ {
 1. `POST /v1/auth/start` 交换 OPAQUE CredentialRequest、挑战 ID 和 CredentialResponse。继续使用已有的 Ristretto255/TripleDh/SHA512/Argon2 注册材料，不发送原始短语。
 2. `POST /v1/auth/finish` 发送挑战 ID 与 CredentialFinalization。挑战按来源 IP 校验、只消费一次。服务端返回握手完成的 HMAC，客户端校验后才判定成功。每个会话只在进程内保存，默认 60 秒。套用既有的失败计数、挑战超时及 429 限流规则。
 3. `GET /v1/snapshot` 和 `PUT /v1/snapshot` 携带会话 ID、递增序号和 HMAC-SHA256。标记绑定会话 ID、序号、读写操作和准确的请求正文；服务端在接受请求前原子检查序号，不重复执行已接受的请求。已认证的响应绑定对应请求、HTTP 状态和完整响应正文。
-4. 快照保留原格式与 4 MiB 密文限制。旧版本写入返回经认证的 409，不覆盖。服务端只存密文和版本。HTTP 下可看见请求元数据，也可阻断流量；公开部署仍推荐使用 HTTPS 或加密隧道。
+4. `GET /v1/auto-snapshot` 和 `PUT /v1/auto-snapshot` 沿用相同会话认证与乐观版本规则，但使用独立表槽位，不能读取或覆盖 `/v1/snapshot`。
+5. 快照保留原格式与 4 MiB 密文限制。旧版本写入返回经认证的 409，不覆盖。服务端只存密文和版本。HTTP 下可看见请求元数据，也可阻断流量；公开部署仍推荐使用 HTTPS 或加密隧道。

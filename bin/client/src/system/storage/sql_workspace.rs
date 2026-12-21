@@ -26,6 +26,8 @@ impl std::fmt::Display for Kind {
 pub(crate) struct Profile {
     pub(crate) id: String,
     pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) group: String,
     pub(crate) kind: Kind,
     pub(crate) host: String,
     pub(crate) port: u16,
@@ -146,6 +148,15 @@ pub(crate) fn clear(profile: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn old_profiles_without_group_still_load() {
+        let profile: Profile = serde_json::from_str(
+            r#"{"id":"a","name":"Old","kind":"Pg","host":"localhost","port":5432,"db":"db","user":"u","file":"","loopback":false,"read_only":true}"#,
+        )
+        .unwrap();
+        assert!(profile.group.is_empty());
+    }
+
     #[test]
     fn history_is_scoped_and_bounded() {
         let mut db = Connection::open_in_memory().unwrap();

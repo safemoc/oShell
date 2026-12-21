@@ -8,6 +8,7 @@ pub const PROOF: &str = "x-oshell-sync-proof";
 pub const START: &str = "v1/auth/start";
 pub const FINISH: &str = "v1/auth/finish";
 pub const SNAPSHOT: &str = "v1/snapshot";
+pub const AUTO_SNAPSHOT: &str = "v1/auto-snapshot";
 pub const MAX_JSON: usize = (4_usize * 1024 * 1024).div_ceil(3) * 4 + 256;
 
 pub fn mac(

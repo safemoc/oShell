@@ -155,6 +155,12 @@ fn router(app: App) -> Router {
                 .put(write_snapshot)
                 .layer(DefaultBodyLimit::max(wire::MAX_JSON)),
         )
+        .route(
+            &format!("/{}", wire::AUTO_SNAPSHOT),
+            get(read_auto_snapshot)
+                .put(write_auto_snapshot)
+                .layer(DefaultBodyLimit::max(wire::MAX_JSON)),
+        )
         .layer(axum::middleware::map_response(
             |mut response: Response| async {
                 response
@@ -379,13 +385,30 @@ async fn read_snapshot(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     request: Request,
 ) -> Result<Response, ApiError> {
+    read_slot(app, peer, request, store::Slot::Full).await
+}
+
+async fn read_auto_snapshot(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    read_slot(app, peer, request, store::Slot::Auto).await
+}
+
+async fn read_slot(
+    app: App,
+    peer: SocketAddr,
+    request: Request,
+    slot: store::Slot,
+) -> Result<Response, ApiError> {
     let (headers, body) = raw(&app, request).await?;
     if !body.is_empty() {
         return Err(ApiError::BadRequest);
     }
     let (proof, key) = verify(&app, peer, &headers, wire::READ, &body)?;
     let result = tokio::task::spawn_blocking(move || {
-        app.store.lock().map_err(|_| ApiError::Internal)?.read()
+        app.store.lock().map_err(|_| ApiError::Internal)?.read(slot)
     })
     .await
     .map_err(|_| ApiError::Internal)
@@ -411,13 +434,30 @@ async fn write_snapshot(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     request: Request,
 ) -> Result<Response, ApiError> {
+    write_slot(app, peer, request, store::Slot::Full).await
+}
+
+async fn write_auto_snapshot(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    write_slot(app, peer, request, store::Slot::Auto).await
+}
+
+async fn write_slot(
+    app: App,
+    peer: SocketAddr,
+    request: Request,
+    slot: store::Slot,
+) -> Result<Response, ApiError> {
     let (headers, body) = raw(&app, request).await?;
     let (proof, key) = verify(&app, peer, &headers, wire::WRITE, &body)?;
-    let result = store_snapshot(app, &body).await;
+    let result = store_snapshot(app, &body, slot).await;
     signed(proof, key, result.into_response()).await
 }
 
-async fn store_snapshot(app: App, body: &[u8]) -> Api<Revision> {
+async fn store_snapshot(app: App, body: &[u8], slot: store::Slot) -> Api<Revision> {
     let upload: Upload = serde_json::from_slice(body).map_err(|_| ApiError::BadRequest)?;
     if upload.ciphertext.len() > MAX_CIPHERTEXT.div_ceil(3) * 4 {
         return Err(ApiError::TooLarge);
@@ -435,7 +475,7 @@ async fn store_snapshot(app: App, body: &[u8]) -> Api<Revision> {
         app.store
             .lock()
             .map_err(|_| ApiError::Internal)?
-            .write(upload.revision, bytes)
+            .write(slot, upload.revision, bytes)
     })
     .await
     .map_err(|_| ApiError::Internal)?
