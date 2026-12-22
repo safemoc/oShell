@@ -12,7 +12,7 @@ use iced::{
 use super::{Message, monitor::SAMPLE_INTERVAL};
 use crate::{
     config,
-    style::{ACCENT, RED, SUCCESS, line_height},
+    style::{ACCENT, RED, line_height},
 };
 
 pub(super) const WIDTH: u32 = 28;
@@ -121,23 +121,23 @@ impl canvas::Program<Message> for Motion {
                 );
             }
         }
-        let green = SUCCESS.resolve(theme);
+        let accent = ACCENT.resolve(theme);
         let pulse = self.pulse_strength(now);
         let lift = 0.48 * pulse;
         let center = Point::new(bounds.width / 2.0, bounds.height / 2.0);
         if pulse > 0.0 {
             frame.fill(
                 &canvas::Path::circle(center, 7.0),
-                green.scale_alpha(pulse * 0.11),
+                accent.scale_alpha(pulse * 0.11),
             );
         }
         frame.fill_text(canvas::Text {
             content: SAMPLE_INTERVAL.as_secs().to_string(),
             position: center,
             color: iced::Color::from_rgb(
-                green.r + (1.0 - green.r) * lift,
-                green.g + (1.0 - green.g) * lift,
-                green.b + (1.0 - green.b) * lift,
+                accent.r + (1.0 - accent.r) * lift,
+                accent.g + (1.0 - accent.g) * lift,
+                accent.b + (1.0 - accent.b) * lift,
             ),
             size: iced::Pixels(12.0),
             line_height: line_height(),

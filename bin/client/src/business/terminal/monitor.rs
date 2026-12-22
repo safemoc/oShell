@@ -14,7 +14,8 @@ use super::{Message, collection_glow};
 use crate::{
     style::{
         ACCENT, BORDER, Icon, LARGE_PANEL, MUTED, RED, SUCCESS, TERMINAL_MONITOR_PANEL, UiColor,
-        caption, heading, icon, panel, quiet, raw_heading, raw_text, selected, surface, ui_text,
+        caption, heading, icon, panel, quiet, raw_heading, raw_text, selected, status_dot::Light,
+        surface, ui_text,
     },
     system::terminal::metrics::{Cpu, Sample, Target, collect},
 };
@@ -243,15 +244,7 @@ impl Monitor {
             .copied()
             .filter(|_| current)
             .collect::<Vec<_>>();
-        let (status, status_color) = if !self.collecting {
-            ("采集已关闭", MUTED)
-        } else if error.is_some() {
-            ("采样异常", RED)
-        } else if data.is_some() {
-            ("采样正常", SUCCESS)
-        } else {
-            ("等待采样", MUTED)
-        };
+        let light = status_light(self.collecting, error.is_some(), data.is_some());
         let header = row![
             caption("系统监控").width(Fill),
             collection_button(self.collecting, self.collection_glow),
@@ -262,16 +255,14 @@ impl Monitor {
             container(icon(Icon::Server, MUTED, 22))
                 .padding(10)
                 .style(|theme| surface(theme, TERMINAL_MONITOR_PANEL, 12)),
-            raw_heading(label.to_owned())
-                .size(18)
-                .align_x(iced::Center)
-                .wrapping(Wrapping::WordOrGlyph),
             row![
-                caption("●").size(9).style(status_color.text_style()),
-                caption(status),
+                light.breathe(8.0),
+                raw_heading(label.to_owned())
+                    .size(18)
+                    .wrapping(Wrapping::WordOrGlyph),
             ]
             .align_y(iced::Center)
-            .spacing(6),
+            .spacing(7),
         ]
         .align_x(iced::Center)
         .spacing(6)
@@ -508,6 +499,16 @@ fn rate_between(now: (u64, u64), old: (u64, u64), secs: f64) -> Option<(f64, f64
         now.0.checked_sub(old.0)? as f64 / secs,
         now.1.checked_sub(old.1)? as f64 / secs,
     ))
+}
+
+fn status_light(collecting: bool, error: bool, data: bool) -> Light {
+    if !collecting || (!error && !data) {
+        Light::Neutral
+    } else if error {
+        Light::Offline
+    } else {
+        Light::Online
+    }
 }
 
 fn cpu_breakdown(now: &Sample, prev: &Sample) -> Option<[f32; 3]> {
@@ -841,7 +842,7 @@ fn collection_button(
     } else if enabled {
         ui_text(SAMPLE_INTERVAL.as_secs().to_string())
             .size(12)
-            .style(SUCCESS.text_style())
+            .style(ACCENT.text_style())
             .into()
     } else {
         icon(Icon::Refresh, MUTED, 15).into()
@@ -875,25 +876,11 @@ fn collection_button(
 }
 
 fn collection_style(theme: &Theme, status: button::Status, enabled: bool) -> button::Style {
-    let mut style = quiet(theme, status);
     if enabled {
-        let base = TERMINAL_MONITOR_PANEL.resolve(theme);
-        let green = SUCCESS.resolve(theme);
-        let weight = if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-            0.25
-        } else {
-            0.16
-        };
-        style.background = Some(
-            iced::Color::from_rgb(
-                base.r + (green.r - base.r) * weight,
-                base.g + (green.g - base.g) * weight,
-                base.b + (green.b - base.b) * weight,
-            )
-            .into(),
-        );
+        selected(theme, status)
+    } else {
+        quiet(theme, status)
     }
-    style
 }
 
 #[cfg(test)]
@@ -1023,18 +1010,36 @@ mod tests {
     }
 
     #[test]
-    fn enabled_collection_uses_subtle_green_without_changing_button_outline() {
+    fn enabled_collection_uses_the_selected_surface() {
         for theme in [Theme::Dark, Theme::Light] {
+            for status in [
+                button::Status::Active,
+                button::Status::Hovered,
+                button::Status::Pressed,
+            ] {
+                let off = collection_style(&theme, status, false);
+                let on = collection_style(&theme, status, true);
+                assert_eq!(off.background, quiet(&theme, status).background);
+                assert_eq!(on.background, selected(&theme, status).background);
+            }
             let off = collection_style(&theme, button::Status::Active, false);
             let on = collection_style(&theme, button::Status::Active, true);
             assert_eq!(off.border, on.border);
             assert_eq!(off.shadow, on.shadow);
             let Some(iced::Background::Color(tint)) = on.background else {
-                panic!("missing enabled tint");
+                panic!("missing enabled surface");
             };
-            let base = TERMINAL_MONITOR_PANEL.resolve(&theme);
-            assert!((tint.g - tint.r) > (base.g - base.r));
+            assert!(tint.b >= tint.g);
         }
+    }
+
+    #[test]
+    fn status_light_matches_collection_and_sampling_state() {
+        assert_eq!(status_light(false, false, true), Light::Neutral);
+        assert_eq!(status_light(false, true, false), Light::Neutral);
+        assert_eq!(status_light(true, false, false), Light::Neutral);
+        assert_eq!(status_light(true, true, false), Light::Offline);
+        assert_eq!(status_light(true, false, true), Light::Online);
     }
 
     #[test]
