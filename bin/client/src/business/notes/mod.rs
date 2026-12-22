@@ -73,8 +73,9 @@ impl std::fmt::Display for HostChoice {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct Note {
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Note {
     id: usize,
     title: String,
     host: String,
@@ -110,10 +111,60 @@ impl Draft {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct Saved {
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Saved {
     notes: Vec<Note>,
     next_id: usize,
+}
+
+impl Saved {
+    pub(crate) fn empty() -> Self {
+        Self {
+            notes: Vec::new(),
+            next_id: 0,
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.notes.len() > 4096 {
+            return Err("笔记数量超过限制。".into());
+        }
+        let mut ids = std::collections::HashSet::new();
+        for note in &self.notes {
+            if note.id >= self.next_id
+                || !ids.insert(note.id)
+                || note.title.trim().is_empty()
+                || note.title.len() > 1024
+                || note.title.chars().any(char::is_control)
+                || note.host.len() > 512
+                || note.tags.len() > 4096
+                || note.body.len() > 1024 * 1024
+                || note.host_id.as_ref().is_some_and(|id| {
+                    id.is_empty() || id.len() > 64 || id.chars().any(char::is_control)
+                })
+            {
+                return Err("无效的笔记快照。".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.notes.len()
+    }
+
+    pub(crate) fn change_records(&self) -> Result<Vec<(String, String)>, String> {
+        self.notes
+            .iter()
+            .map(|note| {
+                Ok((
+                    format!("note:{}", note.id),
+                    serde_json::to_string(note).map_err(|_| "无法生成同步预览。".to_owned())?,
+                ))
+            })
+            .collect()
+    }
 }
 
 pub(crate) struct Notes {
@@ -153,6 +204,31 @@ impl Default for Notes {
 }
 
 impl Notes {
+    pub(crate) fn sync_export() -> Result<Saved, String> {
+        let store = Store::open().map_err(|_| "无法读取本机笔记库。".to_owned())?;
+        let saved = store
+            .load::<Saved>(STORAGE_KEY)
+            .map_err(|_| "无法读取本机笔记库。".to_owned())?
+            .unwrap_or_else(Saved::empty);
+        saved.validate()?;
+        Ok(saved)
+    }
+
+    pub(crate) fn sync_import(saved: Saved) -> Result<(), String> {
+        saved.validate()?;
+        let store = Store::open().map_err(|_| "无法打开本机笔记库。".to_owned())?;
+        store
+            .save(STORAGE_KEY, &saved)
+            .map_err(|_| "无法保存同步的笔记。".to_owned())
+    }
+
+    pub(crate) fn reload(&mut self) {
+        let host_options = self.host_options.clone();
+        *self = Self::new();
+        self.host_options = host_options;
+        self.reconcile();
+    }
+
     pub(crate) fn quick_open_items(&self) -> Vec<(usize, String, String)> {
         self.notes
             .iter()

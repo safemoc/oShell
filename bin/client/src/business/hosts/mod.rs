@@ -13,7 +13,7 @@ use iced::{
     time::{Duration, Instant},
     widget,
 };
-use model::{Draft, host_address, ssh_command, valid_name, valid_username};
+use model::{Draft, host_address, host_info, ssh_command, valid_name, valid_username};
 
 use super::ssh_prompt;
 use crate::config::{self, HostPreferences, HostSortKey};
@@ -1004,20 +1004,17 @@ impl Library {
             }
             Event::CopyHostAddress(id) | Event::CopyHostInfo(id) => {
                 self.dialog = None;
-                if let Some(host) = self.host(id) {
-                    let address = host_address(host, true);
-                    let content = if matches!(event, Event::CopyHostInfo(_)) {
-                        format!(
-                            "名称：{}\n连接地址：{address}\n分组：{}\n标签：{}\n备注：{}",
-                            host.name,
-                            self.inventory.path(&host.group),
-                            host.tags.join("、"),
-                            host.notes,
-                        )
-                    } else {
-                        address
-                    };
-                    return Effect::Ui(iced::clipboard::write(content));
+                if let Some(host) = self.host(id).cloned() {
+                    if matches!(event, Event::CopyHostInfo(_)) {
+                        match copy_host_info(&host, &self.inventory) {
+                            Ok(content) => return Effect::Ui(iced::clipboard::write(content)),
+                            Err(error) => {
+                                self.error = Some(error);
+                                return Effect::Ui(Task::none());
+                            }
+                        }
+                    }
+                    return Effect::Ui(iced::clipboard::write(host_address(&host, true)));
                 }
             }
             Event::OpenHostDetails(id) => {
@@ -2371,6 +2368,27 @@ fn save_keyring_secret(secret: &Secret) -> Result<String, String> {
     credentials::save(&id, secret)
         .map_err(|_| "无法保存到系统凭据库，请检查系统凭据服务。".to_owned())?;
     Ok(id)
+}
+
+fn copy_host_info(host: &Host, inventory: &Inventory) -> Result<String, String> {
+    let credential_id = host.credential_id.clone().or_else(|| {
+        host.library_credential_id.and_then(|credential_id| {
+            inventory
+                .credentials
+                .iter()
+                .find(|credential| credential.id == credential_id)
+                .and_then(|credential| credential.secret_id.clone())
+        })
+    });
+    let password = match credential_id {
+        Some(id) => Source::Saved(id)
+            .resolve()
+            .map_err(|_| "无法读取保存的主机密码。".to_owned())?
+            .map(|secret| secret.expose().to_owned())
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+    Ok(host_info(host, &password))
 }
 
 fn clean_new_keyring_secret(id: Option<&str>, mut message: String) -> String {

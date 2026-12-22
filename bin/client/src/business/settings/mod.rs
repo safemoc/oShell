@@ -170,6 +170,19 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub(crate) fn reload_from_config(&mut self) {
+        self.appearance = Preferences::default();
+        self.highlights = highlights::Editor::default();
+        self.gpu = crate::config::gpu_mode();
+        self.language = crate::config::language();
+        crate::i18n::set_language(self.language);
+        self.close_behavior = crate::config::close_behavior();
+        let shortcuts = crate::config::shortcut_bindings();
+        self.shortcuts = shortcuts.clone();
+        self.shortcut_draft = shortcuts;
+        self.imported_paste = Some(crate::config::multiline_paste());
+    }
+
     pub(crate) fn take_highlight_plan(&mut self) -> Option<super::terminal_highlights::Plan> {
         self.highlights.take_applied()
     }

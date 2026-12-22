@@ -138,6 +138,9 @@ enum Message {
 
 impl Desktop {
     fn new() -> Self {
+        if let Err(error) = crate::business::sync::recover_if_needed() {
+            eprintln!("Could not finish an interrupted sync apply: {error}");
+        }
         let settings = Settings::default();
         Self {
             #[cfg(any(windows, target_os = "macos"))]
@@ -446,16 +449,36 @@ impl Desktop {
             Message::Sql(message) => return self.sql.update(message).map(Message::Sql),
             Message::ResizeAi(width) => self.ai_work_area = width,
             Message::Settings(settings::Message::Sync(message)) => {
-                if matches!(
-                    &message,
+                let reload = match &message {
                     crate::business::sync::Message::Transferred(
                         _,
-                        Ok(crate::business::sync::Transfer::Restored(..))
-                    ) | crate::business::sync::Message::AutoSynced(_, Ok(_))
-                ) {
-                    self.hosts.reload();
+                        Ok(crate::business::sync::Transfer::Restored { .. }),
+                    ) => true,
+                    crate::business::sync::Message::AutoSynced(_, Ok(report)) => report.applied,
+                    _ => false,
+                };
+                let task = self.settings.update_sync(message).map(Message::Settings);
+                if !reload {
+                    return task;
                 }
-                return self.settings.update_sync(message).map(Message::Settings);
+                self.hosts.reload();
+                self.commands.reload();
+                self.notes.reload();
+                self.notes.set_hosts(self.hosts.note_hosts());
+                crate::config::reload();
+                self.settings.reload_from_config();
+                if let Some(policy) = self.settings.take_imported_paste() {
+                    self.terminals.apply_saved_paste_policy(policy);
+                }
+                let highlights = crate::business::terminal_highlights::Plan::compile(
+                    &crate::config::terminal_highlights(),
+                )
+                .unwrap_or_default();
+                self.terminals.apply_highlights(highlights);
+                let next = self.settings.appearance();
+                self.theme = style::theme_with_panel_opacity(next, self.settings.panel_opacity());
+                self.terminals.set_theme(next.light);
+                return Task::batch([task, self.sql.reload().map(Message::Sql)]);
             }
             Message::Settings(settings::Message::MultilinePaste(policy)) => {
                 self.terminals.set_paste_policy(policy)

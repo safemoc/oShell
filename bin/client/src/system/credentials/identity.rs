@@ -42,10 +42,6 @@ impl<'de> serde::Deserialize<'de> for PrivateKey {
     }
 }
 
-pub(crate) fn marker(id: Uuid) -> String {
-    format!("{PREFIX}{id}")
-}
-
 impl PrivateKey {
     pub(crate) fn parse(text: String) -> Result<Self, &'static str> {
         let mut text = Zeroizing::new(text);
@@ -296,6 +292,19 @@ pub(crate) fn load(marker: &str) -> io::Result<PrivateKey> {
         .take((MAX_KEY + NONCE_LEN + TAG_LEN + 1) as u64)
         .read_to_end(&mut sealed)?;
     unseal(id, sealed, &bytes)
+}
+
+/// Remove a managed private key and its wrapping key from this machine.
+pub(crate) fn remove(marker: &str) -> io::Result<()> {
+    let id = id(marker).ok_or_else(|| io::Error::other("无效的托管私钥引用。"))?;
+    match fs::remove_file(vault_path(id)?) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    match super::remove(&wrap_id(id)) {
+        Err(error) => Err(io::Error::other(error)),
+        Ok(()) => Ok(()),
+    }
 }
 
 pub(crate) fn materialize(path: &str, draft: Option<&PrivateKey>) -> io::Result<Option<TempPath>> {

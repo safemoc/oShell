@@ -169,6 +169,19 @@ impl Workspace {
         self.update(Message::Load)
     }
 
+    pub(crate) fn reload(&mut self) -> Task<Message> {
+        self.edit = None;
+        self.session = None;
+        self.result = None;
+        self.log.clear();
+        self.show_schema = false;
+        self.schema = None;
+        self.confirm_clear = false;
+        self.selected = None;
+        self.loaded = false;
+        self.update(Message::Load)
+    }
+
     pub(crate) fn dismiss(&mut self) {
         if self.busy.is_none() {
             self.edit = None;

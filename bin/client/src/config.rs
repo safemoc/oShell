@@ -4,7 +4,7 @@ use std::{
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{OnceLock, RwLock},
 };
 
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,74 @@ struct Config {
     hosts: HostPreferences,
     renderer: RendererPreferences,
     ui: UiPreferences,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct SystemSection {
+    appearance: Appearance,
+    font: Typography,
+    terminal: TerminalPreferences,
+    window: WindowPreferences,
+    renderer: RendererPreferences,
+    ui: UiPreferences,
+}
+
+impl SystemSection {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        validate_font(&self.font).map_err(|error| error.to_string())?;
+        Ok(())
+    }
+}
+
+pub(crate) fn sync_export() -> Result<SystemSection, String> {
+    let path = config_path().ok_or_else(|| "找不到配置目录".to_owned())?;
+    let config = read_or_create(&path).map_err(|error| error.to_string())?;
+    let section = SystemSection {
+        appearance: config.appearance,
+        font: config.font,
+        terminal: config.terminal,
+        window: config.window,
+        renderer: config.renderer,
+        ui: config.ui,
+    };
+    section.validate()?;
+    Ok(section)
+}
+
+pub(crate) fn sync_import(mut section: SystemSection) -> Result<(), String> {
+    section.appearance.light = section
+        .appearance
+        .tone
+        .is_light()
+        .unwrap_or(section.appearance.light);
+    section.validate()?;
+    let path = config_path().ok_or_else(|| "找不到配置目录".to_owned())?;
+    let mut current = match fs::read_to_string(&path) {
+        Ok(source) => source
+            .parse::<toml::Table>()
+            .map_err(|error| error.to_string())?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => toml::Table::new(),
+        Err(error) => return Err(error.to_string()),
+    };
+    let incoming_sections = toml::Table::try_from(&section).map_err(|error| error.to_string())?;
+    for (name, value) in incoming_sections {
+        current.insert(name, value);
+    }
+    let directory = path.parent().ok_or_else(|| "找不到配置目录".to_owned())?;
+    fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+    let mut file = NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
+    file.write_all(
+        toml::to_string_pretty(&current)
+            .map_err(|error| error.to_string())?
+            .as_bytes(),
+    )
+    .map_err(|error| error.to_string())?;
+    file.as_file()
+        .sync_all()
+        .map_err(|error| error.to_string())?;
+    file.persist(&path).map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -85,7 +153,7 @@ struct RendererPreferences {
     gpu: GpuMode,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct UiPreferences {
     language: crate::i18n::Language,
@@ -97,7 +165,7 @@ impl Default for GpuMode {
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct WindowPreferences {
     close_behavior: CloseBehavior,
@@ -170,7 +238,7 @@ pub(crate) fn save_host_preferences(preferences: HostPreferences) -> Result<(), 
     save("hosts", |values| *values = table)
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct TerminalPreferences {
     multiline_paste: MultilinePaste,
@@ -278,9 +346,18 @@ pub(crate) fn typography() -> &'static Typography {
     &startup().font
 }
 
+fn storage() -> &'static RwLock<&'static Config> {
+    static CONFIG: OnceLock<RwLock<&'static Config>> = OnceLock::new();
+    CONFIG.get_or_init(|| RwLock::new(Box::leak(Box::new(load()))))
+}
+
 fn startup() -> &'static Config {
-    static CONFIG: OnceLock<Config> = OnceLock::new();
-    CONFIG.get_or_init(load)
+    *storage().read().unwrap_or_else(|error| error.into_inner())
+}
+
+pub(crate) fn reload() {
+    let next: &'static Config = Box::leak(Box::new(load()));
+    *storage().write().unwrap_or_else(|error| error.into_inner()) = next;
 }
 
 pub(crate) fn appearance() -> Appearance {

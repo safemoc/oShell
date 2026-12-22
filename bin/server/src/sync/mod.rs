@@ -27,13 +27,12 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde::{Deserialize, Serialize};
 
 const PROXY_IP_HEADER: &str = "x-oshell-client-ip";
-const MAX_CIPHERTEXT: usize = 4 * 1024 * 1024;
-
 struct Config {
     addr: SocketAddr,
     trusted_proxy: Option<IpAddr>,
     db: PathBuf,
     auth: auth::Policy,
+    max_ciphertext: usize,
 }
 
 type Startup<T> = Result<T, &'static str>;
@@ -78,6 +77,12 @@ impl Config {
                     300,
                 )?),
             },
+            max_ciphertext: number(
+                "OSHELL_SYNC_MAX_CIPHERTEXT",
+                wire::MAX_CIPHERTEXT as u64,
+                wire::MIN_CIPHERTEXT as u64,
+                wire::MAX_CIPHERTEXT as u64,
+            )? as usize,
         })
     }
 }
@@ -103,19 +108,40 @@ struct App {
     auth: Arc<Mutex<auth::Auth>>,
     store: Arc<Mutex<store::Store>>,
     trusted_proxy: Option<IpAddr>,
+    instance: [u8; wire::INSTANCE_ID_LEN],
+    max_ciphertext: usize,
 }
 
 pub async fn run() -> Startup<()> {
     let config = Config::from_env()?;
+    let instance_text = env::var("OSHELL_SYNC_SYNC_INSTANCE_ID")
+        .map_err(|_| "Missing OSHELL_SYNC_SYNC_INSTANCE_ID")?;
+    let instance: [u8; wire::INSTANCE_ID_LEN] = B64
+        .decode(&instance_text)
+        .map_err(|_| "Invalid OSHELL_SYNC_SYNC_INSTANCE_ID")?
+        .try_into()
+        .map_err(|_| "Invalid OSHELL_SYNC_SYNC_INSTANCE_ID")?;
     let auth = auth::Auth::new(
         config.auth,
-        &env::var("OSHELL_SYNC_OPAQUE_SETUP").map_err(|_| "Missing OSHELL_SYNC_OPAQUE_SETUP")?,
-        &env::var("OSHELL_SYNC_OPAQUE_RECORD").map_err(|_| "Missing OSHELL_SYNC_OPAQUE_RECORD")?,
+        &env::var("OSHELL_SYNC_AUTH_SALT").map_err(|_| "Missing OSHELL_SYNC_AUTH_SALT")?,
+        &env::var("OSHELL_SYNC_VERIFIER").map_err(|_| "Missing OSHELL_SYNC_VERIFIER")?,
+        &instance_text,
+        &env::var("OSHELL_SYNC_KDF").map_err(|_| "Missing OSHELL_SYNC_KDF")?,
+        config.max_ciphertext,
     )?;
+    if env::var("OSHELL_SYNC_PROTOCOL_VERSION")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        != Some(wire::PROTOCOL_VERSION)
+    {
+        return Err("Unsupported or missing OSHELL_SYNC_PROTOCOL_VERSION");
+    }
     let app = App {
         auth: Arc::new(Mutex::new(auth)),
         store: Arc::new(Mutex::new(store::Store::open(&config.db)?)),
         trusted_proxy: config.trusted_proxy,
+        instance,
+        max_ciphertext: config.max_ciphertext,
     };
     let socket = tokio::net::TcpListener::bind(config.addr)
         .await
@@ -140,6 +166,7 @@ pub async fn run() -> Startup<()> {
 pub use auth::provision;
 
 fn router(app: App) -> Router {
+    let max_json = wire::max_json(app.max_ciphertext);
     Router::new()
         .route(
             &format!("/{}", wire::START),
@@ -153,13 +180,7 @@ fn router(app: App) -> Router {
             &format!("/{}", wire::SNAPSHOT),
             get(read_snapshot)
                 .put(write_snapshot)
-                .layer(DefaultBodyLimit::max(wire::MAX_JSON)),
-        )
-        .route(
-            &format!("/{}", wire::AUTO_SNAPSHOT),
-            get(read_auto_snapshot)
-                .put(write_auto_snapshot)
-                .layer(DefaultBodyLimit::max(wire::MAX_JSON)),
+                .layer(DefaultBodyLimit::max(max_json)),
         )
         .layer(axum::middleware::map_response(
             |mut response: Response| async {
@@ -232,24 +253,32 @@ struct ConflictBody {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Start {
-    request: String,
+    client_nonce: String,
 }
 
 #[derive(Serialize)]
 struct Challenge {
-    id: String,
-    response: String,
+    protocol_version: u32,
+    sync_instance_id: String,
+    auth_salt: String,
+    kdf_m_cost: u32,
+    kdf_t_cost: u32,
+    kdf_p_cost: u32,
+    max_ciphertext: usize,
+    challenge_id: String,
+    server_nonce: String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Finish {
-    id: String,
-    request: String,
+    challenge_id: String,
+    proof: String,
 }
 
 #[derive(Serialize)]
 struct Verified {
+    session_id: String,
     proof: String,
 }
 
@@ -302,7 +331,7 @@ fn verify(
     headers: &HeaderMap,
     operation: u8,
     body: &[u8],
-) -> Result<(auth::RequestProof, zeroize::Zeroizing<[u8; 64]>), ApiError> {
+) -> Result<(auth::RequestProof, zeroize::Zeroizing<[u8; 32]>), ApiError> {
     let ip = origin(app, peer, headers)?;
     let field = |name| {
         let mut values = headers.get_all(name).iter();
@@ -338,11 +367,11 @@ fn verify(
 
 async fn signed(
     proof: auth::RequestProof,
-    key: zeroize::Zeroizing<[u8; 64]>,
+    key: zeroize::Zeroizing<[u8; 32]>,
     response: Response,
 ) -> Result<Response, ApiError> {
     let (mut parts, body) = response.into_parts();
-    let bytes = to_bytes(body, wire::MAX_JSON)
+    let bytes = to_bytes(body, wire::max_json(wire::MAX_CIPHERTEXT))
         .await
         .map_err(|_| ApiError::Internal)?;
     let tag = wire::mac(
@@ -364,6 +393,7 @@ async fn signed(
 
 #[derive(Serialize)]
 struct Snapshot {
+    sync_instance_id: String,
     revision: u64,
     ciphertext: Option<String>,
 }
@@ -371,7 +401,8 @@ struct Snapshot {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Upload {
-    revision: u64,
+    sync_instance_id: String,
+    base_revision: u64,
     ciphertext: String,
 }
 
@@ -385,30 +416,16 @@ async fn read_snapshot(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    read_slot(app, peer, request, store::Slot::Full).await
-}
-
-async fn read_auto_snapshot(
-    State(app): State<App>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    request: Request,
-) -> Result<Response, ApiError> {
-    read_slot(app, peer, request, store::Slot::Auto).await
-}
-
-async fn read_slot(
-    app: App,
-    peer: SocketAddr,
-    request: Request,
-    slot: store::Slot,
-) -> Result<Response, ApiError> {
     let (headers, body) = raw(&app, request).await?;
     if !body.is_empty() {
         return Err(ApiError::BadRequest);
     }
     let (proof, key) = verify(&app, peer, &headers, wire::READ, &body)?;
     let result = tokio::task::spawn_blocking(move || {
-        app.store.lock().map_err(|_| ApiError::Internal)?.read(slot)
+        app.store
+            .lock()
+            .map_err(|_| ApiError::Internal)?
+            .read(app.instance, app.max_ciphertext)
     })
     .await
     .map_err(|_| ApiError::Internal)
@@ -434,32 +451,18 @@ async fn write_snapshot(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    write_slot(app, peer, request, store::Slot::Full).await
-}
-
-async fn write_auto_snapshot(
-    State(app): State<App>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    request: Request,
-) -> Result<Response, ApiError> {
-    write_slot(app, peer, request, store::Slot::Auto).await
-}
-
-async fn write_slot(
-    app: App,
-    peer: SocketAddr,
-    request: Request,
-    slot: store::Slot,
-) -> Result<Response, ApiError> {
     let (headers, body) = raw(&app, request).await?;
     let (proof, key) = verify(&app, peer, &headers, wire::WRITE, &body)?;
-    let result = store_snapshot(app, &body, slot).await;
+    let result = store_snapshot(app, &body).await;
     signed(proof, key, result.into_response()).await
 }
 
-async fn store_snapshot(app: App, body: &[u8], slot: store::Slot) -> Api<Revision> {
+async fn store_snapshot(app: App, body: &[u8]) -> Api<Revision> {
     let upload: Upload = serde_json::from_slice(body).map_err(|_| ApiError::BadRequest)?;
-    if upload.ciphertext.len() > MAX_CIPHERTEXT.div_ceil(3) * 4 {
+    if upload.sync_instance_id != B64.encode(app.instance) {
+        return Err(ApiError::BadRequest);
+    }
+    if upload.ciphertext.len() > wire::max_json(app.max_ciphertext) {
         return Err(ApiError::TooLarge);
     }
     let bytes = B64
@@ -468,14 +471,15 @@ async fn store_snapshot(app: App, body: &[u8], slot: store::Slot) -> Api<Revisio
     if bytes.is_empty() {
         return Err(ApiError::BadRequest);
     }
-    if bytes.len() > MAX_CIPHERTEXT {
+    if bytes.len() > app.max_ciphertext {
         return Err(ApiError::TooLarge);
     }
     tokio::task::spawn_blocking(move || {
-        app.store
-            .lock()
-            .map_err(|_| ApiError::Internal)?
-            .write(slot, upload.revision, bytes)
+        app.store.lock().map_err(|_| ApiError::Internal)?.write(
+            app.instance,
+            upload.base_revision,
+            bytes,
+        )
     })
     .await
     .map_err(|_| ApiError::Internal)?
