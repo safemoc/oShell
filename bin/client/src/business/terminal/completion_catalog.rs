@@ -6,6 +6,8 @@ use std::{
 
 const LIMIT: usize = 8;
 const RECENT_LIMIT: usize = 24;
+const HISTORY_LIMIT: usize = 64;
+const HISTORY_MAX_LEN: usize = 256;
 // Curated from https://docs.docker.com/reference/cli/docker/
 const DOCKER: &[(&str, &str)] = &[
     ("image", "管理镜像"),
@@ -103,10 +105,21 @@ pub(super) struct Suggestion {
 pub(super) struct Catalog {
     pub(super) executables: BTreeSet<String>,
     recent: VecDeque<String>,
+    // Full command lines typed in this process, kept in memory only.
+    history: VecDeque<String>,
 }
 
 impl Catalog {
     pub(super) fn record(&mut self, line: &str) {
+        if !line.is_empty()
+            && line.len() <= HISTORY_MAX_LEN
+            && line == line.trim()
+            && line.bytes().all(|b| (b' '..=b'~').contains(&b))
+        {
+            self.history.retain(|item| item != line);
+            self.history.push_front(line.to_owned());
+            self.history.truncate(HISTORY_LIMIT);
+        }
         // Retain only recognized command names/subcommands, never arguments.
         let mut words = line.split_ascii_whitespace();
         let Some(first) = words.next().filter(|name| valid_name(name)) else {
@@ -175,8 +188,8 @@ impl Catalog {
                 result.push(Suggestion { command, hint });
             }
         };
-        // Reserve up to three leading slots for matching recent commands, without skipping
-        // levels in the Docker/APT command tree. Only the sanitized in-memory paths are used.
+        // Reserve up to three leading slots for matching recent command paths, without
+        // skipping levels in the Docker/APT command tree. Only sanitized paths are used.
         if local {
             for entry in self
                 .recent
@@ -238,6 +251,16 @@ impl Catalog {
                     break;
                 }
             }
+        }
+        // Suggest full command lines typed earlier in this process, for both local
+        // and SSH terminals. History never leaves the process.
+        for entry in self
+            .history
+            .iter()
+            .filter(|entry| entry.starts_with(input) && entry.len() > input.len())
+            .take(3)
+        {
+            push(entry.clone(), "历史命令".into());
         }
         for (name, command) in library.completions(input) {
             push(command.into(), format!("命令库 · {name}"));
@@ -386,18 +409,35 @@ mod tests {
     }
 
     #[test]
-    fn remote_completion_only_uses_command_library() {
+    fn remote_completion_includes_typed_history_and_library() {
         let mut catalog = Catalog::default();
         catalog.executables.insert("curl".into());
         catalog.record("curl --header Authorization:private http://example.test");
         let library = Commands::default();
-        for input in ["c", "do"] {
-            assert!(
-                catalog
-                    .list(input, &library, false)
-                    .iter()
-                    .all(|item| item.hint.starts_with("命令库"))
-            );
-        }
+        let list = catalog.list("cu", &library, false);
+        assert_eq!(
+            list[0].command,
+            "curl --header Authorization:private http://example.test"
+        );
+        assert_eq!(list[0].hint, "历史命令");
+        assert!(
+            catalog
+                .list("c", &library, false)
+                .iter()
+                .all(|item| item.hint == "历史命令" || item.hint.starts_with("命令库"))
+        );
+    }
+
+    #[test]
+    fn history_suggests_full_commands_in_latest_order() {
+        let mut catalog = Catalog::default();
+        catalog.record("ip addr show");
+        catalog.record("ip route");
+        let library = Commands::default();
+        let list = catalog.list("ip", &library, false);
+        assert_eq!(list[0].command, "ip route");
+        assert_eq!(list[0].hint, "历史命令");
+        assert_eq!(list[1].command, "ip addr show");
+        assert_eq!(list[1].hint, "历史命令");
     }
 }

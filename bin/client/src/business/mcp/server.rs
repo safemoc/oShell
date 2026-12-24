@@ -11,6 +11,7 @@ use std::{
     collections::{BTreeSet, VecDeque},
     io,
     net::{Ipv4Addr, TcpListener},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -28,6 +29,9 @@ pub(super) enum Permission {
     Commands,
     Connect,
     Diagnostics,
+    AutoConnect,
+    Execute,
+    Upload,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -36,6 +40,9 @@ pub(super) struct Permissions {
     commands: bool,
     connect: bool,
     diagnostics: bool,
+    auto_connect: bool,
+    execute: bool,
+    upload: bool,
 }
 
 impl Permissions {
@@ -45,6 +52,9 @@ impl Permissions {
             Permission::Commands => self.commands,
             Permission::Connect => self.connect,
             Permission::Diagnostics => self.diagnostics,
+            Permission::AutoConnect => self.auto_connect,
+            Permission::Execute => self.execute,
+            Permission::Upload => self.upload,
         }
     }
 
@@ -54,6 +64,9 @@ impl Permissions {
             Permission::Commands => self.commands = enabled,
             Permission::Connect => self.connect = enabled,
             Permission::Diagnostics => self.diagnostics = enabled,
+            Permission::AutoConnect => self.auto_connect = enabled,
+            Permission::Execute => self.execute = enabled,
+            Permission::Upload => self.upload = enabled,
         }
     }
 }
@@ -62,6 +75,10 @@ impl Permissions {
 pub(crate) struct Host {
     pub(crate) id: i64,
     pub(crate) name: String,
+    #[serde(skip)]
+    pub(crate) review: Option<String>,
+    #[serde(skip)]
+    pub(crate) connected: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -85,17 +102,42 @@ impl Diagnostic {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) enum Operation {
     Connect,
+    AutoConnect,
     Diagnostic(Diagnostic),
+    Execute(String),
+    Upload {
+        source: PathBuf,
+        destination: String,
+    },
 }
 
 impl Operation {
-    fn permission(self) -> Permission {
+    fn permission(&self) -> Permission {
         match self {
             Self::Connect => Permission::Connect,
+            Self::AutoConnect => Permission::AutoConnect,
             Self::Diagnostic(_) => Permission::Diagnostics,
+            Self::Execute(_) => Permission::Execute,
+            Self::Upload { .. } => Permission::Upload,
+        }
+    }
+
+    fn automatic(&self) -> bool {
+        matches!(
+            self,
+            Self::AutoConnect | Self::Execute(_) | Self::Upload { .. }
+        )
+    }
+
+    pub(super) fn label(&self) -> &'static str {
+        match self {
+            Self::Connect | Self::AutoConnect => "连接",
+            Self::Diagnostic(_) => "诊断",
+            Self::Execute(_) => "远程命令",
+            Self::Upload { .. } => "上传文件",
         }
     }
 }
@@ -128,13 +170,31 @@ pub(super) struct Policy {
     pub(super) allowed: BTreeSet<i64>,
     pub(super) snapshot: Snapshot,
     jobs: VecDeque<Job>,
+    pub(super) upload_dirs: BTreeSet<PathBuf>,
 }
 
 impl Policy {
-    fn allowed(&self, host: i64, operation: Operation) -> bool {
+    fn allowed(&self, host: i64, operation: &Operation) -> bool {
         self.permissions.allows(operation.permission())
             && self.allowed.contains(&host)
-            && self.snapshot.hosts.iter().any(|entry| entry.id == host)
+            && self
+                .snapshot
+                .hosts
+                .iter()
+                .any(|entry| entry.id == host && entry.review.is_some())
+            && match operation {
+                Operation::Upload { source, .. } => {
+                    self.upload_dirs.iter().any(|dir| source.starts_with(dir))
+                }
+                _ => true,
+            }
+    }
+
+    fn same_host(&self, host: &Host) -> bool {
+        self.snapshot
+            .hosts
+            .iter()
+            .any(|entry| entry.id == host.id && entry.review == host.review)
     }
 
     pub(super) fn prune(&mut self) {
@@ -147,7 +207,8 @@ impl Policy {
                         .snapshot
                         .hosts
                         .iter()
-                        .any(|host| host.id == job.host.id))
+                        .any(|host| host.id == job.host.id && host.review == job.host.review)
+                    || matches!(&job.operation, Operation::Upload { source, .. } if !self.upload_dirs.iter().any(|dir| source.starts_with(dir))))
             {
                 job.result = JobResult::Done {
                     status: "denied",
@@ -163,31 +224,62 @@ impl Policy {
                 };
             }
         }
-        self.jobs
-            .retain(|job| now.duration_since(job.created) < Duration::from_secs(600));
+        self.jobs.retain(|job| {
+            matches!(job.result, JobResult::Running)
+                || now.duration_since(job.created) < Duration::from_secs(600)
+        });
     }
 
     pub(super) fn dashboard(&self) -> Vec<Job> {
         self.jobs
             .iter()
-            .filter(|job| matches!(job.result, JobResult::Pending))
+            .filter(|job| matches!(job.result, JobResult::Pending) && !job.operation.automatic())
             .cloned()
             .collect()
     }
 
     pub(super) fn begin(&mut self, id: Uuid) -> Option<Job> {
         self.prune();
-        let pos = self
+        self.begin_kind(id, false)
+    }
+
+    pub(super) fn claim_automatic(&mut self) -> Option<Job> {
+        self.prune();
+        if self
             .jobs
             .iter()
-            .position(|j| j.id == id && matches!(j.result, JobResult::Pending))?;
+            .any(|job| job.operation.automatic() && matches!(job.result, JobResult::Running))
+        {
+            return None;
+        }
+        let id = self
+            .jobs
+            .iter()
+            .find(|job| job.operation.automatic() && matches!(job.result, JobResult::Pending))?
+            .id;
+        self.begin_kind(id, true)
+    }
+
+    fn begin_kind(&mut self, id: Uuid, automatic: bool) -> Option<Job> {
+        let pos = self.jobs.iter().position(|j| {
+            j.id == id
+                && j.operation.automatic() == automatic
+                && matches!(j.result, JobResult::Pending)
+        })?;
         let job = &self.jobs[pos];
-        if !self.allowed(job.host.id, job.operation) {
+        if !self.allowed(job.host.id, &job.operation) || !self.same_host(&job.host) {
             self.finish(id, "denied", "权限已关闭或主机不再可用".into());
             return None;
         }
         let job = &mut self.jobs[pos];
         job.result = JobResult::Running;
+        use crate::system::logging::{self, Event};
+        match job.operation {
+            Operation::AutoConnect => logging::record_mcp(Event::McpAutoConnect, id),
+            Operation::Execute(_) => logging::record_mcp(Event::McpRemoteCommand, id),
+            Operation::Upload { .. } => logging::record_mcp(Event::McpUpload, id),
+            _ => {}
+        }
         Some(job.clone())
     }
 
@@ -203,13 +295,23 @@ impl Policy {
 
     pub(super) fn finish(&mut self, id: Uuid, status: &'static str, text: String) {
         if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+            if job.operation.automatic() {
+                use crate::system::logging::{self, Event};
+                let event = match status {
+                    "completed" | "connection_opening" => Event::McpCompleted,
+                    "denied" | "expired" => Event::McpDenied,
+                    _ => Event::McpFailed,
+                };
+                logging::record_mcp(event, id);
+            }
+            job.created = Instant::now();
             job.result = JobResult::Done { status, text };
         }
     }
 
     fn schedule(&mut self, host: i64, operation: Operation) -> Result<Value, &'static str> {
         self.prune();
-        if !self.allowed(host, operation) {
+        if !self.allowed(host, &operation) {
             return Err("未授权此操作或主机");
         }
         if self.jobs.len() >= MAX_JOBS {
@@ -231,6 +333,7 @@ impl Policy {
             .cloned()
             .ok_or("主机不存在")?;
         let id = Uuid::new_v4();
+        let automatic = operation.automatic();
         self.jobs.push_back(Job {
             id,
             host,
@@ -239,8 +342,25 @@ impl Policy {
             result: JobResult::Pending,
         });
         Ok(
-            json!({"request_id": id.to_string(), "status": "waiting_for_user", "message": "请在 oShell 确认"}),
+            json!({"request_id": id.to_string(), "status": if automatic { "queued" } else { "waiting_for_user" }, "message": if automatic { "已进入授权操作队列" } else { "请在 oShell 确认" }}),
         )
+    }
+
+    pub(super) fn history(&self) -> Vec<(Uuid, String, &'static str, &'static str)> {
+        self.jobs
+            .iter()
+            .rev()
+            .take(20)
+            .map(|job| {
+                let status = match &job.result {
+                    JobResult::Pending if job.operation.automatic() => "排队中",
+                    JobResult::Pending => "待确认",
+                    JobResult::Running => "运行中",
+                    JobResult::Done { status, .. } => status,
+                };
+                (job.id, job.host.name.clone(), job.operation.label(), status)
+            })
+            .collect()
     }
 
     fn result(&mut self, id: Uuid) -> Result<Value, &'static str> {
@@ -250,11 +370,13 @@ impl Policy {
             .iter()
             .find(|j| j.id == id)
             .ok_or("请求不存在或已过期")?;
-        if !self.allowed(job.host.id, job.operation) {
+        if !self.allowed(job.host.id, &job.operation) || !self.same_host(&job.host) {
             return Err("权限已关闭");
         }
         Ok(match &job.result {
-            JobResult::Pending => json!({"status":"waiting_for_user"}),
+            JobResult::Pending => {
+                json!({"status":if job.operation.automatic() {"queued"} else {"waiting_for_user"}})
+            }
             JobResult::Running => json!({"status":"running"}),
             JobResult::Done { status, text } => json!({"status":status,"message":text}),
         })
@@ -387,7 +509,7 @@ fn dispatch(policy: &mut Policy, req: &Value) -> Value {
             if policy.permissions.allows(Permission::Hosts) {
                 list.push(tool(
                     "list_hosts",
-                    "列出主机 ID 和显示名称。不返回地址、账号或凭证。",
+                    "只列出用户已勾选授权的主机 ID 和显示名称。不返回地址、账号或凭证。",
                     json!({}),
                     &[],
                     true,
@@ -402,10 +524,12 @@ fn dispatch(policy: &mut Policy, req: &Value) -> Value {
                     true,
                 ));
             }
-            if policy.permissions.allows(Permission::Connect) {
+            if policy.permissions.allows(Permission::Connect)
+                || policy.permissions.allows(Permission::AutoConnect)
+            {
                 list.push(tool(
                     "request_connection",
-                    "申请连接指定授权主机；必须由用户在 oShell 确认。",
+                    "申请连接已授权主机；自动连接开关开启时无需逐次审批，SSH 的身份验证照常。",
                     json!({"host_id":{"type":"integer"}}),
                     &["host_id"],
                     false,
@@ -420,9 +544,23 @@ fn dispatch(policy: &mut Policy, req: &Value) -> Value {
                     true,
                 ));
             }
+            if policy.permissions.allows(Permission::Execute) {
+                list.push(tool("request_remote_command", "在已认证、已授权的 SSH 主机执行指定远程命令。需单独开启自动远程命令权限，无逐条确认；不接受本地 Shell，不接受交互输入。", json!({"host_id":{"type":"integer"},"command":{"type":"string","maxLength":4096}}), &["host_id","command"], false));
+            }
+            if policy.permissions.allows(Permission::Upload) {
+                list.push(tool("request_file_upload", "通过已认证 SSH 通道上传单个普通文件；本机源必须位于用户授权目录，远端目标使用绝对路径且不得存在，不覆盖。", json!({"host_id":{"type":"integer"},"source":{"type":"string"},"destination":{"type":"string"}}), &["host_id","source","destination"], false));
+            }
             if policy.permissions.allows(Permission::Connect)
                 || policy.permissions.allows(Permission::Diagnostics)
+                || policy.permissions.allows(Permission::AutoConnect)
+                || policy.permissions.allows(Permission::Execute)
+                || policy.permissions.allows(Permission::Upload)
             {
+                list.push(tool(
+                    "get_connection_state",
+                    "检查指定已授权主机是否有已认证的共享 SSH 通道，返回布尔值，不返回地址、账号和凭证。",
+                    json!({"host_id":{"type":"integer"}}), &["host_id"], true,
+                ));
                 list.push(tool(
                     "get_request",
                     "查询本服务启动期间提交的请求及输出。",
@@ -465,7 +603,14 @@ fn call(policy: &mut Policy, name: &str, args: &Value) -> Result<Value, &'static
             if policy.permissions.allows(Permission::Hosts)
                 && (args.is_null() || valid_args(&[])) =>
         {
-            Ok(json!(policy.snapshot.hosts))
+            Ok(json!(
+                policy
+                    .snapshot
+                    .hosts
+                    .iter()
+                    .filter(|host| policy.allowed.contains(&host.id) && host.review.is_some())
+                    .collect::<Vec<_>>()
+            ))
         }
         "list_command_templates"
             if policy.permissions.allows(Permission::Commands)
@@ -475,7 +620,11 @@ fn call(policy: &mut Policy, name: &str, args: &Value) -> Result<Value, &'static
         }
         "request_connection" if valid_args(&["host_id"]) => policy.schedule(
             args["host_id"].as_i64().ok_or("无效主机 ID")?,
-            Operation::Connect,
+            if policy.permissions.allows(Permission::AutoConnect) {
+                Operation::AutoConnect
+            } else {
+                Operation::Connect
+            },
         ),
         "request_diagnostic" if valid_args(&["host_id", "check"]) => {
             let probe = match args["check"].as_str() {
@@ -488,6 +637,75 @@ fn call(policy: &mut Policy, name: &str, args: &Value) -> Result<Value, &'static
                 Operation::Diagnostic(probe),
             )
         }
+        "request_remote_command" if valid_args(&["host_id", "command"]) => {
+            let command = args["command"]
+                .as_str()
+                .filter(|s| valid_command(s))
+                .ok_or("命令为空、过长或包含控制字符")?;
+            policy.schedule(
+                args["host_id"].as_i64().ok_or("无效主机 ID")?,
+                Operation::Execute(command.to_owned()),
+            )
+        }
+        "request_file_upload" if valid_args(&["host_id", "source", "destination"]) => {
+            let host = args["host_id"].as_i64().ok_or("无效主机 ID")?;
+            if !policy.permissions.allows(Permission::Upload)
+                || !policy.allowed.contains(&host)
+                || !policy
+                    .snapshot
+                    .hosts
+                    .iter()
+                    .any(|h| h.id == host && h.review.is_some())
+            {
+                return Err("未授权此操作或主机");
+            }
+            let raw = args["source"].as_str().ok_or("无效源文件路径")?;
+            if !policy
+                .upload_dirs
+                .iter()
+                .any(|dir| Path::new(raw).starts_with(dir))
+            {
+                return Err("源文件不在已授权上传目录中");
+            }
+            let source = source_path(raw)?;
+            if !policy.upload_dirs.iter().any(|dir| source.starts_with(dir)) {
+                return Err("源文件不在已授权上传目录中");
+            }
+            let destination = args["destination"]
+                .as_str()
+                .filter(|s| valid_destination(s))
+                .ok_or("远端目标必须是不含 . 或 .. 的绝对文件路径")?;
+            policy.schedule(
+                host,
+                Operation::Upload {
+                    source,
+                    destination: destination.to_owned(),
+                },
+            )
+        }
+        "get_connection_state" if valid_args(&["host_id"]) => {
+            let host = args["host_id"].as_i64().ok_or("无效主机 ID")?;
+            if !policy.allowed.contains(&host)
+                || ![
+                    Permission::AutoConnect,
+                    Permission::Connect,
+                    Permission::Execute,
+                    Permission::Upload,
+                    Permission::Diagnostics,
+                ]
+                .iter()
+                .any(|p| policy.permissions.allows(*p))
+            {
+                return Err("未授权此操作或主机");
+            }
+            let entry = policy
+                .snapshot
+                .hosts
+                .iter()
+                .find(|h| h.id == host && h.review.is_some())
+                .ok_or("主机不存在或配置不可用")?;
+            Ok(json!({"connected": entry.connected}))
+        }
         "get_request" if valid_args(&["request_id"]) => policy.result(
             args["request_id"]
                 .as_str()
@@ -496,6 +714,103 @@ fn call(policy: &mut Policy, name: &str, args: &Value) -> Result<Value, &'static
         ),
         _ => Err("未授权的工具，或参数不匹配"),
     }
+}
+
+pub(super) fn visible_text(s: &str) -> bool {
+    !s.chars().any(|c| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+}
+fn valid_command(s: &str) -> bool {
+    !s.trim().is_empty() && s.len() <= 4096 && visible_text(s)
+}
+
+fn valid_destination(s: &str) -> bool {
+    s.starts_with('/')
+        && s.len() <= 4096
+        && visible_text(s)
+        && !s.contains('\\')
+        && s[1..]
+            .split('/')
+            .all(|part| !part.is_empty() && !matches!(part, "." | ".."))
+}
+
+fn protected_path(path: &Path) -> bool {
+    path.components().any(|part| {
+        let value = part.as_os_str().to_string_lossy().to_ascii_lowercase();
+        matches!(
+            value.as_str(),
+            ".ssh"
+                | ".gnupg"
+                | ".aws"
+                | ".kube"
+                | "keychains"
+                | "oshell"
+                | "oshell-dev"
+                | ".oshell"
+        )
+    }) || {
+        let config = crate::config::config_path();
+        config
+            .as_deref()
+            .and_then(Path::parent)
+            .is_some_and(|dir| path.starts_with(dir))
+    } || {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        name == ".env"
+            || name.starts_with(".env.")
+            || name.starts_with("id_rsa")
+            || name.starts_with("id_ed25519")
+            || name.starts_with("id_ecdsa")
+            || name.starts_with("id_dsa")
+            || [".pem", ".key", ".pfx", ".p12"]
+                .iter()
+                .any(|suffix| name.ends_with(suffix))
+    }
+}
+
+pub(super) fn authorize_dir(raw: &str) -> Result<PathBuf, &'static str> {
+    let path = Path::new(raw);
+    if !path.is_absolute() || !visible_text(raw) || raw.len() > 4096 {
+        return Err("请输入有效的绝对目录路径");
+    }
+    let path = path.canonicalize().map_err(|_| "无法读取此目录")?;
+    if !path.is_dir()
+        || path.parent().is_none()
+        || std::env::home_dir()
+            .and_then(|p| p.canonicalize().ok())
+            .as_ref()
+            == Some(&path)
+        || protected_path(&path)
+    {
+        return Err("禁止授权根目录、整个用户目录或凭证目录");
+    }
+    Ok(path)
+}
+
+pub(super) fn source_path(raw: &str) -> Result<PathBuf, &'static str> {
+    let path = Path::new(raw);
+    if !path.is_absolute()
+        || !visible_text(raw)
+        || raw.len() > 4096
+        || path
+            .components()
+            .any(|p| matches!(p, std::path::Component::ParentDir))
+    {
+        return Err("源文件必须是有效绝对路径");
+    }
+    // Disallow links and non-regular files. Revalidate the canonical source
+    // again when dispatching it, since the filesystem may change after queueing.
+    if protected_path(path) || !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        return Err("仅允许上传非凭证普通文件");
+    }
+    let path = path.canonicalize().map_err(|_| "无法读取源文件")?;
+    if protected_path(&path) || !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+        return Err("仅允许上传非凭证普通文件");
+    }
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -507,6 +822,8 @@ mod tests {
         policy.snapshot.hosts.push(Host {
             id: 17,
             name: "测试主机".into(),
+            review: Some("fixture route".into()),
+            connected: false,
         });
         policy
     }
@@ -520,13 +837,17 @@ mod tests {
         policy.permissions.set(Permission::Hosts, true);
         assert_eq!(
             call(&mut policy, "list_hosts", &json!({})).unwrap(),
-            json!([{"id":17,"name":"测试主机"}])
+            json!([])
         );
         let args = json!({"host_id":17});
         assert!(call(&mut policy, "request_connection", &args).is_err());
         policy.permissions.set(Permission::Connect, true);
         assert!(call(&mut policy, "request_connection", &args).is_err());
         policy.allowed.insert(17);
+        assert_eq!(
+            call(&mut policy, "list_hosts", &json!({})).unwrap(),
+            json!([{"id":17,"name":"测试主机"}])
+        );
         let result = call(&mut policy, "request_connection", &args).unwrap();
         let job = Uuid::parse_str(result["request_id"].as_str().unwrap()).unwrap();
         assert_eq!(result["status"], "waiting_for_user");
@@ -572,6 +893,185 @@ mod tests {
         assert!(policy.begin(id).is_none());
         policy.finish(id, "completed", "disk fixture".into());
         assert_eq!(policy.result(id).unwrap()["message"], "disk fixture");
+    }
+
+    #[test]
+    fn automatic_permissions_are_opt_in_scoped_serial_and_not_human_approval() {
+        let mut policy = fixture();
+        let args = json!({"host_id":17,"command":"docker compose up -d && docker ps"});
+        let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+        assert!(
+            !dispatch(&mut policy, &list)
+                .to_string()
+                .contains("request_remote_command")
+        );
+        assert!(call(&mut policy, "request_remote_command", &args).is_err());
+        policy.permissions.set(Permission::Execute, true);
+        assert!(call(&mut policy, "request_remote_command", &args).is_err());
+        policy.allowed.insert(17);
+        assert!(
+            call(
+                &mut policy,
+                "request_remote_command",
+                &json!({"host_id":18,"command":"echo ignored"})
+            )
+            .is_err()
+        );
+        assert!(
+            call(
+                &mut policy,
+                "request_remote_command",
+                &json!({"host_id":17,"command":"echo bad\nrm -rf ignored"})
+            )
+            .is_err()
+        );
+        assert!(
+            call(
+                &mut policy,
+                "request_remote_command",
+                &json!({"host_id":17,"command":"echo ignored","local":true})
+            )
+            .is_err()
+        );
+        let first = call(&mut policy, "request_remote_command", &args).unwrap();
+        let id = Uuid::parse_str(first["request_id"].as_str().unwrap()).unwrap();
+        assert_eq!(first["status"], "queued");
+        assert!(policy.dashboard().is_empty());
+        assert!(policy.begin(id).is_none());
+        let second = call(&mut policy, "request_remote_command", &args).unwrap();
+        let id2 = Uuid::parse_str(second["request_id"].as_str().unwrap()).unwrap();
+        assert_eq!(policy.claim_automatic().unwrap().id, id);
+        assert!(policy.claim_automatic().is_none());
+        assert_eq!(policy.result(id).unwrap()["status"], "running");
+        policy.finish(id, "completed", "simulated exit 0".into());
+        assert_eq!(policy.result(id).unwrap()["message"], "simulated exit 0");
+        policy.permissions.set(Permission::Execute, false);
+        assert!(policy.claim_automatic().is_none());
+        assert!(policy.result(id2).is_err());
+        policy.permissions.set(Permission::Execute, true);
+        assert_eq!(policy.result(id2).unwrap()["status"], "denied");
+    }
+
+    #[test]
+    fn connection_is_manual_unless_auto_connect_is_explicit_and_routes_are_bound() {
+        let mut policy = fixture();
+        policy.permissions.set(Permission::Connect, true);
+        policy.allowed.insert(17);
+        let args = json!({"host_id":17});
+        let manual = call(&mut policy, "request_connection", &args).unwrap();
+        assert_eq!(manual["status"], "waiting_for_user");
+        assert!(policy.claim_automatic().is_none());
+        policy.permissions.set(Permission::AutoConnect, true);
+        let automatic = call(&mut policy, "request_connection", &args).unwrap();
+        assert_eq!(automatic["status"], "queued");
+        let id = Uuid::parse_str(automatic["request_id"].as_str().unwrap()).unwrap();
+        policy.snapshot.hosts[0].review = Some("changed endpoint".into());
+        assert!(policy.claim_automatic().is_none());
+        assert!(policy.result(id).is_err());
+        assert!(policy.dashboard().is_empty());
+        assert_eq!(
+            call(&mut policy, "get_connection_state", &args).unwrap()["connected"],
+            false
+        );
+        policy.snapshot.hosts[0].connected = true;
+        assert_eq!(
+            call(&mut policy, "get_connection_state", &args).unwrap()["connected"],
+            true
+        );
+    }
+
+    #[test]
+    fn upload_scope_rejects_outside_paths_credentials_and_overwrite_style_destinations() {
+        let mut policy = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let inside = dir.path().join("allowed");
+        std::fs::create_dir(&inside).unwrap();
+        let source = inside.join("image.tar");
+        std::fs::write(&source, b"fixture").unwrap();
+        let outside = dir.path().join("outside.tar");
+        std::fs::write(&outside, b"fixture").unwrap();
+        let secret = inside.join("identity.pem");
+        std::fs::write(&secret, b"fixture").unwrap();
+        let args = |source: &Path, destination: &str| json!({"host_id":17,"source":source,"destination":destination});
+        policy.allowed.insert(17);
+        assert!(
+            call(
+                &mut policy,
+                "request_file_upload",
+                &args(&source, "/tmp/image.tar")
+            )
+            .is_err()
+        );
+        policy.permissions.set(Permission::Upload, true);
+        assert!(
+            call(
+                &mut policy,
+                "request_file_upload",
+                &args(&source, "/tmp/image.tar")
+            )
+            .is_err()
+        );
+        policy
+            .upload_dirs
+            .insert(authorize_dir(inside.to_str().unwrap()).unwrap());
+        assert!(
+            call(
+                &mut policy,
+                "request_file_upload",
+                &args(&outside, "/tmp/image.tar")
+            )
+            .is_err()
+        );
+        assert!(
+            call(
+                &mut policy,
+                "request_file_upload",
+                &args(&secret, "/tmp/image.tar")
+            )
+            .is_err()
+        );
+        assert!(
+            call(
+                &mut policy,
+                "request_file_upload",
+                &args(&source, "../image.tar")
+            )
+            .is_err()
+        );
+        assert!(
+            call(
+                &mut policy,
+                "request_file_upload",
+                &args(&source, "/tmp/../image.tar")
+            )
+            .is_err()
+        );
+        assert!(call(&mut policy, "request_file_upload", &json!({"host_id":17,"source":source,"destination":"/tmp/image.tar","overwrite":true})).is_err());
+        #[cfg(unix)]
+        {
+            let link = inside.join("link.tar");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(
+                call(
+                    &mut policy,
+                    "request_file_upload",
+                    &args(&link, "/tmp/image.tar")
+                )
+                .is_err()
+            );
+        }
+        let queued = call(
+            &mut policy,
+            "request_file_upload",
+            &args(&source, "/tmp/image.tar"),
+        )
+        .unwrap();
+        assert_eq!(queued["status"], "queued");
+        let id = Uuid::parse_str(queued["request_id"].as_str().unwrap()).unwrap();
+        policy.upload_dirs.clear();
+        assert!(policy.claim_automatic().is_none());
+        policy.upload_dirs.insert(inside);
+        assert_eq!(policy.result(id).unwrap()["status"], "denied");
     }
 
     #[test]

@@ -81,10 +81,7 @@ impl Target {
                 let windows = self.powershell(
                     "Get-CimInstance Win32_OperatingSystem | Format-List SystemDrive",
                 )?;
-                windows
-                    .lines()
-                    .any(|l| l.trim() == "18")
-                    .then_some(Os::Windows)
+                windows_system_drive(&windows).then_some(Os::Windows)
             }
         }
     }
@@ -96,6 +93,15 @@ impl Target {
             false,
         )
     }
+}
+
+fn windows_system_drive(output: &str) -> bool {
+    properties(output).iter().any(|p| {
+        p.get("SystemDrive").is_some_and(|drive| {
+            let bytes = drive.as_bytes();
+            bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+        })
+    })
 }
 
 pub(super) fn approved_diagnostic(
@@ -154,7 +160,7 @@ fn gather<const N: usize>(jobs: [impl FnOnce() -> Option<String> + Send; N]) -> 
 
 fn linux(target: &Target) -> Sample {
     #[allow(clippy::type_complexity)]
-    let commands: [(&str, &[&str]); 5] = [
+    let commands: [(&str, &[&str]); 6] = [
         (
             "cat",
             &[
@@ -174,35 +180,40 @@ fn linux(target: &Target) -> Sample {
         ("df", &["-Pk", "/"]),
         ("getconf", &["-a"]),
         ("cat", &["/proc/[0-9]*/stat"]),
+        ("uname", &["-srm"]),
     ];
-    let [system, mounts, root, config, processes] = gather(commands.map(|(program, args)| {
-        move || {
-            if matches!(target, Target::Local) && args == ["/proc/[0-9]*/stat"] {
-                // Pass file names as argv, not through a local shell. Proc entries may vanish.
-                let mut paths: Vec<_> = std::fs::read_dir("/proc")
-                    .ok()?
-                    .flatten()
-                    .filter(|entry| {
-                        entry
-                            .file_name()
-                            .to_str()
-                            .is_some_and(|name| name.parse::<u32>().is_ok())
-                    })
-                    .map(|entry| entry.path().join("stat"))
-                    .collect();
-                paths.sort_unstable();
-                if paths.is_empty() {
-                    return None;
+    let [system, mounts, root, config, processes, uname] =
+        gather(commands.map(|(program, args)| {
+            move || {
+                if matches!(target, Target::Local) && args == ["/proc/[0-9]*/stat"] {
+                    // Pass file names as argv, not through a local shell. Proc entries may vanish.
+                    let mut paths: Vec<_> = std::fs::read_dir("/proc")
+                        .ok()?
+                        .flatten()
+                        .filter(|entry| {
+                            entry
+                                .file_name()
+                                .to_str()
+                                .is_some_and(|name| name.parse::<u32>().is_ok())
+                        })
+                        .map(|entry| entry.path().join("stat"))
+                        .collect();
+                    paths.sort_unstable();
+                    if paths.is_empty() {
+                        return None;
+                    }
+                    let mut cat = Command::new("cat");
+                    cat.args(paths.into_iter().take(5001));
+                    run(cat, true).ok()
+                } else {
+                    target.call(program, args, matches!(program, "cat" | "df"))
                 }
-                let mut cat = Command::new("cat");
-                cat.args(paths.into_iter().take(5001));
-                run(cat, true).ok()
-            } else {
-                target.call(program, args, program == "cat")
             }
-        }
-    }));
-    parse_linux(&system, &mounts, &root, &config, &processes)
+        }));
+    let mut sample = parse_linux(&system, &mounts, &root, &config, &processes);
+    let uname = uname.split_whitespace().collect::<Vec<_>>().join(" ");
+    sample.system = (!uname.is_empty()).then(|| clean(&uname));
+    sample
 }
 
 fn first<T: std::str::FromStr>(text: &str) -> Option<T> {
@@ -278,10 +289,18 @@ fn parse_linux(system: &str, mounts: &str, root: &str, config: &str, processes: 
         .zip(m("SwapFree"))
         .and_then(|(t, f)| Some((t.checked_sub(f)?, t)));
     sample.mounts = disks(mounts);
-    sample.disk = disks(root)
-        .into_iter()
-        .next()
-        .map(|(_, used, total)| (used, total));
+    if let Some((_, used, total)) = disks(root).into_iter().find(|(name, _, _)| name == "/") {
+        sample.disk = Some((used, total));
+        if !sample.mounts.iter().any(|(name, _, _)| name == "/") {
+            sample.mounts.insert(0, ("/".into(), used, total));
+        }
+    } else {
+        sample.disk = sample
+            .mounts
+            .iter()
+            .find(|(name, _, _)| name == "/")
+            .map(|(_, used, total)| (*used, *total));
+    }
     sample.interfaces.sort_by(|a, b| a.0.cmp(&b.0));
     sample.network = network_total(&sample.interfaces, "lo");
     let config_field = |key| {
@@ -299,10 +318,16 @@ fn parse_linux(system: &str, mounts: &str, root: &str, config: &str, processes: 
             .filter(|n| *n > 0)
     };
     sample.process_clock = config_field("CLK_TCK").zip(uptime);
+    sample.uptime = uptime.map(|seconds| seconds as u64);
+    sample.cores = config_field("_NPROCESSORS_ONLN")
+        .or_else(|| config_field("_NPROCESSORS_CONF"))
+        .or_else(|| config_field("NPROCESSORS_ONLN"));
     if let Some(page) = config_field("PAGESIZE").or_else(|| config_field("PAGE_SIZE")) {
         let mut rows = processes.lines().filter_map(|line| process(line, page));
         sample.processes.extend(rows.by_ref().take(5000));
         sample.processes_limited = rows.next().is_some();
+        sample.process_count =
+            (!sample.processes.is_empty()).then_some(sample.processes.len() as u64);
     }
     sample
 }
@@ -359,15 +384,40 @@ fn network_total(interfaces: &[(String, u64, u64)], excluded: &str) -> Option<(u
         .reduce(|(a, b), (c, d)| (a.saturating_add(c), b.saturating_add(d)))
 }
 
+fn target_uptime(boot: Option<u64>, now: &str) -> Option<u64> {
+    first::<u64>(now)?.checked_sub(boot?)
+}
+
+fn mac_process_count(top: &str) -> Option<u64> {
+    top.lines()
+        .filter_map(|line| first::<u64>(line.strip_prefix("Processes:")?))
+        .last()
+}
+
 fn mac(target: &Target) -> Sample {
-    let cmds: [(&str, &[&str]); 5] = [
+    let cmds: [(&str, &[&str]); 7] = [
         ("top", &["-l", "2", "-s", "1", "-n", "0"]),
-        ("sysctl", &["-n", "hw.memsize"]),
+        ("sysctl", &["-n", "hw.memsize", "hw.ncpu", "kern.boottime"]),
         ("vm_stat", &[]),
         ("df", &["-klP"]),
         ("netstat", &["-ibn"]),
+        ("uname", &["-srm"]),
+        ("date", &["+%s"]),
     ];
-    let [top, ram, vm, disk, net] = gather(cmds.map(|(p, a)| move || target.call(p, a, false)));
+    let [top, sys, vm, disk, net, uname, now] =
+        gather(cmds.map(|(p, a)| move || target.call(p, a, false)));
+    let mut sys_lines = sys.lines().map(str::trim).filter(|l| !l.is_empty());
+    let total_ram = sys_lines.next().and_then(|l| first::<u64>(l));
+    let cores = sys_lines
+        .next()
+        .and_then(|l| first::<u64>(l))
+        .filter(|n| *n > 0);
+    let boot = sys_lines
+        .next()
+        .and_then(|l| l.split_once("sec = ").map(|(_, sec)| sec))
+        .and_then(first::<u64>);
+    let uptime = target_uptime(boot, &now);
+    let process_count = mac_process_count(&top);
     let cpu = top
         .lines()
         .filter_map(|l| {
@@ -390,7 +440,7 @@ fn mac(target: &Target) -> Sample {
     let page = vm
         .lines()
         .find_map(|l| first::<u64>(l.split_once("page size of ")?.1));
-    let memory = first::<u64>(&ram).and_then(|total| {
+    let memory = total_ram.and_then(|total| {
         let available = vm_pages("Pages free:")?
             .checked_add(vm_pages("Pages inactive:")?)?
             .checked_add(vm_pages("Pages speculative:")?)?
@@ -409,11 +459,17 @@ fn mac(target: &Target) -> Sample {
     }
     let mounts = disks(&disk);
     let disk = mounts.first().map(|(_, used, total)| (*used, *total));
+    let uname = uname.split_whitespace().collect::<Vec<_>>().join(" ");
+    let system = (!uname.is_empty()).then(|| clean(&uname));
     Sample {
         cpu,
         memory,
         disk,
         network: network_total(&interfaces, "lo0"),
+        uptime,
+        cores,
+        process_count,
+        system,
         interfaces,
         mounts,
         ..Sample::default()
@@ -423,11 +479,14 @@ fn mac(target: &Target) -> Sample {
 fn windows(target: &Target) -> Sample {
     let queries = [
         "Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor | Where-Object Name -eq '_Total' | Format-List PercentProcessorTime",
-        "Get-CimInstance Win32_OperatingSystem | Format-List TotalVisibleMemorySize,FreePhysicalMemory,SystemDrive",
+        "Get-CimInstance Win32_OperatingSystem | Format-List TotalVisibleMemorySize,FreePhysicalMemory,SystemDrive,Caption,Version,NumberOfProcesses",
         "Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Format-List DeviceID,Size,FreeSpace",
         "Get-NetAdapterStatistics | Format-List Name,ReceivedBytes,SentBytes",
+        "[long]((Get-Date) - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime).TotalSeconds",
+        "(Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors",
     ];
-    let [cpu, mem, volumes, net] = gather(queries.map(|q| move || target.powershell(q)));
+    let [cpu, mem, volumes, net, uptime, cpu_count] =
+        gather(queries.map(|q| move || target.powershell(q)));
     let cpu = properties(&cpu)
         .first()
         .and_then(|p| p.get("PercentProcessorTime")?.parse::<f32>().ok())
@@ -464,6 +523,18 @@ fn windows(target: &Target) -> Sample {
         .iter()
         .find(|(name, _, _)| Some(name.as_str()) == drive)
         .map(|(_, used, total)| (*used, *total));
+    let cores = first::<u64>(&cpu_count).filter(|n| *n > 0);
+    let process_count = mem_props
+        .first()
+        .and_then(|p| p.get("NumberOfProcesses")?.parse::<u64>().ok());
+    let system = mem_props.first().and_then(|p| {
+        let caption = p.get("Caption")?;
+        let version = p.get("Version").copied().unwrap_or("");
+        let text = format!("{caption} {version}");
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!text.is_empty()).then(|| clean(&text))
+    });
+    let uptime = first::<u64>(&uptime).filter(|seconds| *seconds > 0);
     let interfaces: Vec<_> = properties(&net)
         .iter()
         .filter_map(|p| {
@@ -479,6 +550,10 @@ fn windows(target: &Target) -> Sample {
         memory,
         disk,
         network: network_total(&interfaces, ""),
+        uptime,
+        cores,
+        process_count,
+        system,
         mounts,
         interfaces,
         ..Sample::default()
@@ -515,6 +590,29 @@ mod tests {
         assert!(s.interfaces.iter().any(|i| i.0 == "lo"));
         assert!(s.processes.iter().any(|p| p.pid == std::process::id()));
         assert!(s.process_clock.is_some());
+        assert!(s.process_count.is_some_and(|n| n > 0));
+    }
+
+    #[test]
+    fn monitor_counts_and_remote_clock_keep_unknown_distinct_from_zero() {
+        assert_eq!(
+            mac_process_count("Processes: 241 total, 2 running\nProcesses: 243 total, 3 running"),
+            Some(243)
+        );
+        assert_eq!(mac_process_count("permission denied"), None);
+        assert_eq!(target_uptime(Some(100), "160"), Some(60));
+        assert_eq!(target_uptime(Some(100), "99"), None);
+        assert_eq!(target_uptime(Some(100), ""), None);
+        assert!(windows_system_drive("SystemDrive : C:"));
+        assert!(!windows_system_drive("18"));
+        let root = parse_linux("", "permission denied", "/dev/sda1 100 60 40 60% /", "", "");
+        assert_eq!(root.mounts, vec![("/".to_owned(), 61440, 102400)]);
+        assert_eq!(root.disk, Some((61440, 102400)));
+        assert_eq!(parse_linux("invalid", "", "", "", "").process_count, None);
+        assert_eq!(
+            properties("NumberOfProcesses : 0")[0]["NumberOfProcesses"],
+            "0"
+        );
     }
 
     #[test]
