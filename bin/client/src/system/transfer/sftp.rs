@@ -228,9 +228,20 @@ pub(crate) async fn upload(target: Target, source: PathBuf, dest: String) -> io:
     if !md.is_file() || md.len() > MAX_BYTES {
         return Err(failure("只支持不超过 1 GiB 的普通文件"));
     }
-    let mut input = File::open(source).await?;
-    if !input.metadata().await?.is_file() {
-        return Err(failure("只支持普通文件"));
+    let input = File::open(source).await?;
+    upload_opened(target, input, dest).await
+}
+
+/// Same no-clobber upload protocol for an already validated/open local file.
+pub(crate) async fn upload_opened(
+    target: Target,
+    mut input: File,
+    dest: String,
+) -> io::Result<u64> {
+    validate_path(&dest)?;
+    let metadata = input.metadata().await?;
+    if !metadata.is_file() || metadata.len() > MAX_BYTES {
+        return Err(failure("只支持不超过 1 GiB 的普通文件"));
     }
     let mut client = target.clone().open().await?;
     let temporary = format!(
@@ -1111,6 +1122,55 @@ mod tests {
             client.delete_entry(&destination, Kind::File).await.unwrap();
             assert!(!root.join("empty").exists());
             assert!(!root.join("改 名").exists());
+        });
+    }
+
+    #[test]
+    #[ignore = "requires packaged Linux OpenSSH sftp-server"]
+    fn opened_file_upload_never_replaces_destination() {
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("source.bin");
+        let occupied = fixture.path().join("occupied.bin");
+        let new = fixture.path().join("new.bin");
+        std::fs::write(&source, b"upload fixture").unwrap();
+        std::fs::write(&occupied, b"existing").unwrap();
+        runtime().block_on(async {
+            let mut process = Command::new("/usr/lib/openssh/sftp-server");
+            process.current_dir(fixture.path());
+            let client = Client::start(process).await.unwrap();
+            let target = Target {
+                socket: PathBuf::new(),
+                endpoint: Endpoint {
+                    address: "fixture.invalid".into(),
+                    port: 22,
+                    user: "fixture".into(),
+                    auth: crate::system::ssh::Auth::Default,
+                    key_path: String::new(),
+                },
+                shared: Some(std::sync::Arc::new(tokio::sync::Mutex::new(client))),
+                hops: Vec::new(),
+            };
+            assert_eq!(
+                upload_opened(
+                    target.clone(),
+                    File::open(&source).await.unwrap(),
+                    occupied.to_string_lossy().into_owned()
+                )
+                .await
+                .unwrap_err()
+                .kind(),
+                io::ErrorKind::AlreadyExists
+            );
+            assert_eq!(std::fs::read(&occupied).unwrap(), b"existing");
+            let bytes = upload_opened(
+                target,
+                File::open(&source).await.unwrap(),
+                new.to_string_lossy().into_owned(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(bytes, 14);
+            assert_eq!(std::fs::read(new).unwrap(), b"upload fixture");
         });
     }
 

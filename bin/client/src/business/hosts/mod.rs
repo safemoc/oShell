@@ -2235,6 +2235,8 @@ impl Library {
             .map(|host| super::mcp::Host {
                 id: host.id,
                 name: host.name.chars().take(128).collect(),
+                review: self.mcp_review(host.id),
+                connected: false,
             })
             .collect()
     }
@@ -2250,11 +2252,11 @@ impl Library {
         let hops = resolve_hops(&self.inventory, Some(id), &host.endpoint, &host.jump_ids).ok()?;
         let mut route: Vec<String> = hops
             .iter()
-            .map(|hop| format!("[{}]:{}", hop.address, hop.port))
+            .map(|hop| format!("{}@[{}]:{}", hop.user, hop.address, hop.port))
             .collect();
         route.push(format!(
-            "[{}]:{}",
-            host.endpoint.address, host.endpoint.port
+            "{}@[{}]:{}",
+            host.endpoint.user, host.endpoint.address, host.endpoint.port
         ));
         Some(format!("{} · {}", host.name, route.join(" → ")))
     }

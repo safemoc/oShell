@@ -19,6 +19,9 @@ pub(crate) struct Sample {
     pub memory: Option<(u64, u64)>,
     pub disk: Option<(u64, u64)>,
     pub network: Option<(u64, u64)>,
+    pub uptime: Option<u64>,
+    pub cores: Option<u64>,
+    pub system: Option<String>,
     pub cpu_parts: Option<[u64; 3]>,
     pub load: Option<[f32; 3]>,
     pub memory_parts: Option<[u64; 4]>,
@@ -28,6 +31,7 @@ pub(crate) struct Sample {
     pub process_clock: Option<(u64, f64)>,
     pub processes: Vec<Process>,
     pub processes_limited: bool,
+    pub process_count: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
