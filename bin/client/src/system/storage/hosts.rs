@@ -96,8 +96,8 @@ impl CredentialRecord<'_> {
             (None, self.secret_id)
         };
         connection.query_row(
-            "INSERT INTO credentials(name,username,password_id,key_path,passphrase_id)
-             VALUES (?1,?2,?3,?4,?5) RETURNING id",
+            "INSERT INTO credentials(name,username,password_id,key_path,passphrase_id,sync_id)
+             VALUES (?1,?2,?3,?4,?5,lower(hex(randomblob(16)))) RETURNING id",
             params![
                 self.name,
                 self.username,
@@ -184,6 +184,7 @@ impl Store {
                 name TEXT NOT NULL,
                 password_id TEXT UNIQUE,
                 key_path TEXT,
+                sync_id TEXT,
                 CHECK ((password_id IS NULL) <> (key_path IS NULL))
             );
             CREATE TABLE IF NOT EXISTS managed_identity_sync (
@@ -232,6 +233,11 @@ impl Store {
                 "last_used_order",
                 "ALTER TABLE hosts ADD COLUMN last_used_order INTEGER",
             ),
+            (
+                "credentials",
+                "sync_id",
+                "ALTER TABLE credentials ADD COLUMN sync_id TEXT",
+            ),
         ] {
             let exists: bool = transaction.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
@@ -257,6 +263,12 @@ impl Store {
              WHEN NEW.stable_id = '' BEGIN
                  UPDATE hosts SET stable_id=lower(hex(randomblob(16))) WHERE id=NEW.id;
              END;"
+        )?;
+        transaction.execute_batch(
+            "UPDATE credentials SET sync_id=(SELECT cloud_id FROM managed_identity_sync s WHERE s.credential_id=credentials.id)
+             WHERE (sync_id IS NULL OR sync_id='') AND EXISTS(SELECT 1 FROM managed_identity_sync s WHERE s.credential_id=credentials.id);
+             UPDATE credentials SET sync_id=lower(hex(randomblob(16))) WHERE sync_id IS NULL OR sync_id='';
+             CREATE UNIQUE INDEX IF NOT EXISTS credentials_sync_id ON credentials(sync_id);",
         )?;
         transaction.commit()?;
         Ok(Self(connection))
@@ -1111,8 +1123,8 @@ mod tests {
     }
 }
 
-#[path = "host_snapshot.rs"]
-pub(crate) mod snapshot;
+#[path = "host_sync.rs"]
+pub(crate) mod sync;
 
 #[path = "host_archive.rs"]
 pub(crate) mod archive;

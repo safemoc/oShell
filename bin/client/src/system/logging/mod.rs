@@ -89,6 +89,12 @@ event_catalog! {
     DbQueryFailed => Warn, "sql", "query_failed";
     TransferSucceeded => Info, "sftp", "transfer_succeeded";
     TransferFailed => Warn, "sftp", "transfer_failed";
+    McpAutoConnect => Info, "mcp", "automatic_connection_started";
+    McpRemoteCommand => Info, "mcp", "remote_command_started";
+    McpUpload => Info, "mcp", "file_upload_started";
+    McpCompleted => Info, "mcp", "action_completed";
+    McpFailed => Warn, "mcp", "action_failed";
+    McpDenied => Warn, "mcp", "action_denied";
     SyncVerified => Info, "sync", "verification_succeeded";
     SyncFailed => Warn, "sync", "verification_failed";
     HostStoreFailed => Error, "storage", "host_store_open_failed";
@@ -150,6 +156,12 @@ pub(crate) fn record(event: Event) {
 
 pub(super) fn record_ssh(event: Event, attempt: Uuid) {
     enqueue(event, Some(attempt));
+}
+
+/// Correlate the local audit of approved MCP actions without logging command
+/// bodies, source paths, credentials, or remote stdout.
+pub(crate) fn record_mcp(event: Event, request: Uuid) {
+    enqueue(event, Some(request));
 }
 
 fn enqueue(event: Event, attempt: Option<Uuid>) {

@@ -28,6 +28,8 @@ const URL_REGEX: &str = r#"(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|http
 pub enum Command {
     Write(Vec<u8>),
     Scroll(i32),
+    Search(String),
+    SearchStep(i32),
     Resize(Option<Size<f32>>, Option<Size<f32>>),
     SelectStart(SelectionType, (f32, f32)),
     SelectUpdate((f32, f32)),
@@ -80,8 +82,8 @@ pub enum LinkAction {
 pub struct TerminalSize {
     pub cell_width: u16,
     pub cell_height: u16,
-    num_cols: u16,
-    num_lines: u16,
+    pub(crate) num_cols: u16,
+    pub(crate) num_lines: u16,
     layout_width: f32,
     layout_height: f32,
 }
@@ -151,6 +153,8 @@ pub struct Backend {
     notifier: Notifier,
     last_content: RenderableContent,
     pub(crate) url_regex: RegexSearch,
+    search_query: String,
+    search_current: Option<usize>,
 }
 
 impl Backend {
@@ -183,6 +187,8 @@ impl Backend {
             terminal_size,
             cursor: cursor.clone(),
             hovered_hyperlink: None,
+            search_matches: Vec::new(),
+            search_current: None,
         };
 
         let term = Arc::new(FairMutex::new(term));
@@ -200,6 +206,8 @@ impl Backend {
             notifier,
             last_content: initial_content,
             url_regex: RegexSearch::new(URL_REGEX).expect("invalid url regexp"),
+            search_query: String::new(),
+            search_current: None,
         })
     }
 
@@ -228,6 +236,40 @@ impl Backend {
             },
             Command::Scroll(delta) => {
                 self.scroll(&mut term, delta);
+            },
+            Command::Search(query) => {
+                self.search_query = query;
+                let matches = if self.search_query.is_empty() {
+                    Vec::new()
+                } else {
+                    search_grid(term.grid(), &self.search_query)
+                };
+                self.search_current = if matches.is_empty() {
+                    None
+                } else {
+                    let anchor = -(term.grid().display_offset() as i32);
+                    let index = matches
+                        .iter()
+                        .position(|m| m.start().line.0 >= anchor)
+                        .unwrap_or(matches.len() - 1);
+                    scroll_to_match(&mut term, &matches[index]);
+                    Some(index)
+                };
+                self.internal_sync(&mut term);
+            },
+            Command::SearchStep(delta) => {
+                let count = self.last_content.search_matches.len();
+                if count > 0 {
+                    let current = self.search_current.unwrap_or(0) as i32;
+                    let next = (current + delta).rem_euclid(count as i32) as usize;
+                    self.search_current = Some(next);
+                    if let Some(range) =
+                        self.last_content.search_matches.get(next).cloned()
+                    {
+                        scroll_to_match(&mut term, &range);
+                    }
+                    self.internal_sync(&mut term);
+                }
             },
             Command::Resize(layout_size, font_measure) => {
                 self.resize(&mut term, layout_size, font_measure);
@@ -547,6 +589,22 @@ impl Backend {
         self.last_content.cursor = cursor.clone();
         self.last_content.terminal_mode = *terminal.mode();
         self.last_content.terminal_size = self.size;
+        let matches = if self.search_query.is_empty() {
+            Vec::new()
+        } else {
+            search_grid(&self.last_content.grid, &self.search_query)
+        };
+        self.search_current = if matches.is_empty() {
+            None
+        } else {
+            Some(
+                self.search_current
+                    .unwrap_or(0)
+                    .min(matches.len().saturating_sub(1)),
+            )
+        };
+        self.last_content.search_matches = matches;
+        self.last_content.search_current = self.search_current;
     }
 
     pub fn renderable_content(&self) -> &RenderableContent {
@@ -593,6 +651,8 @@ pub struct RenderableContent {
     pub cursor: Cell,
     pub terminal_mode: TermMode,
     pub terminal_size: TerminalSize,
+    pub search_matches: Vec<RangeInclusive<Point>>,
+    pub search_current: Option<usize>,
 }
 
 impl Default for RenderableContent {
@@ -604,8 +664,86 @@ impl Default for RenderableContent {
             cursor: Cell::default(),
             terminal_mode: TermMode::empty(),
             terminal_size: TerminalSize::default(),
+            search_matches: Vec::new(),
+            search_current: None,
         }
     }
+}
+
+fn scroll_to_match(
+    terminal: &mut Term<EventProxy>,
+    range: &RangeInclusive<Point>,
+) {
+    let line = range.start().line.0;
+    let screen = terminal.screen_lines() as i32;
+    let history = terminal.history_size() as i32;
+    let desired = (screen / 3 - line).clamp(0, history);
+    let displayed = terminal.grid().display_offset() as i32;
+    terminal
+        .grid_mut()
+        .scroll_display(Scroll::Delta(desired - displayed));
+}
+
+fn search_grid(
+    grid: &Grid<Cell>,
+    query: &str,
+) -> Vec<RangeInclusive<Point>> {
+    use alacritty_terminal::term::cell::Flags;
+    let needle: Vec<char> = query
+        .chars()
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if needle.is_empty() || grid.columns() == 0 {
+        return Vec::new();
+    }
+    let last_column = Column(grid.columns() - 1);
+    let mut matches = Vec::new();
+    let mut logical: Vec<(char, Point)> = Vec::new();
+    for raw_line in grid.topmost_line().0..=grid.bottommost_line().0 {
+        let line = Line(raw_line);
+        for column in 0..grid.columns() {
+            let point = Point::new(line, Column(column));
+            let cell = &grid[point];
+            let flags = cell.flags;
+            if flags.intersects(
+                Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER,
+            ) {
+                continue;
+            }
+            let c = if flags.contains(Flags::HIDDEN) {
+                ' '
+            } else {
+                cell.c
+            };
+            logical.push((c.to_ascii_lowercase(), point));
+        }
+        let wraps = grid[Point::new(line, last_column)]
+            .flags
+            .contains(Flags::WRAPLINE);
+        if wraps {
+            continue;
+        }
+        while logical.last().is_some_and(|(c, _)| c.is_whitespace()) {
+            logical.pop();
+        }
+        let mut index = 0;
+        while index + needle.len() <= logical.len() {
+            if logical[index..index + needle.len()]
+                .iter()
+                .zip(&needle)
+                .all(|((c, _), expected)| c == expected)
+            {
+                let start = logical[index].1;
+                let end = logical[index + needle.len() - 1].1;
+                matches.push(start..=end);
+                index += needle.len();
+            } else {
+                index += 1;
+            }
+        }
+        logical.clear();
+    }
+    matches
 }
 
 impl Drop for Backend {

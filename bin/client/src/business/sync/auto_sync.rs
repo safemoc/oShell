@@ -1,18 +1,18 @@
-//! Automatic metadata-only sync. Deletions, edits, and credentials never leave
-//! the device through this path; conflicts stop the round for manual review.
+//! Automatic three-way sync over the encrypted v2 snapshot. The baseline stores
+//! only keyed digests, the server instance and the revision; it never stores a
+//! plaintext copy of credentials or notes.
 use super::protocol::{self, Session};
+use super::snapshot::{self, Digests, Snapshot, Summary};
 use super::snapshot_crypto;
-use crate::{
-    config,
-    system::{credentials, storage::hosts::snapshot::Backup},
-};
+use crate::{config, system::credentials};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
 };
-use zeroize::Zeroizing;
 
 #[derive(Serialize, Deserialize, Default)]
 struct Enabled {
@@ -21,15 +21,20 @@ struct Enabled {
 }
 
 #[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
 struct State {
     endpoint: String,
+    instance_id: Option<String>,
     revision: u64,
-    snapshot: Option<serde_json::Value>,
+    baseline_salt: Option<String>,
+    digests: Option<Digests>,
+    paused: bool,
+    pause_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Report {
-    pub(crate) restored: usize,
+    pub(crate) applied: bool,
     pub(crate) uploaded: bool,
     pub(crate) revision: u64,
 }
@@ -59,12 +64,7 @@ pub(crate) fn enable(
     phrase: crate::system::credentials::Secret,
 ) -> Result<(), String> {
     let endpoint = protocol::endpoint(endpoint)?.to_string();
-    if phrase.expose().chars().count() < 6 {
-        return Err("口令短语至少需要 6 个字符。建议使用 16 个以上。".into());
-    }
-    if !phrase.valid() {
-        return Err("口令短语格式无效。".into());
-    }
+    snapshot::validate_phrase(&phrase)?;
     let mut state = load_state().ok().flatten().unwrap_or_default();
     if state.endpoint != endpoint {
         state = State {
@@ -135,92 +135,345 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|_| "无法写入自动同步配置。".to_owned())
 }
 
+fn save_baseline(
+    state: &mut State,
+    instance: &str,
+    salt: &[u8],
+    revision: u64,
+    digests: Digests,
+) -> Result<(), String> {
+    state.instance_id = Some(instance.to_owned());
+    state.revision = revision;
+    state.baseline_salt = Some(B64.encode(salt));
+    state.digests = Some(digests);
+    save_state(state)
+}
+
+fn still_current(state: &State, phrase: &credentials::Secret) -> bool {
+    if !enabled() {
+        return false;
+    }
+    let Ok(Some(current)) = load_state() else {
+        return false;
+    };
+    current.endpoint == state.endpoint
+        && current.instance_id == state.instance_id
+        && current.revision == state.revision
+        && current.baseline_salt == state.baseline_salt
+        && current.digests == state.digests
+        && !current.paused
+        && credentials::cached_sync_phrase()
+            .ok()
+            .flatten()
+            .is_some_and(|current| current.expose() == phrase.expose())
+}
+
+fn save_baseline_if_current(
+    state: &mut State,
+    phrase: &credentials::Secret,
+    instance: &str,
+    salt: &[u8],
+    revision: u64,
+    digests: Digests,
+) -> Result<(), String> {
+    if !still_current(state, phrase) {
+        return Err("自动同步设置已变化，未保存过期基线。".into());
+    }
+    save_baseline(state, instance, salt, revision, digests)
+}
+
+fn baseline_salt(state: &State) -> Result<Option<Vec<u8>>, String> {
+    state
+        .baseline_salt
+        .as_ref()
+        .map(|value| {
+            B64.decode(value)
+                .map_err(|_| "自动同步基线盐损坏，请关闭后重新开启自动同步。".to_owned())
+        })
+        .transpose()
+}
+
+fn new_salt() -> Result<Vec<u8>, String> {
+    let mut salt = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut salt)
+        .map_err(|_| "无法生成自动同步基线盐。".to_owned())?;
+    Ok(salt.to_vec())
+}
+
+fn pause(state: &mut State, reason: &str) -> Result<(), String> {
+    state.paused = true;
+    state.pause_reason = Some(reason.to_owned());
+    save_state(state)
+}
+
+pub(crate) fn record_manual_sync(
+    endpoint: &str,
+    instance: &str,
+    revision: u64,
+    snapshot: &Snapshot,
+) -> Result<(), String> {
+    if !enabled() {
+        return Ok(());
+    }
+    let mut state = load_state()?.ok_or("自动同步尚未配置，请关闭后重新开启自动同步。")?;
+    if state.endpoint != endpoint {
+        return Ok(());
+    }
+    let phrase = credentials::cached_sync_phrase()
+        .map_err(|_| "无法读取系统钥匙串中的自动同步短语。".to_owned())?
+        .ok_or("自动同步短语不存在，请关闭后重新开启自动同步。")?;
+    snapshot::validate_phrase(&phrase)?;
+    let salt = match baseline_salt(&state)? {
+        Some(salt) => salt,
+        None => new_salt()?,
+    };
+    if salt.len() != 16 {
+        return Err("自动同步基线盐无效，请关闭后重新开启自动同步。".into());
+    }
+    let key = snapshot_crypto::baseline_key(&phrase, &salt)?;
+    let digests = Digests::of(snapshot, &key[..])?;
+    state.paused = false;
+    state.pause_reason = None;
+    save_baseline(&mut state, instance, &salt, revision, digests)
+}
+
+fn apply_remote(snapshot: Snapshot) -> Result<Summary, String> {
+    snapshot
+        .apply()
+        .map_err(|error| format!("保存自动同步结果失败：{error}"))
+}
+
 pub(crate) async fn run() -> Result<Report, String> {
+    let result = run_inner().await;
+    if let Err(reason) = &result {
+        if should_pause(reason) {
+            if let Ok(Some(mut state)) = load_state() {
+                if !state.paused {
+                    let _ = pause(&mut state, reason);
+                }
+            }
+        }
+    }
+    result
+}
+
+fn should_pause(reason: &str) -> bool {
+    if reason.contains("自动同步已暂停")
+        || reason.contains("已关闭")
+        || reason.contains("服务器快照已更新")
+    {
+        return false;
+    }
+    // Recoverable network, rate-limit, session-expiry and server errors are retried.
+    if [
+        "无法连接同步服务",
+        "同步请求失败",
+        "连接或验证超时",
+        "无法读取服务器快照",
+        "无法读取验证结果",
+        "验证次数过多",
+        "同步验证已失效",
+        "同步服务器返回 HTTP ",
+        "同步服务器无法完成验证（HTTP ",
+    ]
+    .iter()
+    .any(|marker| reason.contains(marker))
+    {
+        return false;
+    }
+    true
+}
+
+async fn run_inner() -> Result<Report, String> {
     if !enabled() {
         return Ok(Report::default());
     }
     let mut state = load_state()?.ok_or("自动同步尚未配置，请关闭后重新开启自动同步。")?;
+    if state.paused {
+        return Err(state
+            .pause_reason
+            .unwrap_or_else(|| "自动同步已暂停，请手动选择数据方向。".into()));
+    }
     let endpoint = protocol::endpoint(&state.endpoint)?;
-    let phrase = credentials::sync_phrase()
+    let phrase = credentials::cached_sync_phrase()
         .map_err(|_| "无法读取系统钥匙串中的自动同步短语。".to_owned())?
         .ok_or("自动同步短语不存在，请关闭后重新开启自动同步。")?;
-    if phrase.expose().chars().count() < 6 || !phrase.valid() {
-        return Err("自动同步短语格式无效，请关闭后重新开启自动同步。".into());
-    }
-    let local =
-        Backup::capture_metadata().map_err(|error| format!("无法读取本地主机配置：{error}"))?;
-    let session = Session::connect_auto(endpoint, phrase.clone()).await?;
-    let (revision, remote_bytes) = session.download().await?;
-    let remote = match remote_bytes {
-        Some(bytes) => {
-            let plain = snapshot_crypto::decrypt(&phrase, &bytes)
-                .map_err(|_| "无法解密远端自动同步快照，请确认同步短语与服务器一致。".to_owned())?;
-            let backup =
-                Backup::parse(&plain).map_err(|_| "远端自动同步快照格式无效。".to_owned())?;
-            if backup.credential_count() != 0 {
-                return Err("远端自动同步快照包含凭证，已停止同步。".into());
-            }
-            backup
+    snapshot::validate_phrase(&phrase)?;
+    let local = tokio::task::spawn_blocking(Snapshot::capture)
+        .await
+        .map_err(|_| "读取本地同步快照未完成。".to_owned())??;
+    let session = Session::connect(endpoint, phrase.clone()).await?;
+    let remote = session.download().await?;
+    let instance = B64.encode(remote.sync_instance_id);
+    if let Some(previous) = &state.instance_id {
+        if previous != &instance {
+            let reason = "同步服务器的存储实例已经变化。自动同步已暂停，请先在云同步设置中手动确认数据方向。";
+            pause(&mut state, reason)?;
+            return Err(reason.into());
         }
-        None => Backup::empty_metadata(),
-    };
-    let base = match state.snapshot.take() {
-        Some(value) => Some(
-            serde_json::to_vec(&value)
-                .ok()
-                .and_then(|bytes| Backup::parse(&bytes).ok())
-                .ok_or("本地自动同步基线损坏，请关闭后重新开启自动同步。")?,
-        ),
+    }
+    if remote.revision < state.revision {
+        let reason = "服务器快照版本回退，自动同步已暂停。请检查服务器或手动确认。";
+        pause(&mut state, reason)?;
+        return Err(reason.into());
+    }
+    if remote.ciphertext.is_none() && state.revision > 0 {
+        let reason = "服务器快照不存在，自动同步已暂停。请先在云同步设置中手动确认。";
+        pause(&mut state, reason)?;
+        return Err(reason.into());
+    }
+
+    let remote_snapshot = match remote.ciphertext {
+        Some(bytes) => {
+            let phrase = phrase.clone();
+            let instance = instance.clone();
+            let revision = remote.revision;
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    let plain = snapshot_crypto::decrypt(&phrase, &bytes, &instance, revision)?;
+                    Snapshot::parse(&plain)
+                })
+                .await
+                .map_err(|_| "解密远端同步快照未完成。".to_owned())??,
+            )
+        }
         None => None,
     };
-    let merged = Backup::merge_metadata(base.as_ref(), &local, &remote)?;
-    if !enabled() {
-        return Err("自动同步已关闭，未应用结果。".into());
-    }
-    let merged_bytes = Zeroizing::new(
-        merged
-            .metadata_json()
-            .map_err(|_| "无法编码自动同步快照。".to_owned())?,
-    );
-    let local_bytes = Zeroizing::new(
-        local
-            .metadata_json()
-            .map_err(|_| "无法编码本地主机配置。".to_owned())?,
-    );
-    let remote_bytes = Zeroizing::new(
-        remote
-            .metadata_json()
-            .map_err(|_| "无法编码远端主机配置。".to_owned())?,
-    );
-    let restore = *merged_bytes != *local_bytes;
-    let upload = *merged_bytes != *remote_bytes;
-    let restored = if restore {
-        merged
-            .restore_metadata()
-            .map_err(|error| format!("保存自动同步结果失败：{error}"))?
-            .0
-    } else {
-        0
+
+    let salt = match baseline_salt(&state)? {
+        Some(salt) => salt,
+        None => new_salt()?,
     };
-    if !enabled() {
-        return Err("自动同步已关闭，未上传结果。".into());
+    if salt.len() != 16 {
+        return Err("自动同步基线盐无效，请关闭后重新开启自动同步。".into());
     }
-    let (revision, uploaded) = if upload {
-        let ciphertext = snapshot_crypto::encrypt(&phrase, merged_bytes.clone())?;
-        (session.upload(revision, ciphertext).await?, true)
-    } else {
-        (revision, false)
+    let key = snapshot_crypto::baseline_key(&phrase, &salt)?;
+    let local_digest = Digests::of(&local, &key[..])?;
+    let remote_digest = remote_snapshot
+        .as_ref()
+        .map(|snapshot| Digests::of(snapshot, &key[..]))
+        .transpose()?;
+    let baseline = state.digests.clone();
+    let mut report = Report {
+        applied: false,
+        uploaded: false,
+        revision: state.revision,
     };
-    let snapshot: serde_json::Value =
-        serde_json::from_slice(&merged_bytes).map_err(|_| "无法编码自动同步基线。".to_owned())?;
-    state.revision = revision;
-    state.snapshot = Some(snapshot);
-    save_state(&state)?;
-    Ok(Report {
-        restored,
-        uploaded,
-        revision,
+
+    if let Some(base) = baseline.as_ref() {
+        let remote_changed = remote_digest.as_ref().is_some_and(|digest| digest != base);
+        let local_changed = &local_digest != base;
+        if remote_digest.is_some() && remote.revision == state.revision && remote_changed {
+            let reason = "服务器在同一版本返回了不同内容，自动同步已暂停。";
+            pause(&mut state, reason)?;
+            return Err(reason.into());
+        }
+        if !local_changed && !remote_changed {
+            if remote_digest.is_some() {
+                if remote.revision != state.revision {
+                    save_baseline_if_current(
+                        &mut state,
+                        &phrase,
+                        &instance,
+                        &salt,
+                        remote.revision,
+                        remote_digest.clone().unwrap(),
+                    )?;
+                }
+                report.revision = remote.revision;
+            }
+            return Ok(report);
+        }
+        if !local_changed && remote_changed {
+            let snapshot = remote_snapshot
+                .as_ref()
+                .ok_or("服务器快照不存在，自动同步已暂停。")?;
+            if !still_current(&state, &phrase) {
+                return Err("自动同步设置已变化，未应用结果。".into());
+            }
+            let snapshot = snapshot.clone();
+            tokio::task::spawn_blocking(move || apply_remote(snapshot))
+                .await
+                .map_err(|_| "应用自动同步快照未完成。".to_owned())??;
+            save_baseline_if_current(
+                &mut state,
+                &phrase,
+                &instance,
+                &salt,
+                remote.revision,
+                remote_digest.clone().unwrap(),
+            )?;
+            report.applied = true;
+            report.revision = remote.revision;
+            return Ok(report);
+        }
+        if local_changed && !remote_changed {
+            if !still_current(&state, &phrase) {
+                return Err("自动同步设置已变化，未上传结果。".into());
+            }
+            let ciphertext = encrypt_snapshot(
+                phrase.clone(),
+                instance.clone(),
+                remote.revision,
+                local.clone(),
+            )
+            .await?;
+            let revision = session.upload(remote.revision, ciphertext).await?;
+            save_baseline_if_current(
+                &mut state,
+                &phrase,
+                &instance,
+                &salt,
+                revision,
+                local_digest,
+            )?;
+            report.uploaded = true;
+            report.revision = revision;
+            return Ok(report);
+        }
+        if local_digest
+            == remote_digest
+                .clone()
+                .ok_or("服务器快照不存在，自动同步已暂停。")?
+        {
+            save_baseline_if_current(
+                &mut state,
+                &phrase,
+                &instance,
+                &salt,
+                remote.revision,
+                remote_digest.unwrap(),
+            )?;
+            report.revision = remote.revision;
+            return Ok(report);
+        }
+        let reason = "本机和服务器都有变化，且内容不同。自动同步已暂停，请手动选择备份或恢复。";
+        pause(&mut state, reason)?;
+        return Err(reason.into());
+    }
+
+    let reason = if remote_snapshot.is_some() {
+        "首次自动同步需要先手动确认数据方向，请先在云同步设置中上传本机或恢复服务器快照。"
+    } else {
+        "服务器还没有同步快照；首次自动同步需要先手动确认上传本机数据。"
+    };
+    pause(&mut state, reason)?;
+    Err(reason.into())
+}
+
+async fn encrypt_snapshot(
+    phrase: crate::system::credentials::Secret,
+    instance: String,
+    base_revision: u64,
+    snapshot: Snapshot,
+) -> Result<Vec<u8>, String> {
+    tokio::task::spawn_blocking(move || {
+        let plain = snapshot.to_json()?;
+        snapshot_crypto::encrypt(&phrase, &instance, base_revision, plain)
     })
+    .await
+    .map_err(|_| "加密同步快照未完成。".to_owned())?
 }
 
 #[cfg(test)]
@@ -228,23 +481,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn state_roundtrip_keeps_baseline_but_not_credentials() {
+    fn state_roundtrip_keeps_only_digests() {
         let state = State {
             endpoint: "https://sync.example.com/".into(),
+            instance_id: Some("instance".into()),
             revision: 4,
-            snapshot: Some(serde_json::json!({"version": 1, "groups": [], "hosts": []})),
+            baseline_salt: Some("c2FsdA".into()),
+            digests: Some(Digests {
+                hosts: "a".into(),
+                credentials: "b".into(),
+                system: "c".into(),
+                commands: "d".into(),
+                notes: "e".into(),
+                sql: "f".into(),
+            }),
+            paused: false,
+            pause_reason: None,
         };
         let text = serde_json::to_string(&state).unwrap();
         let decoded: State = serde_json::from_str(&text).unwrap();
         assert_eq!(decoded.endpoint, state.endpoint);
         assert_eq!(decoded.revision, 4);
-        assert_eq!(decoded.snapshot, state.snapshot);
+        assert!(decoded.digests.is_some());
         assert!(!text.contains("identity"));
+        assert!(!text.contains("password"));
     }
 
     #[test]
     fn enabled_file_defaults_to_false() {
         assert!(!toml::from_str::<Enabled>("").unwrap().enabled);
         assert!(toml::from_str::<Enabled>("enabled = true").unwrap().enabled);
+    }
+
+    #[test]
+    fn only_configuration_errors_pause_automatic_sync() {
+        assert!(!should_pause("无法连接同步服务，请检查地址、端口和网络。"));
+        assert!(!should_pause("验证次数过多，请等待服务器限流解除。"));
+        assert!(!should_pause("同步验证已失效，请重新输入短语。"));
+        assert!(!should_pause("同步服务器返回 HTTP 503。"));
+        assert!(should_pause("同步口令不正确或已过期，请重新输入。"));
+        assert!(should_pause(
+            "同步服务器协议版本不匹配，请同时更新客户端和服务器。"
+        ));
+        assert!(should_pause(
+            "自动同步状态文件损坏，请关闭后重新开启自动同步。"
+        ));
     }
 }

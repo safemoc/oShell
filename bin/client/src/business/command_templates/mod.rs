@@ -20,7 +20,8 @@ const CATEGORIES: [&str; 6] = [
 ];
 
 #[derive(Clone, Serialize, Deserialize)]
-struct Snippet {
+#[serde(deny_unknown_fields)]
+pub(crate) struct Snippet {
     id: usize,
     name: String,
     command: String,
@@ -81,11 +82,68 @@ struct Draft {
     command: text_editor::Content,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Saved {
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Saved {
     groups: Vec<String>,
     snippets: Vec<Snippet>,
     builtin_favorites: Vec<(String, String)>,
+}
+
+impl Saved {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.groups.is_empty()
+            || self.groups.len() > 256
+            || self.snippets.len() > 8192
+            || self.groups.iter().any(|group| {
+                group.trim().is_empty() || group.len() > 256 || group.chars().any(char::is_control)
+            })
+            || self.snippets.iter().any(|snippet| {
+                snippet.category >= self.groups.len()
+                    || snippet.name.trim().is_empty()
+                    || snippet.name.len() > 512
+                    || snippet.name.chars().any(char::is_control)
+                    || snippet.command.len() > 256 * 1024
+                    || snippet.description.len() > 16 * 1024
+            })
+            || self.builtin_favorites.iter().any(|(name, command)| {
+                name.trim().is_empty() || name.len() > 512 || command.len() > 256 * 1024
+            })
+        {
+            return Err("无效的命令库快照。".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.snippets.len()
+    }
+
+    pub(crate) fn change_records(&self) -> Result<Vec<(String, String)>, String> {
+        let mut records = Vec::with_capacity(
+            self.groups.len() + self.snippets.len() + self.builtin_favorites.len(),
+        );
+        for (index, group) in self.groups.iter().enumerate() {
+            records.push((
+                format!("group:{index}"),
+                serde_json::to_string(group).map_err(|_| "无法生成同步预览。".to_owned())?,
+            ));
+        }
+        for snippet in &self.snippets {
+            records.push((
+                format!("snippet:{}", snippet.id),
+                serde_json::to_string(snippet).map_err(|_| "无法生成同步预览。".to_owned())?,
+            ));
+        }
+        for (name, command) in &self.builtin_favorites {
+            records.push((
+                format!("builtin:{name}"),
+                serde_json::to_string(&(name, command))
+                    .map_err(|_| "无法生成同步预览。".to_owned())?,
+            ));
+        }
+        Ok(records)
+    }
 }
 
 pub(crate) struct Commands {
@@ -135,6 +193,35 @@ impl Default for Commands {
 }
 
 impl Commands {
+    pub(crate) fn sync_export() -> Result<Saved, String> {
+        let store = Store::open().map_err(|_| "无法读取本机命令库。".to_owned())?;
+        let saved = match store
+            .load::<Saved>(STORAGE_KEY)
+            .map_err(|_| "无法读取本机命令库。".to_owned())?
+        {
+            Some(saved) => saved,
+            None => Saved {
+                groups: vec!["默认".into()],
+                snippets: Vec::new(),
+                builtin_favorites: Vec::new(),
+            },
+        };
+        saved.validate()?;
+        Ok(saved)
+    }
+
+    pub(crate) fn sync_import(saved: Saved) -> Result<(), String> {
+        saved.validate()?;
+        let store = Store::open().map_err(|_| "无法打开本机命令库。".to_owned())?;
+        store
+            .save(STORAGE_KEY, &saved)
+            .map_err(|_| "无法保存同步的命令库。".to_owned())
+    }
+
+    pub(crate) fn reload(&mut self) {
+        *self = Self::new();
+    }
+
     pub(crate) fn quick_open_items(&self) -> Vec<(usize, String, String)> {
         self.snippets
             .iter()

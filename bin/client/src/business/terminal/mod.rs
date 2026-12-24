@@ -1,19 +1,22 @@
-mod collection_glow;
+pub(crate) mod click_outside;
 mod completion;
 mod completion_catalog;
 mod monitor;
 mod paste_prompt;
 mod tab_strip;
 
-use std::time::Duration;
+use std::{
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
+};
 
 use iced::{
     Element, Fill, Size, Subscription, Task,
     animation::Animation,
     time::Instant,
     widget::{
-        Space, button, column, container, pin, row, scrollable, sensor, stack, text::Wrapping,
-        tooltip,
+        Space, button, column, container, pane_grid, pin, row, scrollable, sensor, stack,
+        text::Wrapping, tooltip,
     },
 };
 use iced_term::{
@@ -39,113 +42,136 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum SplitLayout {
-    #[default]
-    Single,
-    SideBySide,
-    Stacked,
-    Columns,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Drawer {
+    Monitor,
+    Notes,
+    Commands,
+    Files,
+    Ai,
 }
 
-impl SplitLayout {
-    fn capacity(self) -> usize {
-        match self {
-            Self::Single => 1,
-            Self::SideBySide | Self::Stacked => 2,
-            Self::Columns => 4,
-        }
+impl Drawer {
+    fn width(self, available: f32) -> f32 {
+        let preferred = match self {
+            Self::Monitor => monitor::PANEL_WIDTH,
+            Self::Ai => 620.0,
+            _ => 720.0,
+        };
+        // Keep a usable terminal even with a narrow window; retain the fixed
+        // content width during animation and only reveal the viewport.
+        preferred.min((available - 280.0).max(200.0))
     }
+}
 
-    fn minimum(self) -> usize {
-        match self {
-            Self::Columns => 3,
-            other => other.capacity(),
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SplitDirection {
+    Right,
+    Down,
+}
 
-    fn visible(self, ordered: impl Iterator<Item = u64>, active: u64) -> Vec<u64> {
-        if self == Self::Single {
-            return vec![active];
-        }
-        let mut ids: Vec<_> = ordered.take(self.capacity()).collect();
-        if !ids.contains(&active) && ids.len() >= self.capacity() {
-            ids.pop();
-            ids.push(active);
-        }
-        ids
+fn split_axis(direction: SplitDirection) -> pane_grid::Axis {
+    match direction {
+        SplitDirection::Right => pane_grid::Axis::Vertical,
+        SplitDirection::Down => pane_grid::Axis::Horizontal,
     }
+}
+
+fn walk_panes(node: &pane_grid::Node, out: &mut Vec<pane_grid::Pane>) {
+    match node {
+        pane_grid::Node::Split { a, b, .. } => {
+            walk_panes(a, out);
+            walk_panes(b, out);
+        }
+        pane_grid::Node::Pane(pane) => out.push(*pane),
+    }
+}
+
+fn pane_order(state: &pane_grid::State<PaneState>) -> Vec<pane_grid::Pane> {
+    let mut order = Vec::new();
+    walk_panes(state.layout(), &mut order);
+    order.retain(|pane| state.get(*pane).is_some());
+    order
+}
+
+fn split_pane_state(
+    state: &mut pane_grid::State<PaneState>,
+    source: pane_grid::Pane,
+    direction: SplitDirection,
+    content: PaneState,
+) -> Option<pane_grid::Pane> {
+    state
+        .split(split_axis(direction), source, content)
+        .map(|(pane, _)| pane)
+}
+
+fn flush_panes(state: &pane_grid::State<PaneState>, active: Option<u64>) -> PaneState {
+    let mut tabs = Vec::new();
+    for pane in pane_order(state) {
+        if let Some(content) = state.get(pane) {
+            for id in &content.tabs {
+                if !tabs.contains(id) {
+                    tabs.push(*id);
+                }
+            }
+        }
+    }
+    let active = active
+        .filter(|id| tabs.contains(id))
+        .or_else(|| tabs.first().copied())
+        .unwrap_or(0);
+    PaneState { tabs, active }
 }
 
 const SSH_INPUT_ID: &str = "ssh-auth-prompt";
+const TAB_RENAME_INPUT_ID: &str = "terminal-tab-rename";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PaneSide {
-    Left,
-    Right,
+pub(crate) enum TabMenuAction {
+    Rename,
+    SplitRight,
+    SplitDown,
+    Close,
+    CloseOthers,
+    CloseAll,
 }
 
-struct Pane {
+struct PaneState {
     tabs: Vec<u64>,
     active: u64,
 }
 
-struct SplitPanes {
-    left: Pane,
-    right: Pane,
-}
-
-impl SplitPanes {
-    fn pane(&self, side: PaneSide) -> &Pane {
-        match side {
-            PaneSide::Left => &self.left,
-            PaneSide::Right => &self.right,
+impl PaneState {
+    fn new(active: u64) -> Self {
+        Self {
+            tabs: vec![active],
+            active,
         }
     }
 
-    fn pane_mut(&mut self, side: PaneSide) -> &mut Pane {
-        match side {
-            PaneSide::Left => &mut self.left,
-            PaneSide::Right => &mut self.right,
-        }
+    fn push_tab(&mut self, id: u64) {
+        self.tabs.push(id);
+        self.active = id;
     }
 
-    fn side_of(&self, id: u64) -> Option<PaneSide> {
-        if self.left.tabs.contains(&id) {
-            Some(PaneSide::Left)
-        } else if self.right.tabs.contains(&id) {
-            Some(PaneSide::Right)
-        } else {
-            None
-        }
-    }
-
-    /// Moves an existing tab to the other pane. Returns whether the source pane
-    /// became empty, in which case the caller collapses the split layout.
-    fn move_to_pane(&mut self, id: u64, target: PaneSide) -> Option<bool> {
-        let source = self.side_of(id)?;
-        if source == target {
-            return None;
-        }
-        let empty = {
-            let pane = self.pane_mut(source);
-            let index = pane.tabs.iter().position(|tab| *tab == id)?;
-            pane.tabs.remove(index);
-            if pane.active == id {
-                let next = pane
+    fn remove_tab(&mut self, id: u64) -> bool {
+        if let Some(index) = self.tabs.iter().position(|tab| *tab == id) {
+            self.tabs.remove(index);
+            if self.active == id {
+                self.active = self
                     .tabs
                     .get(index)
-                    .or_else(|| index.checked_sub(1).and_then(|index| pane.tabs.get(index)));
-                if let Some(next) = next {
-                    pane.active = *next;
-                }
+                    .or_else(|| index.checked_sub(1).and_then(|index| self.tabs.get(index)))
+                    .copied()
+                    .unwrap_or(0);
             }
-            pane.tabs.is_empty()
-        };
-        let pane = self.pane_mut(target);
-        pane.tabs.push(id);
-        pane.active = id;
-        Some(empty)
+        }
+        self.tabs.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.tabs.clear();
+        self.active = 0;
     }
 }
 
@@ -155,14 +181,20 @@ struct SessionPrompt {
     pending: ssh_prompt::Pending,
 }
 
+struct TabRename {
+    id: u64,
+    value: String,
+}
+
 pub(crate) struct Terminals {
     sessions: Vec<Session>,
-    layout: SplitLayout,
-    split_panes: Option<SplitPanes>,
+    panes: pane_grid::State<PaneState>,
     highlights: std::sync::Arc<super::terminal_highlights::Plan>,
     next_id: u64,
     last_selected: Option<u64>,
     monitor_visibility: Animation<bool>,
+    drawer: Drawer,
+    workspace_width: f32,
     monitor_frame: Instant,
     catalog: completion_catalog::Catalog,
     path_scan_started: bool,
@@ -170,9 +202,12 @@ pub(crate) struct Terminals {
     terminal_error: Option<String>,
     ssh_prompt: Option<SessionPrompt>,
     context_menu: Option<(u64, iced::Point, Size)>,
+    pane_bounds: tab_strip::PaneBounds,
     paste_policy: MultilinePaste,
     paste_generation: u64,
     pending_paste: Option<paste_prompt::Pending>,
+    renaming: Option<TabRename>,
+    rename_click_inside: Arc<AtomicBool>,
 }
 
 struct Session {
@@ -189,18 +224,28 @@ struct Session {
 pub(crate) enum Message {
     OpenWorkspace,
     Open,
-    OpenInPane(PaneSide),
+    OpenInPane(pane_grid::Pane),
     Select(u64),
-    Split(SplitLayout),
+    Split(SplitDirection),
+    MergePanes,
+    FocusPane(pane_grid::Pane),
+    PaneResized(pane_grid::ResizeEvent),
     MoveTab {
         id: u64,
         before: Option<u64>,
     },
     MoveTabToPane {
         id: u64,
-        side: PaneSide,
+        pane: pane_grid::Pane,
     },
     Close(u64),
+    TabMenuAction {
+        id: u64,
+        action: TabMenuAction,
+    },
+    TabRenameInput(String),
+    TabRenameCommit,
+    TabRenameCancel,
     TerminalEvent(Event),
     InsertCompletion(u64, Option<String>),
     LoadedExecutables(std::collections::BTreeSet<String>),
@@ -211,7 +256,8 @@ pub(crate) enum Message {
     EditSshInput(Secret),
     ConfirmSshPrompt,
     CancelSshPrompt,
-    ToggleMonitor,
+    ToggleDrawer(Drawer),
+    ResizeWorkspace(f32),
     RefreshMonitor,
     ToggleMonitorCollection,
     SelectMonitorTab(monitor::Tab),
@@ -238,10 +284,13 @@ pub(crate) enum Navigation {
 
 impl Terminals {
     pub(crate) fn new() -> Self {
+        let (panes, _) = pane_grid::State::new(PaneState {
+            tabs: Vec::new(),
+            active: 0,
+        });
         Self {
             sessions: Vec::new(),
-            layout: SplitLayout::default(),
-            split_panes: None,
+            panes,
             highlights: std::sync::Arc::new(
                 super::terminal_highlights::Plan::compile(&config::terminal_highlights())
                     .unwrap_or_default(),
@@ -249,6 +298,8 @@ impl Terminals {
             next_id: 1,
             last_selected: None,
             monitor_visibility: style::sidebar_animation(),
+            drawer: Drawer::Monitor,
+            workspace_width: 1100.0,
             monitor_frame: Instant::now(),
             catalog: completion_catalog::Catalog::default(),
             path_scan_started: false,
@@ -256,9 +307,12 @@ impl Terminals {
             terminal_error: None,
             ssh_prompt: None,
             context_menu: None,
+            pane_bounds: tab_strip::pane_bounds(),
             paste_policy: config::multiline_paste(),
             paste_generation: 0,
             pending_paste: None,
+            renaming: None,
+            rename_click_inside: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -355,6 +409,14 @@ impl Terminals {
         self.ssh_prompt.is_some()
     }
 
+    pub(crate) fn renaming(&self) -> bool {
+        self.renaming.is_some()
+    }
+
+    pub(crate) fn rename_click_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.rename_click_inside)
+    }
+
     pub(crate) fn update(
         &mut self,
         message: Message,
@@ -391,7 +453,10 @@ impl Terminals {
                     | Message::OpenInPane(_)
                     | Message::MoveTabToPane { .. }
                     | Message::Close(_)
+                    | Message::TabMenuAction { .. }
                     | Message::Split(_)
+                    | Message::MergePanes
+                    | Message::FocusPane(_)
             )
         {
             self.context_menu = None;
@@ -408,7 +473,10 @@ impl Terminals {
                     | Message::OpenInPane(_)
                     | Message::MoveTabToPane { .. }
                     | Message::Close(_)
+                    | Message::TabMenuAction { .. }
                     | Message::Split(_)
+                    | Message::MergePanes
+                    | Message::FocusPane(_)
             )
         {
             self.discard_paste();
@@ -603,80 +671,75 @@ impl Terminals {
                     self.open_local(light)
                 }
             }
-            Message::OpenInPane(side) => self.open_local_in(light, Some(side)),
+            Message::OpenInPane(pane) => self.open_local_in(light, Some(pane)),
             Message::Select(id) => {
                 self.set_pane_active(id);
                 Navigation::Select(id)
             }
-            Message::Split(layout) => {
-                let Some(id) = active else {
+            Message::Split(direction) => {
+                let Some(id) = active.or(self.last_selected) else {
                     return (Navigation::Stay, path_scan);
                 };
-                if self.ssh_prompt.is_some() {
+                let navigation = self.split_pane(id, direction, light, hosts);
+                return (navigation, path_scan);
+            }
+            Message::MergePanes => {
+                if self.panes.len() <= 1 {
                     return (Navigation::Stay, path_scan);
                 }
-                if layout == SplitLayout::SideBySide {
-                    if self.split_panes.is_some() {
-                        self.set_pane_active(id);
-                        return (Navigation::Select(id), path_scan);
-                    }
-                    let left_tabs: Vec<u64> = self
-                        .sessions
-                        .iter()
-                        .map(|session| session.terminal.id)
-                        .collect();
-                    let Some(copy) = self.duplicate_session(id, light, hosts) else {
-                        return (Navigation::Stay, path_scan);
-                    };
-                    self.layout = SplitLayout::SideBySide;
-                    self.split_panes = Some(SplitPanes {
-                        left: Pane {
-                            tabs: left_tabs,
-                            active: id,
-                        },
-                        right: Pane {
-                            tabs: vec![copy],
-                            active: copy,
-                        },
-                    });
-                    return (Navigation::Select(id), path_scan);
+                let active = active.or(self.last_selected);
+                let merged = flush_panes(&self.panes, active);
+                let selected = merged.active;
+                let (mut panes, _) = pane_grid::State::new(merged);
+                std::mem::swap(&mut self.panes, &mut panes);
+                if let Ok(mut bounds) = self.pane_bounds.lock() {
+                    bounds.clear();
                 }
-                self.split_panes = None;
-                while self.sessions.len() < layout.minimum() {
-                    if !matches!(self.open_local_in(light, None), Navigation::Select(_)) {
-                        break;
-                    }
+                return (
+                    if selected == 0 {
+                        Navigation::Stay
+                    } else {
+                        Navigation::Select(selected)
+                    },
+                    path_scan,
+                );
+            }
+            Message::FocusPane(pane) => {
+                if self.ssh_prompt.is_some()
+                    || self.pending_paste.is_some()
+                    || self.renaming.is_some()
+                {
+                    return (Navigation::Stay, Task::none());
                 }
-                self.layout = layout;
-                return (Navigation::Select(id), path_scan);
+                let Some(id) = self.panes.get(pane).map(|content| content.active) else {
+                    return (Navigation::Stay, Task::none());
+                };
+                if id != 0 && active != Some(id) && self.has_session(id) {
+                    Navigation::Select(id)
+                } else {
+                    Navigation::Stay
+                }
+            }
+            Message::PaneResized(event) => {
+                self.panes.resize(event.split, event.ratio);
+                Navigation::Stay
             }
             Message::MoveTab { id, before } => {
                 let before_target = self.monitor_target(active);
-                if let Some(panes) = &mut self.split_panes {
-                    if let Some(side) = panes.side_of(id) {
-                        let pane = panes.pane_mut(side);
-                        tab_strip::move_tab(&mut pane.tabs, id, before, |id| *id);
-                    }
-                } else {
-                    tab_strip::move_tab(&mut self.sessions, id, before, |s| s.terminal.id);
+                if let Some(pane) = self.pane_of(id)
+                    && let Some(content) = self.panes.get_mut(pane)
+                {
+                    tab_strip::move_tab(&mut content.tabs, id, before, |id| *id);
                 }
                 if before_target != self.monitor_target(active) {
                     return (Navigation::Stay, self.refresh_monitor(active));
                 }
                 Navigation::Stay
             }
-            Message::MoveTabToPane { id, side } => {
+            Message::MoveTabToPane { id, pane } => {
                 let before_target = self.monitor_target(active);
-                let Some(empty) = self
-                    .split_panes
-                    .as_mut()
-                    .and_then(|panes| panes.move_to_pane(id, side))
-                else {
+                if !self.move_tab_to_pane(id, pane) {
                     return (Navigation::Stay, Task::none());
-                };
-                if empty {
-                    self.split_panes = None;
-                    self.layout = SplitLayout::Single;
                 }
                 let after_target = self.monitor_target(Some(id));
                 let task = if before_target != after_target {
@@ -692,6 +755,86 @@ impl Terminals {
                     return (next, self.refresh_monitor_if_changed(active));
                 }
                 next
+            }
+            Message::TabMenuAction { id, action } => {
+                if !self.has_session(id) {
+                    return (Navigation::Stay, path_scan);
+                }
+                self.context_menu = None;
+                let navigation = match action {
+                    TabMenuAction::Rename => {
+                        let Some(session) = self
+                            .sessions
+                            .iter()
+                            .find(|session| session.terminal.id == id)
+                        else {
+                            return (Navigation::Stay, path_scan);
+                        };
+                        let value = session.title.clone();
+                        self.renaming = Some(TabRename { id, value });
+                        return (
+                            Navigation::Stay,
+                            Task::batch([
+                                path_scan,
+                                iced::widget::operation::focus(iced::widget::Id::new(
+                                    TAB_RENAME_INPUT_ID,
+                                )),
+                            ]),
+                        );
+                    }
+                    TabMenuAction::SplitRight => {
+                        let navigation = self.split_pane(id, SplitDirection::Right, light, hosts);
+                        return (navigation, path_scan);
+                    }
+                    TabMenuAction::SplitDown => {
+                        let navigation = self.split_pane(id, SplitDirection::Down, light, hosts);
+                        return (navigation, path_scan);
+                    }
+                    TabMenuAction::Close => self.close_terminal(id, true, active, hosts),
+                    TabMenuAction::CloseOthers => self.close_other_tabs(id, hosts),
+                    TabMenuAction::CloseAll => self.close_all_tabs(id, hosts),
+                };
+                if matches!(navigation, Navigation::Stay) {
+                    return (
+                        navigation,
+                        Task::batch([path_scan, self.refresh_monitor_if_changed(active)]),
+                    );
+                }
+                navigation
+            }
+            Message::TabRenameInput(value) => {
+                if let Some(rename) = &mut self.renaming {
+                    rename.value = value;
+                }
+                Navigation::Stay
+            }
+            Message::TabRenameCommit => {
+                if let Some(rename) = self.renaming.take() {
+                    if let Some(session) = self
+                        .sessions
+                        .iter_mut()
+                        .find(|session| session.terminal.id == rename.id)
+                    {
+                        let title = rename.value.trim();
+                        if !title.is_empty() {
+                            session.title = title.to_owned();
+                        }
+                    }
+                    return (
+                        Navigation::Stay,
+                        Task::batch([path_scan, self.focus(rename.id).unwrap_or_else(Task::none)]),
+                    );
+                }
+                Navigation::Stay
+            }
+            Message::TabRenameCancel => {
+                if let Some(rename) = self.renaming.take() {
+                    return (
+                        Navigation::Stay,
+                        Task::batch([path_scan, self.focus(rename.id).unwrap_or_else(Task::none)]),
+                    );
+                }
+                Navigation::Stay
             }
             Message::SurfaceReady(id, size) => {
                 if active.is_some_and(|active| self.visible_ids(active).contains(&id))
@@ -782,9 +925,7 @@ impl Terminals {
                 if matches!(&command, BackendCommand::Write(_))
                     && (self.pending_paste.is_some()
                         || self.ssh_prompt.is_some()
-                        || (self.layout != SplitLayout::Single
-                            && active.is_some()
-                            && active != Some(id)))
+                        || (self.panes.len() > 1 && active.is_some() && active != Some(id)))
                 {
                     return (Navigation::Stay, Task::none());
                 }
@@ -817,8 +958,7 @@ impl Terminals {
                                     }
                                 }
                                 BackendCommand::Write(bytes) if active == Some(id) => {
-                                    if session.ssh.is_none()
-                                        && matches!(bytes.as_slice(), [b'\r' | b'\n'])
+                                    if matches!(bytes.as_slice(), [b'\r' | b'\n'])
                                         && let Some(line) = session.line.entered()
                                     {
                                         self.catalog.record(line);
@@ -871,15 +1011,12 @@ impl Terminals {
                 Some(prompt) => self.close_terminal(prompt.session, true, active, hosts),
                 None => Navigation::Stay,
             },
-            Message::ToggleMonitor => {
-                let open = !self.monitor_visibility.value();
-                self.monitor_frame = Instant::now();
-                self.monitor_visibility.go_mut(open, self.monitor_frame);
-                if open {
-                    self.monitor.sync(self.monitor_target(active));
-                } else {
-                    self.monitor.set_collecting(false);
-                }
+            Message::ToggleDrawer(drawer) => {
+                self.toggle_drawer(drawer, active);
+                Navigation::Stay
+            }
+            Message::ResizeWorkspace(width) => {
+                self.workspace_width = width;
                 Navigation::Stay
             }
             Message::SelectMonitorTab(tab) => {
@@ -890,12 +1027,12 @@ impl Terminals {
                 self.monitor.sort = sort;
                 Navigation::Stay
             }
-            Message::RefreshMonitor if self.monitor_visibility.value() => {
+            Message::RefreshMonitor if self.monitor_open() => {
                 return (Navigation::Stay, self.refresh_monitor(active));
             }
             Message::RefreshMonitor => Navigation::Stay,
             Message::ToggleMonitorCollection => {
-                if self.monitor_visibility.value() && active.is_some() {
+                if self.monitor_open() && active.is_some() {
                     let enable = !self.monitor.collecting();
                     self.monitor.set_collecting(enable);
                     if enable {
@@ -909,9 +1046,7 @@ impl Terminals {
                 request,
                 result,
             } => {
-                let visible = self.monitor_visibility.value()
-                    && active.is_some()
-                    && self.ssh_prompt.is_none();
+                let visible = self.monitor_open() && active.is_some() && self.ssh_prompt.is_none();
                 if visible {
                     self.monitor.sync(self.monitor_target(active));
                 } else {
@@ -930,28 +1065,142 @@ impl Terminals {
         (navigation, Task::batch([path_scan, completion_refresh]))
     }
 
-    fn set_pane_active(&mut self, id: u64) {
-        if let Some(panes) = &mut self.split_panes
-            && let Some(side) = panes.side_of(id)
+    fn tab_scope(&self, id: u64) -> Option<Vec<u64>> {
+        let pane = self.pane_of(id)?;
+        self.panes.get(pane).map(|content| content.tabs.clone())
+    }
+
+    fn pane_of(&self, id: u64) -> Option<pane_grid::Pane> {
+        self.panes
+            .iter()
+            .find_map(|(pane, content)| content.tabs.contains(&id).then_some(*pane))
+    }
+
+    fn focused_pane(&self) -> Option<pane_grid::Pane> {
+        self.last_selected
+            .and_then(|id| self.pane_of(id))
+            .or_else(|| {
+                pane_order(&self.panes).into_iter().find(|pane| {
+                    self.panes
+                        .get(*pane)
+                        .is_some_and(|content| !content.tabs.is_empty())
+                })
+            })
+            .or_else(|| pane_order(&self.panes).into_iter().next())
+    }
+
+    fn add_tab_to_pane(&mut self, pane: Option<pane_grid::Pane>, id: u64) {
+        let pane = pane
+            .filter(|pane| self.panes.get(*pane).is_some())
+            .or_else(|| self.focused_pane())
+            .or_else(|| pane_order(&self.panes).into_iter().next());
+        if let Some(pane) = pane
+            && let Some(content) = self.panes.get_mut(pane)
         {
-            panes.pane_mut(side).active = id;
+            content.push_tab(id);
         }
     }
 
-    fn focused_pane_side(&self) -> Option<PaneSide> {
-        let panes = self.split_panes.as_ref()?;
-        Some(
-            self.last_selected
-                .and_then(|id| panes.side_of(id))
-                .unwrap_or(PaneSide::Left),
-        )
+    fn split_pane(
+        &mut self,
+        id: u64,
+        direction: SplitDirection,
+        light: bool,
+        hosts: &mut Library,
+    ) -> Navigation {
+        if self.ssh_prompt.is_some() || self.pending_paste.is_some() {
+            return Navigation::Stay;
+        }
+        let Some(source) = self.pane_of(id) else {
+            return Navigation::Stay;
+        };
+        let Some(copy) = self.duplicate_session(id, light, hosts) else {
+            return Navigation::Stay;
+        };
+        if split_pane_state(&mut self.panes, source, direction, PaneState::new(copy)).is_none() {
+            if let Some(index) = self
+                .sessions
+                .iter()
+                .position(|session| session.terminal.id == copy)
+            {
+                drop(self.sessions.remove(index));
+            }
+            return Navigation::Stay;
+        }
+        self.last_selected = Some(copy);
+        Navigation::Select(copy)
     }
 
-    fn insert_into_pane(&mut self, side: PaneSide, id: u64) {
-        if let Some(panes) = &mut self.split_panes {
-            let pane = panes.pane_mut(side);
-            pane.tabs.push(id);
-            pane.active = id;
+    fn move_tab_to_pane(&mut self, id: u64, target: pane_grid::Pane) -> bool {
+        let Some(source) = self.pane_of(id) else {
+            return false;
+        };
+        if source == target || self.panes.get(target).is_none() {
+            return false;
+        }
+        let empty = self
+            .panes
+            .get_mut(source)
+            .map(|content| content.remove_tab(id))
+            .unwrap_or(false);
+        if empty && self.panes.len() > 1 {
+            let _ = self.panes.close(source);
+        }
+        if let Some(content) = self.panes.get_mut(target) {
+            content.push_tab(id);
+        }
+        true
+    }
+
+    fn close_other_tabs(&mut self, id: u64, hosts: &mut Library) -> Navigation {
+        let Some(scope) = self.tab_scope(id) else {
+            return Navigation::Stay;
+        };
+        for target in scope.into_iter().filter(|target| *target != id) {
+            let _ = self.close_terminal(target, true, Some(target), hosts);
+        }
+        if self.has_session(id) {
+            self.last_selected = Some(id);
+            self.set_pane_active(id);
+            Navigation::Select(id)
+        } else {
+            Navigation::Stay
+        }
+    }
+
+    fn close_all_tabs(&mut self, id: u64, hosts: &mut Library) -> Navigation {
+        let Some(scope) = self.tab_scope(id) else {
+            return Navigation::Stay;
+        };
+        let source = self.pane_of(id);
+        let fallback = pane_order(&self.panes)
+            .into_iter()
+            .filter(|pane| Some(*pane) != source)
+            .find_map(|pane| {
+                self.panes
+                    .get(pane)
+                    .and_then(|content| (!content.tabs.is_empty()).then_some(content.active))
+            });
+        for target in scope {
+            let _ = self.close_terminal(target, true, Some(target), hosts);
+        }
+        let next = fallback
+            .filter(|id| self.has_session(*id))
+            .or_else(|| self.sessions.first().map(|session| session.terminal.id));
+        if let Some(next) = next {
+            self.last_selected = Some(next);
+            self.set_pane_active(next);
+            Navigation::Select(next)
+        } else {
+            Navigation::Hosts
+        }
+    }
+
+    fn set_pane_active(&mut self, id: u64) {
+        if let Some(pane) = self.pane_of(id)
+            && let Some(content) = self.panes.get_mut(pane)
+        {
+            content.active = id;
         }
     }
 
@@ -959,13 +1208,13 @@ impl Terminals {
         self.open_local_in(light, None)
     }
 
-    fn open_local_in(&mut self, light: bool, side: Option<PaneSide>) -> Navigation {
-        let side = side.or_else(|| self.focused_pane_side());
+    fn open_local_in(&mut self, light: bool, pane: Option<pane_grid::Pane>) -> Navigation {
+        let pane = pane
+            .filter(|pane| self.panes.get(*pane).is_some())
+            .or_else(|| self.focused_pane());
         match self.open_local_session(light) {
             Ok(id) => {
-                if let Some(side) = side {
-                    self.insert_into_pane(side, id);
-                }
+                self.add_tab_to_pane(pane, id);
                 Navigation::Select(id)
             }
             Err(error) => {
@@ -994,49 +1243,68 @@ impl Terminals {
     }
 
     fn duplicate_session(&mut self, id: u64, light: bool, hosts: &mut Library) -> Option<u64> {
-        let host = self
-            .sessions
-            .iter()
-            .find(|session| session.terminal.id == id)?
-            .ssh
-            .as_ref()
-            .map(|(request, _)| request.saved_host());
-        let Some(host) = host else {
-            return match self.open_local_session(light) {
-                Ok(id) => Some(id),
+        let (host, source_title) = {
+            let session = self
+                .sessions
+                .iter()
+                .find(|session| session.terminal.id == id)?;
+            (
+                session
+                    .ssh
+                    .as_ref()
+                    .map(|(request, _)| request.saved_host()),
+                session.title.clone(),
+            )
+        };
+        let id = if let Some(host) = host {
+            let Some(mut request) = hosts.mcp_connect(host) else {
+                self.terminal_error =
+                    Some("无法复制当前 SSH 标签：主机不存在或连接信息不完整。".into());
+                return None;
+            };
+            let credential = std::mem::take(&mut request.credential);
+            match SshSession::open(self.next_id, &request.endpoint, &request.hops, credential) {
+                Ok((terminal, ssh)) => {
+                    let hook = ssh
+                        .prompt_marker()
+                        .map(|marker| crate::system::terminal::remote_prompt(marker.to_owned()));
+                    let id = self.add_terminal(
+                        terminal,
+                        source_title.clone(),
+                        Some((request, ssh)),
+                        light,
+                    );
+                    if let Some(hook) = hook
+                        && let Some(session) = self.sessions.last_mut()
+                    {
+                        session.prompt_hook = Some(hook);
+                    }
+                    id
+                }
+                Err(error) => {
+                    let error = format!("无法启动系统 OpenSSH。{error}");
+                    hosts.record(&request, ConnectionResult::Failed(error.clone()));
+                    self.terminal_error = Some(error);
+                    return None;
+                }
+            }
+        } else {
+            match self.open_local_session(light) {
+                Ok(id) => id,
                 Err(error) => {
                     self.terminal_error = Some(format!("无法打开本地终端。{error}"));
-                    None
+                    return None;
                 }
-            };
-        };
-        let Some(mut request) = hosts.mcp_connect(host) else {
-            self.terminal_error =
-                Some("无法复制当前 SSH 标签：主机不存在或连接信息不完整。".into());
-            return None;
-        };
-        let credential = std::mem::take(&mut request.credential);
-        match SshSession::open(self.next_id, &request.endpoint, &request.hops, credential) {
-            Ok((terminal, ssh)) => {
-                let hook = ssh
-                    .prompt_marker()
-                    .map(|marker| crate::system::terminal::remote_prompt(marker.to_owned()));
-                let id =
-                    self.add_terminal(terminal, request.title.clone(), Some((request, ssh)), light);
-                if let Some(hook) = hook
-                    && let Some(session) = self.sessions.last_mut()
-                {
-                    session.prompt_hook = Some(hook);
-                }
-                Some(id)
             }
-            Err(error) => {
-                let error = format!("无法启动系统 OpenSSH。{error}");
-                hosts.record(&request, ConnectionResult::Failed(error.clone()));
-                self.terminal_error = Some(error);
-                None
-            }
+        };
+        if let Some(session) = self
+            .sessions
+            .iter_mut()
+            .find(|session| session.terminal.id == id)
+        {
+            session.title = source_title;
         }
+        Some(id)
     }
 
     fn confirm_prompt(&mut self, active: Option<u64>) -> Navigation {
@@ -1099,9 +1367,7 @@ impl Terminals {
                 {
                     session.prompt_hook = Some(hook);
                 }
-                if let Some(side) = self.focused_pane_side() {
-                    self.insert_into_pane(side, id);
-                }
+                self.add_tab_to_pane(None, id);
                 Navigation::Select(id)
             }
             Err(error) => {
@@ -1193,6 +1459,9 @@ impl Terminals {
         else {
             return Navigation::Stay;
         };
+        if self.renaming.as_ref().is_some_and(|rename| rename.id == id) {
+            self.renaming = None;
+        }
         if self
             .ssh_prompt
             .as_ref()
@@ -1200,23 +1469,23 @@ impl Terminals {
         {
             self.ssh_prompt = None;
         }
-        let pane_close = self.split_panes.as_ref().and_then(|panes| {
-            let side = panes.side_of(id)?;
-            let pane = panes.pane(side);
-            let index = pane.tabs.iter().position(|tab| *tab == id)?;
-            if pane.tabs.len() == 1 {
-                let other = match side {
-                    PaneSide::Left => &panes.right,
-                    PaneSide::Right => &panes.left,
-                };
-                Some((side, true, Some(other.active)))
+        let pane = self.pane_of(id);
+        let pane_becomes_empty = pane
+            .and_then(|pane| self.panes.get(pane))
+            .is_some_and(|content| content.tabs.len() == 1);
+        let pane_neighbor = pane.and_then(|pane| {
+            let content = self.panes.get(pane)?;
+            if content.tabs.len() <= 1 {
+                return None;
+            }
+            let index = content.tabs.iter().position(|tab| *tab == id)?;
+            if index + 1 < content.tabs.len() {
+                content.tabs.get(index + 1).copied()
             } else {
-                let neighbor = if index + 1 < pane.tabs.len() {
-                    pane.tabs[index + 1]
-                } else {
-                    pane.tabs[index - 1]
-                };
-                Some((side, false, Some(neighbor)))
+                index
+                    .checked_sub(1)
+                    .and_then(|index| content.tabs.get(index))
+                    .copied()
             }
         });
         let Session {
@@ -1236,40 +1505,54 @@ impl Terminals {
             hosts.record(request, result);
         }
         drop(terminal);
-        if let Some((side, empty, neighbor)) = pane_close {
-            if let Some(panes) = &mut self.split_panes {
-                let pane = panes.pane_mut(side);
-                pane.tabs.retain(|tab| *tab != id);
-                if !empty
-                    && pane.active == id
-                    && let Some(neighbor) = neighbor
-                {
-                    pane.active = neighbor;
+        let mut sibling_active = None;
+        if let Some(pane) = pane {
+            if pane_becomes_empty {
+                if self.panes.len() > 1 {
+                    if let Some((_, sibling)) = self.panes.close(pane) {
+                        sibling_active = self
+                            .panes
+                            .get(sibling)
+                            .map(|content| content.active)
+                            .filter(|id| *id != 0);
+                    }
+                } else if let Some(content) = self.panes.get_mut(pane) {
+                    content.clear();
+                }
+            } else if let Some(content) = self.panes.get_mut(pane) {
+                content.tabs.retain(|tab| *tab != id);
+                if content.active == id {
+                    content.active = pane_neighbor
+                        .or_else(|| content.tabs.first().copied())
+                        .unwrap_or(0);
                 }
             }
-            if empty {
-                self.split_panes = None;
-                self.layout = SplitLayout::Single;
-            }
-            if active == Some(id) {
-                if return_to_hosts {
-                    return Navigation::Hosts;
-                }
-                if let Some(neighbor) = neighbor {
-                    return Navigation::Select(neighbor);
-                }
-            }
-            if self.sessions.is_empty() && active == Some(id) {
+        }
+        let closing_active = active == Some(id);
+        if closing_active {
+            if return_to_hosts {
                 return Navigation::Hosts;
             }
-            return Navigation::Stay;
-        }
-        if active == Some(id) {
-            let neighbor = self.sessions.get(index).or_else(|| self.sessions.last());
-            if !return_to_hosts && let Some(neighbor) = neighbor {
-                return Navigation::Select(neighbor.terminal.id);
+            let next = pane_neighbor
+                .filter(|id| self.has_session(*id))
+                .or_else(|| sibling_active.filter(|id| self.has_session(*id)))
+                .or_else(|| {
+                    if pane.is_some() && pane_becomes_empty {
+                        self.focused_pane()
+                            .filter(|pane| self.panes.get(*pane).is_some())
+                            .and_then(|pane| self.panes.get(pane))
+                            .map(|content| content.active)
+                            .filter(|id| *id != 0 && self.has_session(*id))
+                    } else {
+                        None
+                    }
+                });
+            if let Some(next) = next {
+                return Navigation::Select(next);
             }
-            return Navigation::Hosts;
+            if self.sessions.is_empty() {
+                return Navigation::Hosts;
+            }
         }
         Navigation::Stay
     }
@@ -1304,6 +1587,38 @@ impl Terminals {
         })
     }
 
+    fn toggle_drawer(&mut self, drawer: Drawer, active: Option<u64>) {
+        let open = !self.monitor_visibility.value() || self.drawer != drawer;
+        self.drawer = drawer;
+        self.monitor_frame = Instant::now();
+        self.monitor_visibility.go_mut(open, self.monitor_frame);
+        if self.monitor_open() {
+            self.monitor.sync(self.monitor_target(active));
+        } else {
+            self.monitor.set_collecting(false);
+        }
+    }
+
+    pub(crate) fn drawer(&self) -> Drawer {
+        self.drawer
+    }
+
+    pub(crate) fn open_drawer(&self) -> Option<Drawer> {
+        self.monitor_visibility.value().then_some(self.drawer)
+    }
+
+    fn monitor_open(&self) -> bool {
+        self.open_drawer() == Some(Drawer::Monitor)
+    }
+
+    pub(crate) fn drawer_rendering(&self) -> bool {
+        self.monitor_visibility.value() || self.monitor_animating()
+    }
+
+    pub(crate) fn drawer_width(&self) -> f32 {
+        self.drawer.width(self.workspace_width)
+    }
+
     pub(crate) fn monitor_animating(&self) -> bool {
         self.monitor_visibility.is_animating(self.monitor_frame)
     }
@@ -1321,7 +1636,7 @@ impl Terminals {
     }
 
     pub(crate) fn refresh_monitor(&mut self, active: Option<u64>) -> Task<Message> {
-        if !self.monitor_visibility.value() || self.ssh_prompt.is_some() {
+        if !self.monitor_open() || self.ssh_prompt.is_some() {
             return Task::none();
         }
         let target_id = self.monitor_target(active);
@@ -1367,7 +1682,7 @@ impl Terminals {
             );
         }
         if self.monitor.collecting()
-            && self.monitor_visibility.value()
+            && self.monitor_open()
             && active.is_some()
             && self.ssh_prompt.is_none()
         {
@@ -1408,130 +1723,138 @@ impl Terminals {
         ))
     }
 
-    fn visible_ids(&self, id: u64) -> Vec<u64> {
-        if self.layout == SplitLayout::SideBySide
-            && let Some(panes) = &self.split_panes
-        {
-            return vec![panes.left.active, panes.right.active];
-        }
-        self.layout
-            .visible(self.sessions.iter().map(|session| session.terminal.id), id)
+    fn visible_ids(&self, _active: u64) -> Vec<u64> {
+        pane_order(&self.panes)
+            .into_iter()
+            .filter_map(|pane| self.panes.get(pane))
+            .filter(|content| !content.tabs.is_empty())
+            .map(|content| content.active)
+            .collect()
     }
 
     fn monitor_target(&self, active: Option<u64>) -> Option<u64> {
         let id = active?;
-        if self.layout == SplitLayout::Single {
-            Some(id)
-        } else if let Some(panes) = &self.split_panes {
-            panes.left.tabs.first().copied()
-        } else {
-            self.sessions.first().map(|session| session.terminal.id)
+        let order = pane_order(&self.panes);
+        if order.len() <= 1 {
+            return Some(id);
         }
+        order
+            .into_iter()
+            .find_map(|pane| {
+                self.panes
+                    .get(pane)
+                    .and_then(|content| content.tabs.first().copied())
+            })
+            .or(Some(id))
     }
 
-    pub(crate) fn view(
-        &self,
+    pub(crate) fn view<'a, M: 'a>(
+        &'a self,
         id: u64,
         commands: &Commands,
         shortcuts: iced_term::TerminalShortcuts,
-    ) -> Option<Element<'_, Message>> {
+        map: fn(Message) -> M,
+        shortcut_content: Option<Element<'a, M>>,
+    ) -> Option<Element<'a, M>> {
         self.sessions
             .iter()
             .find(|session| session.terminal.id == id)?;
-        let panes: Element<'_, Message> = if self.layout == SplitLayout::SideBySide
-            && let Some(split) = &self.split_panes
-        {
-            row![
-                self.pane_view(&split.left, PaneSide::Left, id, commands, shortcuts),
-                self.pane_view(&split.right, PaneSide::Right, id, commands, shortcuts),
-            ]
+        if let Ok(mut bounds) = self.pane_bounds.lock() {
+            bounds.retain(|pane, _| self.panes.get(*pane).is_some());
+        }
+        let single = self.panes.len() == 1;
+        let panes: Element<'_, Message> =
+            pane_grid::PaneGrid::new(&self.panes, |pane, content, _maximized| {
+                pane_grid::Content::new(
+                    self.pane_view(pane, content, id, commands, shortcuts, !single),
+                )
+            })
             .spacing(6)
-            .height(Fill)
-            .width(Fill)
-            .into()
-        } else {
-            let visible = self.visible_ids(id);
-            let panes = visible.iter().filter_map(|pane| {
-                let session = self.sessions.iter().find(|s| s.terminal.id == *pane)?;
-                Some((
-                    *pane,
-                    self.render_pane(session, id == *pane, visible.len() > 1, commands, shortcuts),
-                ))
-            });
-            if self.layout == SplitLayout::Stacked {
-                iced::widget::keyed_column(panes)
-                    .spacing(6)
-                    .height(Fill)
-                    .width(Fill)
-                    .into()
-            } else {
-                row(panes.map(|(_, pane)| pane))
-                    .spacing(6)
-                    .height(Fill)
-                    .width(Fill)
-                    .into()
-            }
-        };
+            .on_click(Message::FocusPane)
+            .on_resize(4.0, Message::PaneResized)
+            .into();
         let progress = self
             .monitor_visibility
             .interpolate(0.0_f32, 1.0, self.monitor_frame)
             .clamp(0.0, 1.0);
-        let mut workspace = row![panes].height(Fill);
-        if progress > 0.0
-            && let Some(target) = self.monitor_target(Some(id))
-            && let Some(session) = self.sessions.iter().find(|s| s.terminal.id == target)
-        {
-            let label = if self.layout == SplitLayout::Single && session.ssh.is_none() {
-                "本机"
-            } else {
-                session.title.as_str()
+        let mut workspace = row![panes.map(map)].height(Fill);
+        if progress > 0.0 {
+            let content = match self.drawer {
+                Drawer::Monitor => self.monitor_target(Some(id)).and_then(|target| {
+                    let session = self.sessions.iter().find(|s| s.terminal.id == target)?;
+                    let label = if single && session.ssh.is_none() {
+                        "本机"
+                    } else {
+                        session.title.as_str()
+                    };
+                    Some(self.monitor.view(target, label).map(map))
+                }),
+                _ => shortcut_content,
             };
-            // Like the host details drawer, reveal the fixed-width content
-            // from the right without relaying out the monitor cards.
-            let drawer = scrollable(self.monitor.view(target, label))
-                .direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::hidden(),
-                ))
-                .width(monitor::PANEL_WIDTH * progress)
-                .height(Fill);
-            workspace = workspace.spacing(8.0 * progress).push(drawer);
+            if let Some(content) = content {
+                let width = self.drawer_width();
+                let content_width = if self.drawer == Drawer::Monitor {
+                    monitor::PANEL_WIDTH
+                } else {
+                    width
+                };
+                let drawer = scrollable(container(content).width(content_width).height(Fill))
+                    .direction(scrollable::Direction::Horizontal(
+                        scrollable::Scrollbar::hidden(),
+                    ))
+                    .width(width * progress)
+                    .height(Fill);
+                workspace = workspace.spacing(8.0 * progress).push(drawer);
+            }
         }
-        let tabs: Element<'_, Message> = if self.layout == SplitLayout::SideBySide {
-            Space::new().width(Fill).into()
+        let tabs: Element<'_, Message> = if single {
+            pane_order(&self.panes)
+                .first()
+                .and_then(|pane| {
+                    self.panes
+                        .get(*pane)
+                        .map(|content| self.pane_tabs(*pane, content))
+                })
+                .unwrap_or_else(|| Space::new().width(Fill).into())
         } else {
-            self.tabs(id)
+            Space::new().width(Fill).into()
         };
+        let mut toolbar = row![
+            tabs,
+            self.split_controls(),
+            terminal_icon_button(
+                Icon::ArrowDownToLine,
+                "回到底部",
+                Message::Latest(id),
+                false
+            ),
+        ]
+        .align_y(iced::Center)
+        .spacing(8);
+        for (drawer, symbol, label) in [
+            (Drawer::Monitor, Icon::Activity, "系统监控"),
+            (Drawer::Notes, Icon::Notebook, "笔记"),
+            (Drawer::Commands, Icon::Code, "命令库"),
+            (Drawer::Files, Icon::Folder, "文件"),
+            (Drawer::Ai, Icon::Sparkles, "AI 助手"),
+        ] {
+            toolbar = toolbar.push(terminal_icon_button(
+                symbol,
+                label,
+                Message::ToggleDrawer(drawer),
+                self.open_drawer() == Some(drawer),
+            ));
+        }
+        let toolbar: Element<'_, Message> = toolbar.into();
         Some(
-            column![]
-                .push(
-                    container(
-                        row![
-                            tabs,
-                            self.split_controls(),
-                            terminal_icon_button(
-                                Icon::ArrowDownToLine,
-                                "回到底部",
-                                Message::Latest(id),
-                                false,
-                            ),
-                            terminal_icon_button(
-                                Icon::Activity,
-                                if self.monitor_visibility.value() {
-                                    "隐藏监控"
-                                } else {
-                                    "显示监控"
-                                },
-                                Message::ToggleMonitor,
-                                self.monitor_visibility.value(),
-                            ),
-                        ]
-                        .align_y(iced::Center)
-                        .spacing(8),
-                    )
-                    .padding([2, 12]),
-                )
-                .push(workspace)
-                .into(),
+            sensor(
+                column![container(toolbar.map(map)).padding([2, 12]), workspace]
+                    .width(Fill)
+                    .height(Fill),
+            )
+            .on_show(move |size| map(Message::ResizeWorkspace(size.width)))
+            .on_resize(move |size| map(Message::ResizeWorkspace(size.width)))
+            .into(),
         )
     }
 
@@ -1539,7 +1862,6 @@ impl Terminals {
         &self,
         session: &'a Session,
         active: bool,
-        split: bool,
         commands: &Commands,
         shortcuts: iced_term::TerminalShortcuts,
     ) -> Element<'a, Message> {
@@ -1550,19 +1872,8 @@ impl Terminals {
         } else {
             self.terminal_view(&session.terminal, false, false, false, shortcuts)
         };
-        let mut body = column![].width(Fill).height(Fill);
-        if split {
-            let id = session.terminal.id;
-            body = body.push(
-                button(style::raw_caption(session.title.clone()).wrapping(Wrapping::WordOrGlyph))
-                    .width(Fill)
-                    .padding([2, 6])
-                    .style(if active { selected } else { quiet })
-                    .on_press(Message::Select(id)),
-            );
-        }
         style::panel::continuous(
-            container(body.push(terminal))
+            container(terminal)
                 .padding(8)
                 .width(Fill)
                 .height(Fill)
@@ -1574,38 +1885,37 @@ impl Terminals {
 
     fn pane_view<'a>(
         &'a self,
-        pane: &'a Pane,
-        side: PaneSide,
+        pane: pane_grid::Pane,
+        content: &'a PaneState,
         focused_id: u64,
         commands: &Commands,
         shortcuts: iced_term::TerminalShortcuts,
+        show_tabs: bool,
     ) -> Element<'a, Message> {
         let Some(session) = self
             .sessions
             .iter()
-            .find(|session| session.terminal.id == pane.active)
+            .find(|session| session.terminal.id == content.active)
         else {
             return Space::new().width(Fill).height(Fill).into();
         };
-        column![
-            self.pane_tabs(side, pane),
-            self.render_pane(
-                session,
-                pane.active == focused_id,
-                false,
-                commands,
-                shortcuts,
-            ),
-        ]
-        .spacing(6)
-        .height(Fill)
-        .width(Fill)
-        .into()
+        let mut body = column![];
+        if show_tabs {
+            body = body.push(self.pane_tabs(pane, content));
+        }
+        let body: Element<'a, Message> = body
+            .push(self.render_pane(session, content.active == focused_id, commands, shortcuts))
+            .spacing(6)
+            .height(Fill)
+            .width(Fill)
+            .into();
+        tab_strip::track_pane(body, pane, Arc::clone(&self.pane_bounds))
     }
 
-    fn pane_tabs(&self, side: PaneSide, pane: &Pane) -> Element<'_, Message> {
-        let active = pane.active;
-        let items = pane.tabs.iter().fold(row![].spacing(6), |tabs, id| {
+    fn pane_tabs(&self, pane: pane_grid::Pane, content: &PaneState) -> Element<'_, Message> {
+        let active = content.active;
+        let renaming = self.renaming.as_ref();
+        let items = content.tabs.iter().fold(row![].spacing(6), |tabs, id| {
             let Some(session) = self
                 .sessions
                 .iter()
@@ -1613,16 +1923,31 @@ impl Terminals {
             else {
                 return tabs;
             };
-            let style = if *id == active { selected } else { quiet };
+            let tab_style = if *id == active { selected } else { quiet };
             let mut label = session.title.chars().take(24).collect::<String>();
             if session.title.chars().count() > 24 {
                 label.push('…');
             }
+            let title: Element<'_, Message> = if renaming.is_some_and(|rename| rename.id == *id) {
+                let value = renaming
+                    .map(|rename| rename.value.as_str())
+                    .unwrap_or_default();
+                let input = style::ui_input("重命名标签", value)
+                    .id(iced::widget::Id::new(TAB_RENAME_INPUT_ID))
+                    .on_input(Message::TabRenameInput)
+                    .on_submit(Message::TabRenameCommit)
+                    .padding([4, 6])
+                    .width(180);
+                click_outside::marker(input, self.rename_click_flag())
+            } else {
+                button(ui_text(label))
+                    .style(tab_style)
+                    .on_press(Message::Select(*id))
+                    .into()
+            };
             tabs.push(
                 row![
-                    button(ui_text(label))
-                        .style(style)
-                        .on_press(Message::Select(*id)),
+                    title,
                     button(ui_text("×"))
                         .style(button::text)
                         .padding([4, 6])
@@ -1631,15 +1956,17 @@ impl Terminals {
                 .align_y(iced::Center),
             )
         });
-        scrollable(tab_strip::view_in_pane(
+        scrollable(tab_strip::view(
             items.push(terminal_icon_button(
                 Icon::Plus,
                 "新建终端",
-                Message::OpenInPane(side),
+                Message::OpenInPane(pane),
                 false,
             )),
-            pane.tabs.clone(),
-            side,
+            content.tabs.clone(),
+            pane,
+            Arc::clone(&self.pane_bounds),
+            renaming.map(|rename| rename.id),
         ))
         .direction(scrollable::Direction::Horizontal(
             scrollable::Scrollbar::new().width(3).scroller_width(3),
@@ -1653,79 +1980,24 @@ impl Terminals {
             terminal_icon_button(
                 Icon::Terminal,
                 "单屏",
-                Message::Split(SplitLayout::Single),
-                self.layout == SplitLayout::Single
+                Message::MergePanes,
+                self.panes.len() <= 1
             ),
             terminal_icon_button(
                 Icon::Split,
-                "左右分屏",
-                Message::Split(SplitLayout::SideBySide),
-                self.layout == SplitLayout::SideBySide
-            ),
-            tooltip(
-                button(style::caption("上下"))
-                    .style(if self.layout == SplitLayout::Stacked {
-                        selected
-                    } else {
-                        quiet
-                    })
-                    .padding([5, 6])
-                    .on_press(Message::Split(SplitLayout::Stacked)),
-                container(style::caption("上下分屏")).padding(5),
-                tooltip::Position::Bottom,
+                "向右拆分",
+                Message::Split(SplitDirection::Right),
+                false
             ),
             terminal_icon_button(
-                Icon::Grid,
-                "多栏分屏",
-                Message::Split(SplitLayout::Columns),
-                self.layout == SplitLayout::Columns
+                Icon::SplitDown,
+                "向下拆分",
+                Message::Split(SplitDirection::Down),
+                false
             ),
         ]
         .spacing(2)
         .align_y(iced::Center)
-        .into()
-    }
-
-    fn tabs(&self, active: u64) -> Element<'_, Message> {
-        let items = self
-            .sessions
-            .iter()
-            .fold(row![].spacing(6), |tabs, session| {
-                let id = session.terminal.id;
-                let style = if id == active { selected } else { quiet };
-                let mut label = session.title.chars().take(24).collect::<String>();
-                if session.title.chars().count() > 24 {
-                    label.push('…');
-                }
-                tabs.push(
-                    row![
-                        button(ui_text(label))
-                            .style(style)
-                            .on_press(Message::Select(id)),
-                        button(ui_text("×"))
-                            .style(button::text)
-                            .padding([4, 6])
-                            .on_press(Message::Close(id)),
-                    ]
-                    .align_y(iced::Center),
-                )
-            });
-        // Keep the add button in the tab strip, so it remains after the last
-        // tab even when the strip is wider than its viewport.
-        let ids = self.sessions.iter().map(|s| s.terminal.id).collect();
-        scrollable(tab_strip::view(
-            items.push(terminal_icon_button(
-                Icon::Plus,
-                "新建终端",
-                Message::Open,
-                false,
-            )),
-            ids,
-        ))
-        .direction(scrollable::Direction::Horizontal(
-            scrollable::Scrollbar::new().width(3).scroller_width(3),
-        ))
-        .width(Fill)
         .into()
     }
 
@@ -1906,47 +2178,98 @@ fn latest(terminal: &mut Terminal) {
 
 #[cfg(test)]
 #[test]
-fn split_layout_keeps_first_tab_visible_and_never_duplicates_active() {
-    let ordered = || 1..=6;
-    assert_eq!(SplitLayout::Single.visible(ordered(), 5), [5]);
-    assert_eq!(SplitLayout::SideBySide.visible(ordered(), 2), [1, 2]);
-    assert_eq!(SplitLayout::Stacked.visible(ordered(), 6), [1, 6]);
-    assert_eq!(SplitLayout::Columns.visible(ordered(), 3), [1, 2, 3, 4]);
-    assert_eq!(SplitLayout::Columns.visible(ordered(), 5), [1, 2, 3, 5]);
+fn shortcut_drawers_are_exclusive_and_stop_monitor_when_switched() {
+    let mut terminals = Terminals::new();
+    terminals.toggle_drawer(Drawer::Monitor, Some(1));
+    assert_eq!(terminals.open_drawer(), Some(Drawer::Monitor));
+    terminals.monitor.set_collecting(true);
+    for drawer in [Drawer::Notes, Drawer::Commands, Drawer::Files, Drawer::Ai] {
+        terminals.toggle_drawer(drawer, Some(1));
+        assert_eq!(terminals.open_drawer(), Some(drawer));
+        assert!(!terminals.monitor.collecting());
+    }
+    terminals.toggle_drawer(Drawer::Ai, Some(1));
+    assert_eq!(terminals.open_drawer(), None);
+    terminals.toggle_drawer(Drawer::Monitor, Some(1));
+    assert_eq!(terminals.open_drawer(), Some(Drawer::Monitor));
+    assert!(!terminals.monitor.collecting());
 }
 
 #[cfg(test)]
 #[test]
-fn moving_tabs_between_panes_updates_active_and_reports_last_tab() {
-    let mut panes = SplitPanes {
-        left: Pane {
-            tabs: vec![1, 2, 3],
-            active: 2,
-        },
-        right: Pane {
+fn splitting_right_then_down_nests_both_axes_in_one_grid() {
+    let (mut state, root) = pane_grid::State::new(PaneState::new(1));
+    let right = split_pane_state(&mut state, root, SplitDirection::Right, PaneState::new(2))
+        .expect("split right");
+    let down = split_pane_state(&mut state, right, SplitDirection::Down, PaneState::new(3))
+        .expect("split down");
+    assert_eq!(pane_order(&state), [root, right, down]);
+    assert_eq!(state.len(), 3);
+    match state.layout() {
+        pane_grid::Node::Split { axis, a, b, .. } => {
+            assert_eq!(*axis, pane_grid::Axis::Vertical);
+            assert!(matches!(**a, pane_grid::Node::Pane(pane) if pane == root));
+            match &**b {
+                pane_grid::Node::Split { axis, a, b, .. } => {
+                    assert_eq!(*axis, pane_grid::Axis::Horizontal);
+                    assert!(matches!(**a, pane_grid::Node::Pane(pane) if pane == right));
+                    assert!(matches!(**b, pane_grid::Node::Pane(pane) if pane == down));
+                }
+                _ => panic!("expected the right column to split down"),
+            }
+        }
+        _ => panic!("expected a split layout"),
+    }
+    let merged = flush_panes(&state, Some(3));
+    assert_eq!(merged.tabs, [1, 2, 3]);
+    assert_eq!(merged.active, 3);
+}
+
+#[cfg(test)]
+#[test]
+fn moving_tabs_between_nested_panes_updates_active_and_closes_empty_pane() {
+    let mut terminals = Terminals::new();
+    let (mut state, root) = pane_grid::State::new(PaneState {
+        tabs: vec![1, 2, 3],
+        active: 2,
+    });
+    let right = split_pane_state(
+        &mut state,
+        root,
+        SplitDirection::Right,
+        PaneState {
             tabs: vec![4, 5],
             active: 4,
         },
-    };
-    assert_eq!(panes.move_to_pane(3, PaneSide::Right), Some(false));
-    assert_eq!(panes.left.tabs, [1, 2]);
-    assert_eq!(panes.left.active, 2);
-    assert_eq!(panes.right.tabs, [4, 5, 3]);
-    assert_eq!(panes.right.active, 3);
+    )
+    .expect("split right");
+    terminals.panes = state;
 
-    assert_eq!(panes.move_to_pane(2, PaneSide::Right), Some(false));
-    assert_eq!(panes.left.tabs, [1]);
-    assert_eq!(panes.left.active, 1);
-    assert_eq!(panes.right.tabs, [4, 5, 3, 2]);
-    assert_eq!(panes.right.active, 2);
+    assert!(terminals.move_tab_to_pane(3, right));
+    let source = terminals.panes.get(root).expect("source pane");
+    assert_eq!(source.tabs, [1, 2]);
+    assert_eq!(source.active, 2);
+    let target = terminals.panes.get(right).expect("target pane");
+    assert_eq!(target.tabs, [4, 5, 3]);
+    assert_eq!(target.active, 3);
 
-    assert_eq!(panes.move_to_pane(1, PaneSide::Right), Some(true));
-    assert!(panes.left.tabs.is_empty());
-    assert_eq!(panes.right.tabs, [4, 5, 3, 2, 1]);
-    assert_eq!(panes.right.active, 1);
+    assert!(terminals.move_tab_to_pane(2, right));
+    let source = terminals.panes.get(root).expect("source pane");
+    assert_eq!(source.tabs, [1]);
+    assert_eq!(source.active, 1);
+    let target = terminals.panes.get(right).expect("target pane");
+    assert_eq!(target.tabs, [4, 5, 3, 2]);
+    assert_eq!(target.active, 2);
 
-    assert_eq!(panes.move_to_pane(4, PaneSide::Right), None);
-    assert_eq!(panes.move_to_pane(99, PaneSide::Left), None);
+    assert!(terminals.move_tab_to_pane(1, right));
+    assert!(terminals.panes.get(root).is_none());
+    assert_eq!(terminals.panes.len(), 1);
+    let target = terminals.panes.get(right).expect("target pane");
+    assert_eq!(target.tabs, [4, 5, 3, 2, 1]);
+    assert_eq!(target.active, 1);
+
+    assert!(!terminals.move_tab_to_pane(4, right));
+    assert!(!terminals.move_tab_to_pane(99, right));
 }
 
 #[cfg(all(test, unix))]
@@ -1964,36 +2287,55 @@ fn split_workspace_keeps_real_sessions_and_monitors_first_tab() {
     let Navigation::Select(first) = terminals.open_local(false) else {
         panic!("could not start PTY")
     };
-    for (layout, expected) in [
-        (SplitLayout::SideBySide, 2),
-        (SplitLayout::Stacked, 2),
-        (SplitLayout::Columns, 3),
-    ] {
-        let (nav, _) = terminals.update(
-            Message::Split(layout),
-            Some(first),
-            false,
-            &mut hosts,
-            &commands,
-        );
-        assert!(matches!(nav, Navigation::Select(id) if id == first));
-        let ids = terminals.visible_ids(first);
-        assert_eq!(ids.len(), expected);
-        assert_eq!(ids[0], first);
-        let other = ids[1];
-        assert!(matches!(terminals.update(
-            Message::TerminalEvent(Event::PaneFocused(other)), Some(first), false, &mut hosts, &commands
-        ).0, Navigation::Select(id) if id == other));
-        assert_eq!(terminals.monitor_target(Some(other)), Some(first));
-    }
-    let sessions = terminals.count();
-    let _ = terminals.update(
-        Message::Split(SplitLayout::Single),
+    let (nav, _) = terminals.update(
+        Message::Split(SplitDirection::Right),
         Some(first),
         false,
         &mut hosts,
         &commands,
     );
+    let Navigation::Select(second) = nav else {
+        panic!("expected a split copy")
+    };
+    assert_ne!(second, first);
+    assert_eq!(terminals.visible_ids(second), [first, second]);
+
+    let (nav, _) = terminals.update(
+        Message::Split(SplitDirection::Down),
+        Some(second),
+        false,
+        &mut hosts,
+        &commands,
+    );
+    let Navigation::Select(third) = nav else {
+        panic!("expected a nested split copy")
+    };
+    assert_ne!(third, first);
+    assert_ne!(third, second);
+    assert_eq!(terminals.visible_ids(third), [first, second, third]);
+    assert!(matches!(
+        terminals
+            .update(
+                Message::TerminalEvent(Event::PaneFocused(second)),
+                Some(third),
+                false,
+                &mut hosts,
+                &commands
+            )
+            .0,
+        Navigation::Select(id) if id == second
+    ));
+    assert_eq!(terminals.monitor_target(Some(second)), Some(first));
+
+    let sessions = terminals.count();
+    let (nav, _) = terminals.update(
+        Message::MergePanes,
+        Some(third),
+        false,
+        &mut hosts,
+        &commands,
+    );
+    assert!(matches!(nav, Navigation::Select(id) if id == third));
     assert_eq!(terminals.count(), sessions);
-    assert_eq!(terminals.visible_ids(first), [first]);
+    assert_eq!(terminals.visible_ids(third), [third]);
 }

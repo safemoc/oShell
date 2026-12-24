@@ -50,7 +50,7 @@ impl Library {
             let inset = if layout.narrow { 16.0 } else { 24.0 };
             let mut tabs = row![
                 tab("连接信息", EditorTab::Connection, editor.tab),
-                tab("连接链路", EditorTab::Route, editor.tab),
+                tab("SSH 跳板链路", EditorTab::Route, editor.tab),
                 tab("高级选项", EditorTab::Advanced, editor.tab),
             ]
             .spacing(if layout.narrow { 16 } else { 24 })
@@ -204,37 +204,47 @@ impl Library {
 
     fn host_connection<'a>(&'a self, editor: &'a Editor, layout: EditorLayout) -> View<'a> {
         let draft = &editor.draft;
-        let authentication = column![
-            self.host_auth(editor, layout),
-            divider(),
-            button(
-                row![
-                    icon(Icon::Split, MUTED, 15),
-                    heading("连接链路").width(Fill),
-                    caption(if draft.jump_ids.is_empty() {
-                        "直连".to_owned()
+        let authentication = self.host_auth(editor, layout);
+        let has_hops = !draft.jump_ids.is_empty();
+        let route_entry = button(
+            row![
+                icon(Icon::Split, ACCENT, 17),
+                column![
+                    heading("SSH 跳板链路"),
+                    caption(if has_hops {
+                        format!("本机 → {} 台跳板 → 目标主机", draft.jump_ids.len())
                     } else {
-                        format!("经 {} 台跳板", draft.jump_ids.len())
+                        "当前直连 · 可选择跳板主机".to_owned()
                     }),
-                    icon(Icon::Chevron, MUTED, 14),
                 ]
-                .spacing(9)
-                .align_y(iced::Center),
-            )
-            .style(quiet)
-            .padding([layout.vertical(4, 8), 4.0])
-            .width(Fill)
-            .on_press(Message(Event::SelectEditorTab(EditorTab::Route))),
-        ]
-        .spacing(layout.vertical(4, 12));
+                .spacing(3)
+                .width(Fill),
+                ui_text(if has_hops {
+                    "编辑链路"
+                } else {
+                    "配置跳板"
+                }),
+                icon(Icon::Chevron, ACCENT, 14),
+            ]
+            .align_y(iced::Center)
+            .spacing(8),
+        )
+        .style(secondary)
+        .padding([layout.vertical(6, 10), 10.0])
+        .width(Fill)
+        .on_press_maybe(
+            (editor.test.is_none() && !editor.saving)
+                .then_some(Message(Event::SelectEditorTab(EditorTab::Route))),
+        );
         let connection = column![
             ssh_endpoint(editor, layout),
+            route_entry,
             self.host_basic(editor, layout)
         ]
-        .spacing(layout.vertical(8, 20));
+        .spacing(layout.vertical(6, 14));
         row![
             connection.width(Length::FillPortion(5)),
-            authentication.width(Length::FillPortion(6)),
+            container(authentication).width(Length::FillPortion(6)),
         ]
         .spacing(if layout.narrow { 14 } else { 24 })
         .into()
@@ -606,12 +616,12 @@ fn route<'a>(library: &'a Library, editor: &'a Editor) -> View<'a> {
     let draft = &editor.draft;
     let active = editor.test.is_none() && !editor.saving;
     let mut nodes = column![
-        heading("连接链路"),
+        heading("SSH 跳板链路"),
         caption("本机 → 按顺序连接下列跳板 → 目标主机")
     ]
     .spacing(6);
     if draft.jump_ids.is_empty() {
-        nodes = nodes.push(caption("当前为直连；选择已保存的主机作为跳板。"));
+        nodes = nodes.push(caption("当前为直连。添加已保存的主机作为 SSH 跳板。"));
     }
     for (index, id) in draft.jump_ids.iter().enumerate() {
         let label = library
@@ -670,8 +680,13 @@ fn route<'a>(library: &'a Library, editor: &'a Editor) -> View<'a> {
         .collect();
     if active && draft.jump_ids.len() < 6 && !choices.is_empty() {
         nodes = nodes.push(
-            ui_pick_list(choices, None, |h: HopChoice| Message(Event::AddHop(h.id)))
-                .placeholder(crate::i18n::localize("添加跳板主机")),
+            column![
+                heading("添加跳板主机"),
+                ui_pick_list(choices, None, |h: HopChoice| Message(Event::AddHop(h.id)))
+                    .placeholder(crate::i18n::localize("添加跳板主机"))
+                    .width(Fill),
+            ]
+            .spacing(6),
         );
     } else if draft.jump_ids.len() < 6 && choices.is_empty() {
         nodes = nodes.push(caption(

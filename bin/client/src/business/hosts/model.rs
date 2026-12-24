@@ -25,6 +25,19 @@ pub(super) fn host_address(host: &Host, show_default_port: bool) -> String {
     }
 }
 
+pub(super) fn host_info(host: &Host, password: &str) -> String {
+    format!(
+        "主机名：{}\nIP：{}\n端口：{}\n用户：{}\n密码：{}\n备注：{}\n标签：{}",
+        host.name,
+        host.endpoint.address,
+        host.endpoint.port,
+        host.endpoint.user,
+        password,
+        host.notes,
+        host.tags.join("、"),
+    )
+}
+
 pub(super) fn ssh_command(host: &Host, inventory: &Inventory) -> String {
     fn target(input: &str, port: u16, user: &str) -> String {
         let address = if input.contains(':') {
@@ -430,6 +443,36 @@ mod tests {
         draft.command = "ssh host -p 65536".into();
         assert!(draft.import_command().is_err());
         assert_eq!(draft.endpoint().unwrap(), endpoint);
+    }
+
+    #[test]
+    fn host_info_copies_requested_fields_in_order() {
+        let host = Host {
+            id: 1,
+            stable_id: "stable".into(),
+            name: "Prod".into(),
+            endpoint: Endpoint {
+                address: "192.0.2.10".into(),
+                port: 2222,
+                user: "deploy".into(),
+                auth: Auth::Password,
+                key_path: String::new(),
+            },
+            group: Group::ungrouped(),
+            notes: "line one\nline two".into(),
+            jump_ids: Vec::new(),
+            tags: vec!["web".into(), "prod".into()],
+            status: Status::Unknown,
+            favorite: false,
+            last_used_order: None,
+            credential_id: Some("secret-id".into()),
+            library_credential_id: None,
+        };
+
+        assert_eq!(
+            host_info(&host, "pa55word"),
+            "主机名：Prod\nIP：192.0.2.10\n端口：2222\n用户：deploy\n密码：pa55word\n备注：line one\nline two\n标签：web、prod"
+        );
     }
 }
 

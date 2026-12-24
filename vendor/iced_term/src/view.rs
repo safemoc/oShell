@@ -622,6 +622,82 @@ impl<'a> TerminalView<'a> {
         }
     }
 
+    fn handle_search_keyboard(
+        &self,
+        state: &mut TerminalViewState,
+        event: &iced::keyboard::Event,
+        shell: &mut iced_graphics::core::Shell<'_, Event>,
+    ) -> bool {
+        use iced_core::keyboard::key::Named;
+        let iced::keyboard::Event::KeyPressed {
+            key,
+            modifiers,
+            text,
+            ..
+        } = event
+        else {
+            return false;
+        };
+        if !state.search_open {
+            let macos = cfg!(target_os = "macos");
+            let primary = if macos {
+                Modifiers::LOGO
+            } else {
+                Modifiers::CTRL
+            };
+            if *modifiers == primary
+                && matches!(key, Key::Character(value) if value.eq_ignore_ascii_case("f"))
+            {
+                state.search_open = true;
+                shell.capture_event();
+                shell.publish(Event::BackendCall(
+                    self.term.id,
+                    Command::Search(state.search_query.clone()),
+                ));
+                return true;
+            }
+            return false;
+        }
+        let mut command = None;
+        match key {
+            Key::Named(Named::Escape) => {
+                state.search_open = false;
+                state.search_query.clear();
+                command = Some(Command::Search(String::new()));
+            },
+            Key::Named(Named::Enter) => {
+                let delta = if modifiers.shift() { -1 } else { 1 };
+                command = Some(Command::SearchStep(delta));
+            },
+            Key::Named(Named::Backspace) => {
+                state.search_query.pop();
+                command = Some(Command::Search(state.search_query.clone()));
+            },
+            Key::Character(_)
+                if !modifiers.intersects(
+                    Modifiers::CTRL | Modifiers::ALT | Modifiers::LOGO,
+                ) =>
+            {
+                let input = text.as_deref().unwrap_or_default();
+                let input: String = input
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect();
+                if !input.is_empty() {
+                    state.search_query.push_str(&input);
+                    command =
+                        Some(Command::Search(state.search_query.clone()));
+                }
+            },
+            _ => {},
+        }
+        shell.capture_event();
+        if let Some(command) = command {
+            shell.publish(Event::BackendCall(self.term.id, command));
+        }
+        true
+    }
+
     fn handle_keyboard_event(
         &self,
         state: &mut TerminalViewState,
@@ -787,7 +863,42 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
         // a sidebar or the window frame shifts it without changing its size.
         let geom = self.term.cache.draw(renderer, bounds.size(), |frame| {
             // Precompute constants used in the inner loop
-            let display_offset = content.grid.display_offset() as f32;
+            let display_offset_lines = content.grid.display_offset() as i32;
+            let display_offset = display_offset_lines as f32;
+            let mut search_cells = std::collections::HashMap::<(i32, usize), bool>::new();
+            if !content.search_matches.is_empty() {
+                let view_top = -display_offset_lines;
+                let view_bottom =
+                    view_top + content.terminal_size.num_lines as i32 - 1;
+                let last_column = content.terminal_size.num_cols as usize - 1;
+                for (index, matched) in
+                    content.search_matches.iter().enumerate()
+                {
+                    let start = matched.start();
+                    let end = matched.end();
+                    if end.line.0 < view_top || start.line.0 > view_bottom {
+                        continue;
+                    }
+                    let current = content.search_current == Some(index);
+                    for line in start.line.0.max(view_top)
+                        ..=end.line.0.min(view_bottom)
+                    {
+                        let from = if line == start.line.0 {
+                            start.column.0
+                        } else {
+                            0
+                        };
+                        let to = if line == end.line.0 {
+                            end.column.0
+                        } else {
+                            last_column
+                        };
+                        for column in from..=to {
+                            search_cells.insert((line, column), current);
+                        }
+                    }
+                }
+            }
             let cell_size = Size::new(cell_width, cell_height);
             let half_w = cell_width * 0.5;
             let half_h = cell_height * 0.5;
@@ -823,6 +934,17 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
                 if let Some(highlight) = highlight {
                     fg = highlight.foreground.unwrap_or(fg);
                     bg = highlight.background.unwrap_or(bg);
+                }
+                if let Some(&current) =
+                    search_cells.get(&(line, indexed.point.column.0))
+                {
+                    let color = if current {
+                        ansi::Color::Indexed(3)
+                    } else {
+                        ansi::Color::Indexed(6)
+                    };
+                    bg = self.term.theme.get_color(color);
+                    fg = default_bg;
                 }
 
 
@@ -964,6 +1086,60 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
                     &bg_batch_rect.build(last_line.unwrap_or(0)),
                     bg_batch_rect.color,
                 );
+            }
+
+            if state.search_open {
+                let bar_width =
+                    (bounds.width - 16.0).clamp(180.0, 380.0);
+                let bar_height = (cell_height * 1.8).max(26.0);
+                let bar_x = (bounds.width - bar_width - 8.0).max(0.0);
+                let bar_y = 8.0;
+                let rect = Path::rectangle(
+                    Point::new(bar_x, bar_y),
+                    Size::new(bar_width, bar_height),
+                );
+                let foreground = self
+                    .term
+                    .theme
+                    .get_color(ansi::Color::Named(NamedColor::Foreground));
+                frame.fill(&rect, default_bg);
+                frame.stroke(
+                    &rect,
+                    Stroke::default()
+                        .with_width(1.0)
+                        .with_color(Color { a: 0.45, ..foreground }),
+                );
+                let status = if state.search_query.is_empty() {
+                    "输入查找内容 · Enter 下一个 · Esc 关闭".to_owned()
+                } else if content.search_matches.is_empty() {
+                    "无匹配 · Esc 关闭".to_owned()
+                } else {
+                    let current =
+                        content.search_current.map_or(0, |index| index + 1);
+                    format!(
+                        "{current}/{} · Enter 下一个 · Shift+Enter 上一个 · Esc 关闭",
+                        content.search_matches.len()
+                    )
+                };
+                let label = if state.search_query.is_empty() {
+                    status
+                } else {
+                    format!("查找: {}   {status}", state.search_query)
+                };
+                frame.fill_text(Text {
+                    content: label,
+                    position: Point::new(bar_x + 8.0, bar_y + bar_height / 2.0),
+                    font: self.term.font.font_type,
+                    size: iced_core::Pixels((font_size - 1.0).max(10.0)),
+                    color: foreground,
+                    align_x: Alignment::Left,
+                    align_y: Vertical::Center,
+                    shaping: Shaping::Advanced,
+                    line_height: LineHeight::Absolute(iced_core::Pixels(
+                        bar_height - 4.0,
+                    )),
+                    ..Default::default()
+                });
             }
         });
 
@@ -1164,6 +1340,9 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
                 if !state.is_focused() {
                     return;
                 }
+                if self.handle_search_keyboard(state, keyboard_event, shell) {
+                    return;
+                }
 
                 let clipboard_action = match keyboard_event {
                     iced::keyboard::Event::KeyPressed { key, modifiers, .. } => {
@@ -1312,6 +1491,8 @@ struct TerminalViewState {
     keyboard_modifiers: Modifiers,
     size: Size<f32>,
     mouse_position_on_grid: TerminalGridPoint,
+    search_open: bool,
+    search_query: String,
 }
 
 impl TerminalViewState {
@@ -1325,6 +1506,8 @@ impl TerminalViewState {
             keyboard_modifiers: Modifiers::empty(),
             size: Size::from([0.0, 0.0]),
             mouse_position_on_grid: TerminalGridPoint::default(),
+            search_open: false,
+            search_query: String::new(),
         }
     }
 }

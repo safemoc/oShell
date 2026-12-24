@@ -9,7 +9,7 @@ publish = false
 axum = "0.8.9"
 base64 = "0.22"
 hmac = "0.12"
-opaque-ke = { version = "4.0.1", features = ["argon2", "std"] }
+argon2 = "0.5"
 rand = "0.8"
 rpassword = "7.5"
 rusqlite = { version = "0.37", features = ["bundled"] }

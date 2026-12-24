@@ -823,11 +823,6 @@ pub(super) static STRINGS: &[(&str, &str)] = &[
         "变量 · 填写后可查看完整命令",
         "Variables · Fill them in to view the full command",
     ),
-    ("口令短语格式无效。", "Invalid passphrase format."),
-    (
-        "口令短语至少需要 6 个字符。建议使用 16 个以上。",
-        "Passphrase must be at least 6 characters. 16 or more are recommended.",
-    ),
     ("另一处添加", "Added elsewhere"),
     ("另存为片段", "Save as snippet"),
     (
@@ -2635,10 +2630,6 @@ pub(super) static STRINGS: &[(&str, &str)] = &[
     ("自定义颜色", "Custom color"),
     ("自建同步服务", "Self-hosted sync service"),
     (
-        "至少 6 个字符，建议 16 个以上",
-        "At least 6 characters; 16 or more recommended",
-    ),
-    (
         "英文字体 · 推荐等宽字体",
         "Latin font · monospace recommended",
     ),
@@ -3177,4 +3168,383 @@ pub(super) static STRINGS: &[(&str, &str)] = &[
         "OpenAI 账户余额不足或请求受限，请稍后再试。",
         "The OpenAI account has insufficient balance or the request is rate-limited; please try again later.",
     ),
+    (
+        "{} 台主机、{} 个分组、{} 条凭证、{} 条笔记、{} 条命令、{} 个 SQL 连接",
+        "{} hosts, {} groups, {} credentials, {} notes, {} commands, {} SQL connections",
+    ),
+    ("上传本机快照", "Upload local snapshot"),
+    (
+        "不用账号或设备绑定。服务器地址可以保存；手动操作不会保存口令短语，开启自动同步后会保存到系统钥匙串。",
+        "No account or device binding. The server address can be saved; manual operations do not save the passphrase, while enabling auto-sync stores it in the system keychain.",
+    ),
+    (
+        "使用上方服务器地址和口令短语，每 5 分钟检查一次。六类可移植数据有变化时自动上传；只有远端变化时下载并完整应用；双方都有变化且内容不同会停止并提示。基线只保存带密钥的摘要，不保存明文。",
+        "Uses the server address and passphrase above, checking every 5 minutes. Automatically uploads when any of the six portable data categories changes; downloads and fully applies only when the remote side changed; stops and prompts when both sides changed differently. The baseline stores only keyed digests, never plaintext.",
+    ),
+    (
+        "加密同步快照未完成。",
+        "Encrypting the sync snapshot did not complete.",
+    ),
+    (
+        "同步六类可移植数据：主机库（含分组、标签、跳板、备注与凭证引用）、系统设置（外观、字体、终端、窗口、渲染器、界面与终端高亮）、命令库、笔记、SQL 连接（不含历史）和凭证库（含密码、口令、托管私钥与外部私钥路径元数据）。恢复会完整替换本机这六类数据，不是合并；本机为空时不会用空快照清空服务器。",
+        "Syncs six portable data categories: host library (with groups, tags, jumps, remarks, and credential references), system settings (appearance, fonts, terminal, window, renderer, UI, and terminal highlights), command library, notes, SQL connections (without history), and credentials (with passwords, passphrases, managed private keys, and external key path metadata). Restore fully replaces these six local data categories rather than merging; an empty local snapshot will not clear the server.",
+    ),
+    (
+        "已上传全部六类可移植数据（版本 {revision}）。{}",
+        "Uploaded all six portable data categories (version {revision}). {}",
+    ),
+    (
+        "已从服务器完整应用并替换本机六类数据：{}。{}",
+        "Applied and fully replaced all six local data categories from the server: {}. {}",
+    ),
+    (
+        "已保存服务器地址。地址文件不包含口令短语。",
+        "Server address saved. The address file does not contain the passphrase.",
+    ),
+    (
+        "应用同步快照失败，已尝试回滚本机改动：{reason}",
+        "Failed to apply the sync snapshot; local changes were rolled back: {reason}",
+    ),
+    (
+        "应用同步快照未完成。",
+        "Applying the sync snapshot did not complete.",
+    ),
+    (
+        "服务器快照在预览后发生变化，请重新准备恢复。",
+        "The server snapshot changed after the preview; prepare restore again.",
+    ),
+    (
+        "服务器快照（版本 {revision}）包含{}；本机当前{}。确认后将完整替换本机这六类数据（不是合并），本机多出的记录会被删除。",
+        "Server snapshot (version {revision}) contains {}; this machine currently has {}. Confirming will fully replace these six local data categories (not merge), deleting extra local records.",
+    ),
+    ("服务器还没有快照。", "The server has no snapshot yet."),
+    (
+        "本地数据在预览后发生变化，请重新准备上传。",
+        "Local data changed after the preview; prepare the upload again.",
+    ),
+    (
+        "本地数据在预览后发生变化，请重新准备恢复。",
+        "Local data changed after the preview; prepare restore again.",
+    ),
+    (
+        "本机将上传{}。服务器当前快照（版本 {base_revision}）会被完整替换；本机数据不变。",
+        "This machine will upload {}. The current server snapshot (version {base_revision}) will be fully replaced; local data stays unchanged.",
+    ),
+    (
+        "本机将上传{}。服务器当前没有快照。",
+        "This machine will upload {}. The server currently has no snapshot.",
+    ),
+    (
+        "本机没有可上传的同步数据。",
+        "There is no sync data available to upload from this machine.",
+    ),
+    (
+        "本机没有可上传的同步数据；不会用空快照清空服务器。",
+        "There is no sync data available to upload from this machine; an empty snapshot will not clear the server.",
+    ),
+    (
+        "检查本地数据是否变化未完成。",
+        "Checking whether local data changed did not complete.",
+    ),
+    ("正在处理…", "Processing…"),
+    ("确认上传", "Confirm upload"),
+    ("确认恢复", "Confirm restore"),
+    (
+        "自动同步基线未更新：{reason}",
+        "Auto-sync baseline not updated: {reason}",
+    ),
+    (
+        "自动同步完成：已上传全部六类数据（版本 {}）。",
+        "Auto-sync complete: uploaded all six data categories (version {}).",
+    ),
+    (
+        "自动同步完成：已应用远端快照（版本 {}）。",
+        "Auto-sync complete: applied remote snapshot (version {}).",
+    ),
+    (
+        "自动同步（全部可移植数据）",
+        "Auto-sync (all portable data)",
+    ),
+    (
+        "解密同步快照未完成。",
+        "Decrypting the sync snapshot did not complete.",
+    ),
+    (
+        "请先完成或取消当前手动同步操作。",
+        "Finish or cancel the current manual sync operation first.",
+    ),
+    (
+        "输入部署服务器时设置的口令短语",
+        "Enter the passphrase set when deploying the server",
+    ),
+    (
+        "预览并恢复服务器快照",
+        "Preview and restore server snapshot",
+    ),
+    (
+        "同步服务器的存储实例已经变化。自动同步已暂停，请先在云同步设置中手动确认数据方向。",
+        "The sync server storage instance changed. Auto-sync is paused; confirm the data direction manually in Cloud sync settings first.",
+    ),
+    (
+        "应用自动同步快照未完成。",
+        "Applying the auto-sync snapshot did not complete.",
+    ),
+    (
+        "无法生成自动同步基线盐。",
+        "Unable to generate the auto-sync baseline salt.",
+    ),
+    (
+        "服务器在同一版本返回了不同内容，自动同步已暂停。",
+        "The server returned different content for the same version; auto-sync is paused.",
+    ),
+    (
+        "服务器快照不存在，自动同步已暂停。",
+        "The server snapshot does not exist; auto-sync is paused.",
+    ),
+    (
+        "服务器快照不存在，自动同步已暂停。请先在云同步设置中手动确认。",
+        "The server snapshot does not exist; auto-sync is paused. Confirm manually in Cloud sync settings first.",
+    ),
+    (
+        "服务器快照版本回退，自动同步已暂停。请检查服务器或手动确认。",
+        "The server snapshot revision went backwards; auto-sync is paused. Check the server or confirm manually.",
+    ),
+    (
+        "服务器还没有同步快照；首次自动同步需要先手动确认上传本机数据。",
+        "The server has no sync snapshot yet; the first auto-sync requires manually confirming the upload of local data.",
+    ),
+    (
+        "本机和服务器都有变化，且内容不同。自动同步已暂停，请手动选择备份或恢复。",
+        "Both this machine and the server changed differently. Auto-sync is paused; choose backup or restore manually.",
+    ),
+    (
+        "自动同步基线盐损坏，请关闭后重新开启自动同步。",
+        "The auto-sync baseline salt is corrupted; turn auto-sync off and on again.",
+    ),
+    (
+        "自动同步基线盐无效，请关闭后重新开启自动同步。",
+        "The auto-sync baseline salt is invalid; turn auto-sync off and on again.",
+    ),
+    (
+        "自动同步已暂停，请手动选择数据方向。",
+        "Auto-sync is paused; choose the data direction manually.",
+    ),
+    (
+        "解密远端同步快照未完成。",
+        "Decrypting the remote sync snapshot did not complete.",
+    ),
+    (
+        "读取本地同步快照未完成。",
+        "Reading the local sync snapshot did not complete.",
+    ),
+    (
+        "首次自动同步需要先手动确认数据方向，请先在云同步设置中上传本机或恢复服务器快照。",
+        "The first auto-sync requires manual confirmation of the data direction; first upload local data or restore the server snapshot in Cloud sync settings.",
+    ),
+    ("不支持的快照版本。", "Unsupported snapshot version."),
+    (
+        "同步口令短语不能为空，不能包含控制字符，且不能超过 512 字节。",
+        "The sync passphrase must not be empty, contain control characters, or exceed 512 bytes.",
+    ),
+    (
+        "同步快照超过大小限制。",
+        "Sync snapshot exceeds the size limit.",
+    ),
+    ("同步恢复 nonce 无效。", "Invalid sync recovery nonce."),
+    (
+        "同步恢复密钥格式无效。",
+        "Invalid sync recovery key format.",
+    ),
+    (
+        "同步恢复密钥长度无效。",
+        "Invalid sync recovery key length.",
+    ),
+    (
+        "同步恢复数据已损坏，未修改本机数据。",
+        "Sync recovery data is corrupted; local data was not modified.",
+    ),
+    (
+        "同步恢复数据无法解密。",
+        "Unable to decrypt sync recovery data.",
+    ),
+    (
+        "应用快照失败，已恢复本机原数据：{error}",
+        "Failed to apply the snapshot; original local data restored: {error}",
+    ),
+    (
+        "应用快照失败：{error}；恢复本机原数据也失败：{rollback}。下次启动时会重试恢复。",
+        "Failed to apply the snapshot: {error}; restoring original local data also failed: {rollback}. Recovery will be retried at next launch.",
+    ),
+    ("快照内容大小不合法。", "Invalid snapshot content size."),
+    ("快照内容格式无效。", "Invalid snapshot content format."),
+    (
+        "无法保存同步恢复密钥。",
+        "Unable to save the sync recovery key.",
+    ),
+    (
+        "无法写入同步恢复数据。",
+        "Unable to write sync recovery data.",
+    ),
+    (
+        "无法初始化同步恢复 nonce。",
+        "Unable to initialize the sync recovery nonce.",
+    ),
+    (
+        "无法初始化同步恢复密钥。",
+        "Unable to initialize the sync recovery key.",
+    ),
+    (
+        "无法清理同步恢复数据。",
+        "Unable to clean up sync recovery data.",
+    ),
+    (
+        "无法生成同步恢复 nonce。",
+        "Unable to generate the sync recovery nonce.",
+    ),
+    (
+        "无法生成同步恢复密钥。",
+        "Unable to generate the sync recovery key.",
+    ),
+    ("无法编码同步基线。", "Unable to encode the sync baseline."),
+    ("无法编码同步快照。", "Unable to encode the sync snapshot."),
+    (
+        "无法读取同步恢复密钥。",
+        "Unable to read the sync recovery key.",
+    ),
+    (
+        "无法读取同步恢复数据。",
+        "Unable to read sync recovery data.",
+    ),
+    (
+        "同步口令不正确或已过期，请重新输入。",
+        "The sync passphrase is incorrect or expired; enter it again.",
+    ),
+    (
+        "同步口令派生参数无效。",
+        "Invalid sync passphrase derivation parameters.",
+    ),
+    (
+        "同步服务器协议版本不匹配，请同时更新客户端和服务器。",
+        "Sync server protocol version mismatch; update both client and server.",
+    ),
+    (
+        "同步服务器的口令派生参数不受支持，请更新客户端或服务器。",
+        "Unsupported sync server passphrase derivation parameters; update the client or server.",
+    ),
+    (
+        "同步服务器返回了无效的会话编号。",
+        "The sync server returned an invalid session ID.",
+    ),
+    (
+        "同步服务器返回了无效的同步实例。",
+        "The sync server returned an invalid sync instance.",
+    ),
+    (
+        "同步服务器返回了无效的服务器随机数。",
+        "The sync server returned an invalid server nonce.",
+    ),
+    (
+        "同步服务器返回了无效的认证盐值。",
+        "The sync server returned an invalid authentication salt.",
+    ),
+    (
+        "无法派生同步凭证。",
+        "Unable to derive the sync credential.",
+    ),
+    (
+        "服务器快照的同步实例无效。",
+        "The server snapshot has an invalid sync instance.",
+    ),
+    (
+        "服务器返回的同步实例与认证实例不一致。",
+        "The sync instance returned by the server does not match the authenticated instance.",
+    ),
+    (
+        "不支持的空保护快照头。",
+        "Unsupported null-protection snapshot header.",
+    ),
+    (
+        "同步基线密钥盐长度无效。",
+        "Invalid sync baseline key salt length.",
+    ),
+    (
+        "无法初始化快照口令派生参数。",
+        "Unable to initialize snapshot passphrase derivation parameters.",
+    ),
+    (
+        "服务器版本已不能继续递增。",
+        "The server revision cannot be incremented further.",
+    ),
+    ("向右拆分", "Split Right"),
+    ("向下拆分", "Split Down"),
+    ("关闭标签页", "Close Tab"),
+    ("关闭其他标签页", "Close Other Tabs"),
+    ("关闭所有标签页", "Close All Tabs"),
+    ("重命名标签", "Rename Tab"),
+    ("未知系统", "Unknown system"),
+    ("逻辑核心", "Logical cores"),
+    ("进程数", "Processes"),
+    ("已暂停", "Paused"),
+    ("实时采集中", "Live sampling"),
+    ("等待数据", "Waiting for data"),
+    ("1 分钟", "1 minute"),
+    ("5 分钟", "5 minutes"),
+    ("15 分钟", "15 minutes"),
+    ("系统", "System"),
+    ("I/O 等待", "I/O wait"),
+    ("缓冲区", "Buffers"),
+    ("页面缓存", "Page cache"),
+    ("可用", "Available"),
+    ("空闲", "Free"),
+    ("交换空间", "Swap"),
+    ("{} 核", "{} cores"),
+    ("{} 天 {} 小时", "{}d {}h"),
+    ("{} 小时 {} 分", "{}h {}m"),
+    ("{} 分 {} 秒", "{}m {}s"),
+    ("{} 秒", "{}s"),
+    ("累计 ↓ {}  ↑ {}", "Total ↓ {}  ↑ {}"),
+    ("{} 个挂载点", "{} mount points"),
+    ("SSH 跳板链路", "SSH jump chain"),
+    (
+        "本机 → {} 台跳板 → 目标主机",
+        "Local → {} jump hosts → target",
+    ),
+    ("当前直连 · 可选择跳板主机", "Direct · Optional jump hosts"),
+    ("编辑链路", "Edit chain"),
+    ("配置跳板", "Configure jump hosts"),
+    (
+        "当前为直连。添加已保存的主机作为 SSH 跳板。",
+        "Direct connection. Add saved hosts as SSH jump hosts.",
+    ),
+    (
+        "允许自动连接已授权主机（无需逐次确认）",
+        "Automatically connect authorized hosts (no per-request approval)",
+    ),
+    (
+        "允许自动执行远程命令（无需逐条确认）",
+        "Automatically execute remote commands (no per-command approval)",
+    ),
+    (
+        "允许自动上传授权目录中的文件",
+        "Automatically upload files from authorized directories",
+    ),
+    (
+        "默认关闭。自动权限适用于所有已勾选主机，无逐条确认；关闭权限将拒绝后续和排队请求。SSH 密码及指纹仍由用户确认。",
+        "Off by default. Automatic permissions apply to checked hosts without per-command approval. Turning permissions off denies subsequent and queued requests. SSH passwords and fingerprints still require user confirmation.",
+    ),
+    (
+        "仅允许明确勾选的主机；远程命令不访问本机 Shell，不导出 SSH 凭证。",
+        "Only explicitly checked hosts are allowed. Remote commands cannot access the local shell or export SSH credentials.",
+    ),
+    (
+        "允许上传的本机源目录",
+        "Authorized local source directories",
+    ),
+    (
+        "仅上传授权目录内普通文件，不覆盖远端文件；禁止凭证与密钥文件。",
+        "Upload only regular files within authorized directories. Existing remote files will not be overwritten. Credentials and key files are prohibited.",
+    ),
+    ("绝对目录路径", "Absolute directory path"),
+    ("授权目录", "Authorize directory"),
+    ("本次会话操作记录", "Session activity"),
 ];

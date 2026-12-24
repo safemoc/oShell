@@ -138,6 +138,9 @@ enum Message {
 
 impl Desktop {
     fn new() -> Self {
+        if let Err(error) = crate::business::sync::recover_if_needed() {
+            eprintln!("Could not finish an interrupted sync apply: {error}");
+        }
         let settings = Settings::default();
         Self {
             #[cfg(any(windows, target_os = "macos"))]
@@ -280,7 +283,7 @@ impl Desktop {
                         );
                         if let Navigation::Select(id) = navigation {
                             let (navigation, split) = self.terminals.update(
-                                terminal::Message::Split(terminal::SplitLayout::SideBySide),
+                                terminal::Message::Split(terminal::SplitDirection::Right),
                                 Some(id),
                                 style::is_light(&self.theme),
                                 &mut self.hosts,
@@ -446,16 +449,36 @@ impl Desktop {
             Message::Sql(message) => return self.sql.update(message).map(Message::Sql),
             Message::ResizeAi(width) => self.ai_work_area = width,
             Message::Settings(settings::Message::Sync(message)) => {
-                if matches!(
-                    &message,
+                let reload = match &message {
                     crate::business::sync::Message::Transferred(
                         _,
-                        Ok(crate::business::sync::Transfer::Restored(..))
-                    ) | crate::business::sync::Message::AutoSynced(_, Ok(_))
-                ) {
-                    self.hosts.reload();
+                        Ok(crate::business::sync::Transfer::Restored { .. }),
+                    ) => true,
+                    crate::business::sync::Message::AutoSynced(_, Ok(report)) => report.applied,
+                    _ => false,
+                };
+                let task = self.settings.update_sync(message).map(Message::Settings);
+                if !reload {
+                    return task;
                 }
-                return self.settings.update_sync(message).map(Message::Settings);
+                self.hosts.reload();
+                self.commands.reload();
+                self.notes.reload();
+                self.notes.set_hosts(self.hosts.note_hosts());
+                crate::config::reload();
+                self.settings.reload_from_config();
+                if let Some(policy) = self.settings.take_imported_paste() {
+                    self.terminals.apply_saved_paste_policy(policy);
+                }
+                let highlights = crate::business::terminal_highlights::Plan::compile(
+                    &crate::config::terminal_highlights(),
+                )
+                .unwrap_or_default();
+                self.terminals.apply_highlights(highlights);
+                let next = self.settings.appearance();
+                self.theme = style::theme_with_panel_opacity(next, self.settings.panel_opacity());
+                self.terminals.set_theme(next.light);
+                return Task::batch([task, self.sql.reload().map(Message::Sql)]);
             }
             Message::Settings(settings::Message::MultilinePaste(policy)) => {
                 self.terminals.set_paste_policy(policy)
@@ -505,6 +528,7 @@ impl Desktop {
             }
             Message::WindowMaximized(maximized) => self.maximized = maximized,
             Message::Terminal(message) => {
+                let opening_drawer = matches!(&message, terminal::Message::ToggleDrawer(_));
                 let (navigation, task) = self.terminals.update(
                     message,
                     self.page.terminal(),
@@ -512,8 +536,24 @@ impl Desktop {
                     &mut self.hosts,
                     &self.commands,
                 );
+                let drawer_task = match self.terminals.open_drawer().filter(|_| opening_drawer) {
+                    Some(terminal::Drawer::Notes) => {
+                        self.notes.set_hosts(self.hosts.note_hosts());
+                        Task::none()
+                    }
+                    Some(terminal::Drawer::Commands) => {
+                        self.commands
+                            .set_terminal_target(self.terminals.command_target());
+                        Task::none()
+                    }
+                    Some(terminal::Drawer::Files) if self.page.terminal().is_some() => {
+                        self.files.enter().map(Message::Files)
+                    }
+                    _ => Task::none(),
+                };
                 return Task::batch([
                     task.map(Message::Terminal),
+                    drawer_task,
                     self.navigate_terminal(navigation),
                     self.refresh_file_connection(),
                 ]);
@@ -528,6 +568,9 @@ impl Desktop {
             }
             Message::Search(message) => return self.search_update(message),
             Message::Escape if self.search.is_open() => self.search.close(),
+            Message::Escape if self.terminals.renaming() => {
+                return self.update(Message::Terminal(terminal::Message::TabRenameCancel));
+            }
             Message::Escape if self.close_prompt.is_some() => self.close_prompt = None,
             Message::Escape if self.terminals.has_paste_prompt() => self.terminals.discard_paste(),
             Message::Escape if self.terminals.has_prompt() => {
@@ -721,15 +764,24 @@ impl Desktop {
             self.mcp_panel = false;
             return Task::none();
         }
+        let mut hosts = self.hosts.mcp_hosts();
+        for host in &mut hosts {
+            host.connected = self.file_target(host.id).is_some();
+        }
+        self.mcp.sync(hosts.clone(), || self.commands.mcp_templates());
         let action = self.mcp.update(message);
         if self.mcp.running() {
             self.mcp
-                .sync(self.hosts.mcp_hosts(), || self.commands.mcp_templates());
+                .sync(hosts, || self.commands.mcp_templates());
         }
         match action {
             mcp::Action::None => Task::none(),
             mcp::Action::Clipboard(text) => iced::clipboard::write(text),
             mcp::Action::Connect { request, host } => {
+                if self.file_target(host).is_some() {
+                    self.mcp.finish(request, "completed", "SSH 已连接且共享通道可用".into());
+                    return Task::none();
+                }
                 let Some(connection) = self.hosts.mcp_connect(host) else {
                     self.mcp
                         .finish(request, "failed", "主机不存在或已有连接请求".into());
@@ -779,6 +831,29 @@ impl Desktop {
                     move |result| Message::Mcp(mcp::Message::Finished(request, result)),
                 )
             }
+            mcp::Action::Execute { request, host, command } => {
+                let target = self.hosts.mcp_target(host).and_then(|(endpoint, hops)| {
+                    self.terminals.diagnostic_target(host, endpoint, &hops)
+                });
+                let Some(target) = target else {
+                    self.mcp.finish(request, "failed", "目标没有已认证的 SSH 共享通道，请先连接".into());
+                    return Task::none();
+                };
+                Task::perform(
+                    mcp::remote::execute(target, command),
+                    move |result| Message::Mcp(mcp::Message::Finished(request, result)),
+                )
+            }
+            mcp::Action::Upload { request, host, source, destination } => {
+                let Some(target) = self.file_target(host) else {
+                    self.mcp.finish(request, "failed", "目标没有已认证的 SSH 共享通道，请先连接".into());
+                    return Task::none();
+                };
+                Task::perform(
+                    mcp::remote::upload(target, source, destination),
+                    move |result| Message::Mcp(mcp::Message::Finished(request, result)),
+                )
+            }
         }
     }
 
@@ -793,6 +868,10 @@ impl Desktop {
             Navigation::Select(id) => {
                 if let Some(focus) = self.terminals.focus(id) {
                     self.page = Page::Terminal(id);
+                    if self.terminals.open_drawer() == Some(terminal::Drawer::Commands) {
+                        self.commands
+                            .set_terminal_target(self.terminals.command_target());
+                    }
                     return Task::batch([
                         focus.map(Message::Terminal),
                         self.terminals
@@ -915,6 +994,34 @@ impl Desktop {
             .into()
     }
 
+    fn terminal_drawer(&self) -> Option<Element<'_, Message>> {
+        if !self.terminals.drawer_rendering() {
+            return None;
+        }
+        Some(match self.terminals.drawer() {
+            terminal::Drawer::Monitor => return None,
+            terminal::Drawer::Notes => self.notes.view().map(Message::Notes),
+            terminal::Drawer::Commands => self.commands.view().map(Message::Commands),
+            terminal::Drawer::Files => self
+                .files
+                .view(
+                    self.hosts
+                        .file_hosts()
+                        .map(|(id, name)| files::HostChoice {
+                            id,
+                            name: name.to_owned(),
+                        })
+                        .collect(),
+                )
+                .map(Message::Files),
+            terminal::Drawer::Ai => self.assistant.view(
+                self.terminals.drawer_width() >= 600.0,
+                Message::Assistant,
+                iced::widget::Space::new().into(),
+            ),
+        })
+    }
+
     fn view(&self) -> Element<'_, Message> {
         let light = style::is_light(&self.theme);
         let mut layout = column![chrome::titlebar(
@@ -947,11 +1054,14 @@ impl Desktop {
                 .map(Message::Settings),
             Page::Terminal(id) => self
                 .terminals
-                .view(id, &self.commands, self.settings.shortcuts().terminal())
-                .map_or_else(
-                    || self.hosts.view(status_elapsed).map(Message::Hosts),
-                    |terminal| terminal.map(Message::Terminal),
-                ),
+                .view(
+                    id,
+                    &self.commands,
+                    self.settings.shortcuts().terminal(),
+                    Message::Terminal,
+                    self.terminal_drawer(),
+                )
+                .unwrap_or_else(|| self.hosts.view(status_elapsed).map(Message::Hosts)),
             Page::Files => self
                 .files
                 .view(
@@ -1010,7 +1120,13 @@ impl Desktop {
         } else {
             shell
         };
-        chrome::window_surface(shell, self.maximized)
+        let surface = chrome::window_surface(shell, self.maximized);
+        crate::business::terminal::click_outside::commit_on_outside(
+            surface,
+            self.terminals.renaming(),
+            self.terminals.rename_click_flag(),
+            Message::Terminal(terminal::Message::TabRenameCommit),
+        )
     }
 }
 

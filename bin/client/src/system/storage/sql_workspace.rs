@@ -23,6 +23,7 @@ impl std::fmt::Display for Kind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Profile {
     pub(crate) id: String,
     pub(crate) name: String,
@@ -46,13 +47,42 @@ pub(crate) struct History {
 }
 
 fn initialize(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch("PRAGMA foreign_keys = ON;
+    db.execute_batch(
+        "PRAGMA foreign_keys = ON;
         CREATE TABLE IF NOT EXISTS sql_profile (id TEXT PRIMARY KEY, spec TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS sql_history (
-            id INTEGER PRIMARY KEY, profile_id TEXT NOT NULL REFERENCES sql_profile(id) ON DELETE CASCADE,
+            id INTEGER PRIMARY KEY, profile_id TEXT NOT NULL,
             sql TEXT NOT NULL, ok INTEGER NOT NULL, timestamp INTEGER NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS sql_history_by_profile ON sql_history(profile_id, id DESC);")
+        CREATE INDEX IF NOT EXISTS sql_history_by_profile ON sql_history(profile_id, id DESC);",
+    )?;
+    let old = db
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='sql_history'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .unwrap_or_default();
+    if old.to_ascii_lowercase().contains("on delete cascade") {
+        db.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             BEGIN IMMEDIATE;
+             DROP TABLE IF EXISTS sql_history_migrating;
+             CREATE TABLE sql_history_migrating (
+                 id INTEGER PRIMARY KEY, profile_id TEXT NOT NULL,
+                 sql TEXT NOT NULL, ok INTEGER NOT NULL, timestamp INTEGER NOT NULL
+             );
+             INSERT INTO sql_history_migrating(id,profile_id,sql,ok,timestamp)
+                 SELECT id,profile_id,sql,ok,timestamp FROM sql_history;
+             DROP TABLE sql_history;
+             ALTER TABLE sql_history_migrating RENAME TO sql_history;
+             CREATE INDEX IF NOT EXISTS sql_history_by_profile ON sql_history(profile_id, id DESC);
+             COMMIT;
+             PRAGMA foreign_keys=ON;",
+        )?;
+    }
+    Ok(())
 }
 
 fn local() -> Result<Connection, String> {
@@ -78,11 +108,112 @@ pub(crate) fn profiles() -> Result<Vec<Profile>, String> {
 }
 
 pub(crate) fn save(profile: &Profile) -> Result<(), String> {
+    validate_profile(profile)?;
     let db = local()?;
     let spec = serde_json::to_string(profile).map_err(|_| "连接配置格式无效".to_owned())?;
     db.execute("INSERT INTO sql_profile(id,spec) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET spec=excluded.spec",
         params![profile.id,spec]).map_err(|_| "保存连接配置失败".to_owned())?;
     Ok(())
+}
+
+fn validate_profile(profile: &Profile) -> Result<(), String> {
+    let clean = |value: &str, max: usize, required: bool| {
+        (required || value.is_empty()) && value.len() <= max && !value.chars().any(char::is_control)
+    };
+    let valid = profile.id.len() <= 128
+        && profile
+            .id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        && !profile.id.is_empty()
+        && !profile.name.trim().is_empty()
+        && clean(&profile.name, 160, true)
+        && clean(&profile.group, 64, false)
+        && match profile.kind {
+            Kind::Sqlite => {
+                clean(&profile.file, 4096, true)
+                    && std::path::Path::new(&profile.file).is_absolute()
+                    && profile.host.is_empty()
+                    && profile.db.is_empty()
+                    && profile.user.is_empty()
+                    && !profile.loopback
+            }
+            Kind::Pg | Kind::MySql => {
+                clean(&profile.host, 512, true)
+                    && clean(&profile.db, 256, true)
+                    && clean(&profile.user, 256, true)
+                    && profile.file.is_empty()
+                    && profile.port > 0
+                    && (!profile.loopback
+                        || ["127.0.0.1", "::1", "localhost"].contains(&profile.host.as_str()))
+            }
+        };
+    if valid {
+        Ok(())
+    } else {
+        Err("无效的 SQL 连接配置快照。".into())
+    }
+}
+
+pub(crate) fn sync_profiles() -> Result<Vec<Profile>, String> {
+    let mut list = profiles()?;
+    list.sort_by(|left, right| left.id.cmp(&right.id));
+    for profile in &list {
+        validate_profile(profile)?;
+    }
+    Ok(list)
+}
+
+pub(crate) fn validate_profiles(items: &[Profile]) -> Result<(), String> {
+    if items.len() > 1024 {
+        return Err("SQL 连接配置数量超过限制。".into());
+    }
+    let mut ids = std::collections::HashSet::new();
+    for profile in items {
+        validate_profile(profile)?;
+        if !ids.insert(profile.id.as_str()) {
+            return Err("SQL 连接配置 ID 重复。".into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn replace_profiles(items: &[Profile]) -> Result<(), String> {
+    validate_profiles(items)?;
+    let mut db = local()?;
+    let tx = db
+        .transaction()
+        .map_err(|_| "无法开始保存 SQL 连接配置".to_owned())?;
+    let existing = {
+        let mut statement = tx
+            .prepare("SELECT id FROM sql_profile")
+            .map_err(|_| "无法读取 SQL 连接配置".to_owned())?;
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|_| "无法读取 SQL 连接配置".to_owned())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| "无法读取 SQL 连接配置".to_owned())?
+    };
+    let wanted = items
+        .iter()
+        .map(|profile| profile.id.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    for id in existing {
+        if !wanted.contains(id.as_str()) {
+            tx.execute("DELETE FROM sql_profile WHERE id=?1", [id])
+                .map_err(|_| "无法更新 SQL 连接配置".to_owned())?;
+        }
+    }
+    for profile in items {
+        let spec = serde_json::to_string(profile).map_err(|_| "连接配置格式无效".to_owned())?;
+        tx.execute(
+            "INSERT INTO sql_profile(id,spec) VALUES(?1,?2)
+             ON CONFLICT(id) DO UPDATE SET spec=excluded.spec",
+            params![profile.id, spec],
+        )
+        .map_err(|_| "无法更新 SQL 连接配置".to_owned())?;
+    }
+    tx.commit().map_err(|_| "无法保存 SQL 连接配置".to_owned())
 }
 
 pub(crate) fn history(profile: &str) -> Result<Vec<History>, String> {

@@ -4,24 +4,29 @@ use std::{
 };
 
 use iced::{
-    Element, Fill, Point, Rectangle, Renderer, Task, Theme, mouse,
+    Border, Element, Event, Fill, Point, Rectangle, Renderer, Size, Task, Theme, mouse,
     widget::{
-        button, canvas, column, container, progress_bar, row, scrollable, text::Wrapping, tooltip,
+        Space, button, canvas, column, container, progress_bar, row, scrollable, text::Wrapping,
+        tooltip,
     },
+    window,
 };
 
-use super::{Message, collection_glow};
+use super::Message;
 use crate::{
     style::{
-        ACCENT, BORDER, Icon, LARGE_PANEL, MUTED, RED, SUCCESS, TERMINAL_MONITOR_PANEL, UiColor,
-        caption, heading, icon, panel, quiet, raw_heading, raw_text, selected, surface, ui_text,
+        ACCENT, ACCENT_SURFACE, BORDER, FIELD, GOLD, Icon, LARGE_PANEL, MUTED, RED, SUCCESS,
+        TERMINAL_MONITOR_PANEL, UiColor, caption, heading, icon, panel, quiet, raw_heading,
+        raw_text, selected, status_dot::Light, surface, ui_text,
     },
     system::terminal::metrics::{Cpu, Sample, Target, collect},
 };
 
-pub(super) const PANEL_WIDTH: f32 = 304.0;
+pub(super) const PANEL_WIDTH: f32 = 344.0;
 pub(super) const SAMPLE_INTERVAL: Duration = Duration::from_secs(3);
 const HISTORY_POINTS: usize = (5 * 60 / SAMPLE_INTERVAL.as_secs()) as usize;
+const CHART_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+const CHART_ENTRANCE: Duration = Duration::from_millis(560);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Tab {
@@ -50,7 +55,6 @@ pub(super) struct Monitor {
     active: Option<u64>,
     waiting: bool,
     collecting: bool,
-    collection_glow: Option<collection_glow::Motion>,
     discard_inflight: bool,
     snapshot: Option<(Sample, Instant)>,
     cpu: Option<f32>,
@@ -91,9 +95,6 @@ impl Monitor {
     }
 
     pub(super) fn set_collecting(&mut self, enable: bool) {
-        if self.collecting != enable {
-            self.collection_glow = enable.then(|| collection_glow::Motion::new(Instant::now()));
-        }
         self.collecting = enable;
         if !enable {
             self.discard_pending();
@@ -129,9 +130,6 @@ impl Monitor {
         };
         if self.waiting {
             return Task::none();
-        }
-        if let Some(glow) = self.collection_glow.as_mut() {
-            glow.sample(Instant::now());
         }
         self.waiting = true;
         self.request = self.request.wrapping_add(1);
@@ -243,48 +241,77 @@ impl Monitor {
             .copied()
             .filter(|_| current)
             .collect::<Vec<_>>();
-        let (status, status_color) = if !self.collecting {
-            ("采集已关闭", MUTED)
-        } else if error.is_some() {
-            ("采样异常", RED)
-        } else if data.is_some() {
-            ("采样正常", SUCCESS)
-        } else {
-            ("等待采样", MUTED)
-        };
+        let light = status_light(self.collecting, error.is_some(), data.is_some());
+        let state = monitor_state(self.collecting, error.is_some(), data.is_some());
         let header = row![
-            caption("系统监控").width(Fill),
-            collection_button(self.collecting, self.collection_glow),
+            row![
+                icon(Icon::Activity, ACCENT, 15),
+                heading("系统监控").size(14)
+            ]
+            .spacing(6)
+            .align_y(iced::Center),
+            Space::new().width(Fill),
         ]
         .align_y(iced::Center)
         .spacing(4);
-        let overview = column![
-            container(icon(Icon::Server, MUTED, 22))
-                .padding(10)
-                .style(|theme| surface(theme, TERMINAL_MONITOR_PANEL, 12)),
-            raw_heading(label.to_owned())
-                .size(18)
-                .align_x(iced::Center)
-                .wrapping(Wrapping::WordOrGlyph),
-            row![
-                caption("●").size(9).style(status_color.text_style()),
-                caption(status),
+        let hero = card(
+            column![
+                row![
+                    container(icon(Icon::Server, ACCENT, 20))
+                        .padding(9)
+                        .style(|theme| surface(theme, ACCENT_SURFACE, 10)),
+                    column![
+                        raw_heading(label.to_owned())
+                            .size(17)
+                            .wrapping(Wrapping::WordOrGlyph),
+                        caption(
+                            data.and_then(|s| s.system.clone())
+                                .unwrap_or_else(|| "未知系统".into())
+                        ),
+                    ]
+                    .spacing(2)
+                    .width(Fill),
+                    collection_button(self.collecting, light, state),
+                ]
+                .align_y(iced::Center)
+                .spacing(10),
+                row![
+                    stat_tile(
+                        "运行时间",
+                        data.and_then(|s| s.uptime)
+                            .map_or_else(|| "—".into(), format_uptime)
+                    ),
+                    stat_tile(
+                        "逻辑核心",
+                        data.and_then(|s| s.cores)
+                            .map_or_else(|| "—".into(), |n| format!("{n} 核"))
+                    ),
+                    stat_tile(
+                        "进程数",
+                        data.map_or_else(
+                            || "—".into(),
+                            |s| if s.processes_limited {
+                                "5000+".into()
+                            } else {
+                                s.process_count
+                                    .map_or_else(|| "—".into(), |n| n.to_string())
+                            }
+                        )
+                    ),
+                ]
+                .spacing(6),
             ]
-            .align_y(iced::Center)
-            .spacing(6),
-        ]
-        .align_x(iced::Center)
-        .spacing(6)
-        .width(Fill);
+            .spacing(10),
+        );
         let tabs = row![
-            tab_button("概览", Tab::Overview, self.tab),
-            tab_button("进程", Tab::Processes, self.tab),
-            tab_button("网络", Tab::Network, self.tab),
+            tab_button("概览", Icon::Grid, Tab::Overview, self.tab),
+            tab_button("进程", Icon::List, Tab::Processes, self.tab),
+            tab_button("网络", Icon::Cloud, Tab::Network, self.tab),
         ]
         .spacing(3);
         let tabs = container(tabs)
             .padding(3)
-            .style(|theme| surface(theme, TERMINAL_MONITOR_PANEL, 9));
+            .style(|theme| surface(theme, TERMINAL_MONITOR_PANEL, 10));
 
         let mut content = column![].spacing(9);
         if let Some(error) = error {
@@ -302,24 +329,28 @@ impl Monitor {
                     .iter()
                     .map(|point| point.cpu.map(f64::from))
                     .collect();
+                let cpu_parts = self.cpu_parts.filter(|_| current);
+                let load = data.and_then(|s| s.load);
                 content = content
                     .push(card(
                         column![
-                            metric_header("CPU", percent_label(cpu)),
-                            chart(cpu_history, Vec::new(), 100.0, 65, ACCENT),
+                            metric_header(
+                                "CPU",
+                                percent_label(cpu),
+                                cpu.map_or(ACCENT, utilization_color)
+                            ),
+                            chart(cpu_history, Vec::new(), 100.0, 82, ACCENT),
                             caption("最近 5 分钟 · 0–100%"),
-                            caption(self.cpu_parts.filter(|_| current).map_or_else(
-                                || "用户 / 系统 / I/O 等待：—".into(),
-                                |[user, sys, io]| format!(
-                                    "用户 {user:.1}%  系统 {sys:.1}%  I/O {io:.1}%"
-                                ),
-                            )),
-                            caption(data.and_then(|s| s.load).map_or_else(
-                                || "1 / 5 / 15 分钟负载：—".into(),
-                                |[l1, l5, l15]| format!("负载  {l1:.2} / {l5:.2} / {l15:.2}")
-                            )),
+                            breakdown_bar(cpu_parts),
+                            breakdown_legend(cpu_parts),
+                            row![
+                                load_tile("1 分钟", load.map(|l| l[0])),
+                                load_tile("5 分钟", load.map(|l| l[1])),
+                                load_tile("15 分钟", load.map(|l| l[2])),
+                            ]
+                            .spacing(6),
                         ]
-                        .spacing(7),
+                        .spacing(8),
                     ))
                     .push(memory_card(data))
                     .push(
@@ -330,41 +361,55 @@ impl Monitor {
                         .spacing(8),
                     )
                     .push(storage_card(data))
-                    .push(self.process_list(data, 5, "活跃进程"));
+                    .push(self.process_list(data, 6, "活跃进程"));
             }
             Tab::Processes => content = content.push(self.process_list(data, 100, "进程")),
             Tab::Network => {
                 let rx_peak = peak(&rx);
                 let tx_peak = peak(&tx);
-                let scale = rx_peak.into_iter().chain(tx_peak).fold(1.0, f64::max);
+                let scale = rx_peak
+                    .into_iter()
+                    .chain(tx_peak)
+                    .fold(1.0, f64::max)
+                    .max(1.0);
                 let totals = data.and_then(|s| s.network);
+                let combined = download.zip(upload).map(|(down, up)| down + up);
                 content = content
                     .push(card(
                         column![
-                            heading("实时流量"),
+                            metric_header("实时流量", rate_label(combined), ACCENT),
                             row![
                                 network_metric("↓ 接收", download, rx_peak, ACCENT),
                                 network_metric("↑ 发送", upload, tx_peak, SUCCESS),
                             ]
                             .spacing(8),
-                            chart(rx, tx, scale, 86, ACCENT),
+                            chart(rx, tx, scale, 96, ACCENT),
                             caption("最近 5 分钟 · 不含回环接口"),
                         ]
-                        .spacing(10),
+                        .spacing(9),
                     ))
                     .push(card(
                         column![
                             heading("累计流量"),
-                            caption(totals.map_or_else(
-                                || "接收：暂无数据".into(),
-                                |(bytes, _)| format!("接收：{}", size(bytes as f64))
-                            )),
-                            caption(totals.map_or_else(
-                                || "发送：暂无数据".into(),
-                                |(_, bytes)| format!("发送：{}", size(bytes as f64))
-                            )),
+                            row![
+                                stat_tile(
+                                    "↓ 接收",
+                                    totals.map_or_else(
+                                        || "—".into(),
+                                        |(bytes, _)| size(bytes as f64)
+                                    )
+                                ),
+                                stat_tile(
+                                    "↑ 发送",
+                                    totals.map_or_else(
+                                        || "—".into(),
+                                        |(_, bytes)| size(bytes as f64)
+                                    )
+                                ),
+                            ]
+                            .spacing(6),
                         ]
-                        .spacing(7),
+                        .spacing(8),
                     ))
                     .push(self.interface_list(data));
             }
@@ -372,13 +417,13 @@ impl Monitor {
 
         let body = column![
             header,
-            overview,
+            hero,
             tabs,
             scrollable(container(content).width(Fill).padding([0, 4]))
                 .width(Fill)
                 .height(Fill)
                 .direction(scrollable::Direction::Vertical(
-                    scrollable::Scrollbar::new().width(3).scroller_width(3)
+                    scrollable::Scrollbar::new().width(4).scroller_width(4)
                 )),
         ]
         .spacing(9);
@@ -398,7 +443,18 @@ impl Monitor {
         title: &'static str,
     ) -> Element<'static, Message> {
         let mut block = column![
-            heading(title),
+            row![
+                heading(title).width(Fill),
+                caption(data.map_or_else(String::new, |s| {
+                    if s.processes_limited || s.processes.len() >= 5000 {
+                        "5000+".into()
+                    } else {
+                        format!("{} 个", s.processes.len())
+                    }
+                })),
+            ]
+            .align_y(iced::Center)
+            .spacing(6),
             row![
                 sort_button("按 CPU", ProcessSort::Cpu, self.sort),
                 sort_button("按内存", ProcessSort::Memory, self.sort),
@@ -426,10 +482,17 @@ impl Monitor {
         if self.process_cpu.is_empty() && self.sort == ProcessSort::Cpu {
             block = block.push(caption("等待两次采样计算 CPU"));
         }
-        for process in processes.iter().take(limit) {
+        for (index, process) in processes.iter().take(limit).enumerate() {
             let pct = self.process_cpu.get(&process.pid).copied();
+            let color = pct.map_or(MUTED, utilization_color);
             block = block.push(
                 row![
+                    container(
+                        ui_text(format!("{:02}", index + 1))
+                            .size(11)
+                            .style(MUTED.text_style())
+                    )
+                    .width(22),
                     column![
                         raw_heading(process.name.clone()).wrapping(Wrapping::WordOrGlyph),
                         caption(format!("PID {}", process.pid))
@@ -437,12 +500,15 @@ impl Monitor {
                     .width(Fill)
                     .spacing(2),
                     column![
-                        ui_text(percent_label(pct)),
+                        ui_text(percent_label(pct))
+                            .size(12)
+                            .style(color.text_style()),
                         caption(size(process.memory as f64))
                     ]
                     .align_x(iced::Right)
                     .spacing(2),
                 ]
+                .align_y(iced::Center)
                 .spacing(6),
             );
         }
@@ -470,7 +536,7 @@ impl Monitor {
             caption(format!("{} 个", sample.interfaces.len()))
         ],]
         .spacing(8);
-        for (name, _, _) in &sample.interfaces {
+        for (name, rx_total, tx_total) in &sample.interfaces {
             let (rx, tx) = self
                 .interface_speed
                 .get(name)
@@ -479,20 +545,25 @@ impl Monitor {
                 row![
                     column![
                         raw_text(name.clone()).wrapping(Wrapping::WordOrGlyph),
-                        caption(if name == "lo" {
-                            "回环接口"
-                        } else {
-                            "网络接口"
-                        })
+                        caption(format!(
+                            "累计 ↓ {}  ↑ {}",
+                            size(*rx_total as f64),
+                            size(*tx_total as f64)
+                        )),
                     ]
                     .width(Fill),
                     column![
-                        caption(format!("↓ {}", rate_label(rx))),
-                        caption(format!("↑ {}", rate_label(tx)))
+                        ui_text(format!("↓ {}", rate_label(rx)))
+                            .size(11)
+                            .style(ACCENT.text_style()),
+                        ui_text(format!("↑ {}", rate_label(tx)))
+                            .size(11)
+                            .style(SUCCESS.text_style()),
                     ]
                     .align_x(iced::Right)
                     .spacing(2),
                 ]
+                .align_y(iced::Center)
                 .spacing(5),
             );
         }
@@ -508,6 +579,53 @@ fn rate_between(now: (u64, u64), old: (u64, u64), secs: f64) -> Option<(f64, f64
         now.0.checked_sub(old.0)? as f64 / secs,
         now.1.checked_sub(old.1)? as f64 / secs,
     ))
+}
+
+fn status_light(collecting: bool, error: bool, _data: bool) -> Light {
+    if !collecting {
+        Light::Neutral
+    } else if error {
+        Light::Offline
+    } else {
+        Light::Online
+    }
+}
+
+fn monitor_state(collecting: bool, error: bool, data: bool) -> &'static str {
+    if !collecting {
+        "已暂停"
+    } else if error {
+        "采样异常"
+    } else if data {
+        "实时采集中"
+    } else {
+        "等待数据"
+    }
+}
+
+fn utilization_color(percent: f32) -> UiColor {
+    if percent >= 90.0 {
+        RED
+    } else if percent >= 75.0 {
+        GOLD
+    } else {
+        ACCENT
+    }
+}
+
+fn format_uptime(seconds: u64) -> String {
+    let days = seconds / 86_400;
+    let hours = (seconds % 86_400) / 3_600;
+    let minutes = (seconds % 3_600) / 60;
+    if days > 0 {
+        format!("{days} 天 {hours} 小时")
+    } else if hours > 0 {
+        format!("{hours} 小时 {minutes} 分")
+    } else if minutes > 0 {
+        format!("{minutes} 分 {} 秒", seconds % 60)
+    } else {
+        format!("{seconds} 秒")
+    }
 }
 
 fn cpu_breakdown(now: &Sample, prev: &Sample) -> Option<[f32; 3]> {
@@ -556,8 +674,8 @@ fn sort_button(
     sort: ProcessSort,
     active: ProcessSort,
 ) -> Element<'static, Message> {
-    button(container(caption(title)).center_x(Fill))
-        .padding([3, 5])
+    button(container(ui_text(title).size(11)).center_x(Fill))
+        .padding([4, 5])
         .width(Fill)
         .style(move |theme, status| {
             if sort == active {
@@ -578,37 +696,196 @@ fn missing_detail(data: Option<&Sample>) -> &'static str {
     }
 }
 
+fn stat_tile(label: &'static str, value: String) -> Element<'static, Message> {
+    container(column![caption(label).size(11), heading(value).size(13)].spacing(2))
+        .width(Fill)
+        .padding([7, 9])
+        .style(|theme| surface(theme, FIELD, 8))
+        .into()
+}
+
+fn load_tile(label: &'static str, value: Option<f32>) -> Element<'static, Message> {
+    detail_tile(
+        label,
+        value.map_or_else(|| "—".into(), |v| format!("{v:.2}")),
+    )
+}
+
+fn detail_tile(label: &'static str, value: String) -> Element<'static, Message> {
+    container(
+        column![
+            caption(label).size(11),
+            ui_text(value).size(12).style(MUTED.text_style()),
+        ]
+        .spacing(2),
+    )
+    .width(Fill)
+    .padding([6, 8])
+    .style(|theme| surface(theme, FIELD, 8))
+    .into()
+}
+
+fn usage_percent(data: Option<(u64, u64)>) -> Option<f32> {
+    data.filter(|(_, total)| *total > 0)
+        .map(|(used, total)| (100.0 * used as f32 / total as f32).clamp(0.0, 100.0))
+}
+
+fn usage_bar(percent: Option<f32>) -> Element<'static, Message> {
+    let color = percent.map_or(ACCENT, utilization_color);
+    progress_bar(0.0..=100.0, percent.unwrap_or(0.0))
+        .girth(6)
+        .style(move |theme| progress_bar::Style {
+            background: BORDER.resolve(theme).scale_alpha(0.6).into(),
+            bar: color.resolve(theme).into(),
+            border: Border {
+                radius: 3.0.into(),
+                ..Default::default()
+            },
+        })
+        .into()
+}
+
+fn breakdown_bar(parts: Option<[f32; 3]>) -> Element<'static, Message> {
+    canvas(Breakdown { parts }).width(Fill).height(8).into()
+}
+
+struct Breakdown {
+    parts: Option<[f32; 3]>,
+}
+
+impl canvas::Program<Message> for Breakdown {
+    type State = ();
+
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &Renderer,
+        theme: &Theme,
+        bounds: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let w = frame.width();
+        let h = frame.height();
+        frame.fill(
+            &canvas::Path::rounded_rectangle(Point::ORIGIN, Size::new(w, h), (h / 2.0).into()),
+            BORDER.resolve(theme).scale_alpha(0.55),
+        );
+        if let Some([user, sys, io]) = self.parts {
+            let mut consumed: f32 = 0.0;
+            for (value, color) in [(user, ACCENT), (sys, GOLD), (io, RED)] {
+                let advance = (value.max(0.0) / 100.0).min(1.0);
+                let start = w * consumed.min(1.0);
+                let end = w * (consumed + advance).min(1.0);
+                if end > start {
+                    frame.fill(
+                        &canvas::Path::rectangle(Point::new(start, 0.0), Size::new(end - start, h)),
+                        color.resolve(theme),
+                    );
+                }
+                consumed += advance;
+            }
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+fn breakdown_legend(parts: Option<[f32; 3]>) -> Element<'static, Message> {
+    row![
+        legend_item("用户", parts.map(|values| values[0]), ACCENT),
+        legend_item("系统", parts.map(|values| values[1]), GOLD),
+        legend_item("I/O 等待", parts.map(|values| values[2]), RED),
+    ]
+    .spacing(10)
+    .into()
+}
+
+fn legend_item(
+    label: &'static str,
+    value: Option<f32>,
+    color: UiColor,
+) -> Element<'static, Message> {
+    row![
+        container(Space::new().width(6).height(6)).style(move |theme| surface(theme, color, 3)),
+        caption(label).size(11),
+        ui_text(percent_label(value))
+            .size(11)
+            .style(color.text_style()),
+    ]
+    .align_y(iced::Center)
+    .spacing(4)
+    .into()
+}
+
 fn memory_card(data: Option<&Sample>) -> Element<'static, Message> {
-    let mut block = column![usage_content("内存", data.and_then(|s| s.memory))].spacing(7);
+    let memory = data.and_then(|s| s.memory);
+    let percent = usage_percent(memory);
+    let mut block = column![
+        metric_header(
+            "内存",
+            percent_label(percent),
+            percent.map_or(ACCENT, utilization_color)
+        ),
+        usage_bar(percent),
+        caption(memory.map_or_else(
+            || "暂无数据".into(),
+            |(used, total)| format!("{} / {}", size(used as f64), size(total as f64))
+        )),
+    ]
+    .spacing(7);
     if let Some([free, available, buffers, cached]) = data.and_then(|s| s.memory_parts) {
-        let format_bytes = |value| size(value as f64);
-        block = block
-            .push(caption(format!(
-                "可用 {}  空闲 {}",
-                format_bytes(available),
-                format_bytes(free)
-            )))
-            .push(caption(format!(
-                "缓冲 {}  缓存 {}",
-                format_bytes(buffers),
-                format_bytes(cached)
-            )));
+        block = block.push(
+            row![
+                detail_tile("可用", size(available as f64)),
+                detail_tile("空闲", size(free as f64)),
+                detail_tile("缓冲区", size(buffers as f64)),
+                detail_tile("页面缓存", size(cached as f64)),
+            ]
+            .spacing(5),
+        );
     }
     if let Some((used, total)) = data.and_then(|s| s.swap) {
-        block = block.push(caption(if total == 0 {
-            "Swap 未启用".into()
+        block = block.push(caption("交换空间").size(11));
+        if total == 0 {
+            block = block.push(caption("Swap 未启用"));
         } else {
-            format!("Swap {} / {}", size(used as f64), size(total as f64))
-        }));
+            let percent = usage_percent(Some((used, total)));
+            block = block
+                .push(
+                    row![
+                        heading(format!("{} / {}", size(used as f64), size(total as f64)))
+                            .size(12)
+                            .width(Fill),
+                        ui_text(percent_label(percent))
+                            .size(11)
+                            .style(MUTED.text_style()),
+                    ]
+                    .align_y(iced::Center)
+                    .spacing(5),
+                )
+                .push(usage_bar(percent));
+        }
     }
     card(block)
 }
 
 fn storage_card(data: Option<&Sample>) -> Element<'static, Message> {
-    let mut block = column![heading("存储空间")].spacing(9);
+    let mut block = column![].spacing(9);
     let Some(sample) = data else {
-        return card(block.push(caption("等待可用采样")));
+        return card(column![heading("存储空间"), caption("等待可用采样")].spacing(9));
     };
+    block = block.push(
+        row![
+            heading("存储空间").width(Fill),
+            caption(if sample.mounts.is_empty() {
+                String::new()
+            } else {
+                format!("{} 个挂载点", sample.mounts.len())
+            }),
+        ]
+        .align_y(iced::Center)
+        .spacing(5),
+    );
     if sample.mounts.is_empty() {
         block = block.push(usage_content("系统盘", sample.disk));
     } else {
@@ -619,35 +896,59 @@ fn storage_card(data: Option<&Sample>) -> Element<'static, Message> {
     card(block)
 }
 
-fn tab_button(title: &'static str, tab: Tab, active: Tab) -> Element<'static, Message> {
-    button(container(ui_text(title)).center_x(Fill))
-        .width(Fill)
-        .padding([4, 5])
-        .style(move |theme, status| {
-            if tab == active {
-                selected(theme, status)
-            } else {
-                quiet(theme, status)
-            }
-        })
-        .on_press(Message::SelectMonitorTab(tab))
-        .into()
+fn tab_button(
+    title: &'static str,
+    symbol: Icon,
+    tab: Tab,
+    active: Tab,
+) -> Element<'static, Message> {
+    let color = if tab == active { ACCENT } else { MUTED };
+    button(
+        container(
+            row![icon(symbol, color, 14), ui_text(title).size(12)]
+                .spacing(5)
+                .align_y(iced::Center),
+        )
+        .center_x(Fill),
+    )
+    .width(Fill)
+    .padding([6, 5])
+    .style(move |theme, status| {
+        if tab == active {
+            selected(theme, status)
+        } else {
+            quiet(theme, status)
+        }
+    })
+    .on_press(Message::SelectMonitorTab(tab))
+    .into()
 }
 
 fn card(content: iced::widget::Column<'static, Message>) -> Element<'static, Message> {
     container(content)
         .width(Fill)
-        .padding(10)
-        .style(|theme| surface(theme, TERMINAL_MONITOR_PANEL, 12))
+        .padding(11)
+        .style(|theme| container::Style {
+            border: Border {
+                color: BORDER.resolve(theme).scale_alpha(0.55),
+                width: 1.0,
+                radius: 12.0.into(),
+            },
+            ..surface(theme, TERMINAL_MONITOR_PANEL, 12)
+        })
         .into()
 }
 
-fn metric_header(title: impl Into<String>, value: String) -> Element<'static, Message> {
+fn metric_header(
+    title: impl Into<String>,
+    value: String,
+    color: UiColor,
+) -> Element<'static, Message> {
     row![
         heading(title.into())
             .wrapping(Wrapping::WordOrGlyph)
             .width(Fill),
-        heading(value).size(16)
+        heading(value).size(16).style(color.text_style())
     ]
     .align_y(iced::Center)
     .spacing(5)
@@ -659,30 +960,21 @@ fn percent_label(percent: Option<f32>) -> String {
 }
 
 fn usage_content(title: impl Into<String>, data: Option<(u64, u64)>) -> Element<'static, Message> {
-    let percent = data
-        .filter(|(_, total)| *total > 0)
-        .map(|(used, total)| (100.0 * used as f32 / total as f32).clamp(0.0, 100.0));
-    let mut inner = column![
-        metric_header(title, percent_label(percent)),
+    let percent = usage_percent(data);
+    column![
+        metric_header(
+            title,
+            percent_label(percent),
+            percent.map_or(ACCENT, utilization_color)
+        ),
+        usage_bar(percent),
         caption(data.map_or_else(
             || "暂无数据".into(),
             |(used, total)| format!("{} / {}", size(used as f64), size(total as f64))
         )),
     ]
-    .spacing(7);
-    if let Some(value) = percent {
-        inner = inner.push(progress_bar(0.0..=100.0, value).girth(5).style(|theme| {
-            progress_bar::Style {
-                background: BORDER.resolve(theme).into(),
-                bar: ACCENT.resolve(theme).into(),
-                border: iced::Border {
-                    radius: 3.0.into(),
-                    ..Default::default()
-                },
-            }
-        }));
-    }
-    inner.into()
+    .spacing(6)
+    .into()
 }
 
 fn rate_label(value: Option<f64>) -> String {
@@ -698,9 +990,11 @@ fn rate_card(
     let max = peak(&values).unwrap_or(1.0).max(1.0);
     card(
         column![
-            caption(title),
-            heading(rate_label(value)).size(15),
-            chart(values, Vec::new(), max, 30, color),
+            caption(title).style(color.text_style()),
+            heading(rate_label(value))
+                .size(15)
+                .style(color.text_style()),
+            chart(values, Vec::new(), max, 34, color),
         ]
         .spacing(5),
     )
@@ -741,10 +1035,7 @@ fn chart(
     color: UiColor,
 ) -> Element<'static, Message> {
     if primary.iter().chain(&secondary).all(Option::is_none) {
-        return container(caption("等待趋势数据"))
-            .center_y(height)
-            .width(Fill)
-            .into();
+        return chart_loading(color, height);
     }
     canvas(Trend {
         primary,
@@ -757,19 +1048,62 @@ fn chart(
     .into()
 }
 
-struct Trend {
-    primary: Vec<Option<f64>>,
-    secondary: Vec<Option<f64>>,
-    max: f64,
+fn chart_loading(color: UiColor, height: u32) -> Element<'static, Message> {
+    let dots = canvas(Loading { color }).width(Fill).height(20);
+    let body: Element<'static, Message> = if height >= 56 {
+        column![
+            dots,
+            container(caption("等待趋势数据").size(11))
+                .width(Fill)
+                .center_x(Fill)
+        ]
+        .spacing(2)
+        .width(Fill)
+        .into()
+    } else {
+        dots.into()
+    };
+    container(body).center_y(height).width(Fill).into()
+}
+
+struct Loading {
     color: UiColor,
 }
 
-impl canvas::Program<Message> for Trend {
-    type State = ();
+struct LoadingState {
+    started: Instant,
+    now: Instant,
+}
+
+impl Default for LoadingState {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self { started: now, now }
+    }
+}
+
+impl canvas::Program<Message> for Loading {
+    type State = LoadingState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &Event,
+        _: Rectangle,
+        _: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        if let Event::Window(window::Event::RedrawRequested(at)) = event {
+            state.now = state.now.max(*at);
+            return Some(canvas::Action::request_redraw_at(
+                *at + CHART_FRAME_INTERVAL,
+            ));
+        }
+        None
+    }
 
     fn draw(
         &self,
-        _: &(),
+        state: &Self::State,
         renderer: &Renderer,
         theme: &Theme,
         bounds: Rectangle,
@@ -778,42 +1112,191 @@ impl canvas::Program<Message> for Trend {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let w = frame.width();
         let h = frame.height();
-        for y in [h / 2.0, h - 3.0] {
-            frame.stroke(
-                &canvas::Path::line(Point::new(0.0, y), Point::new(w, y)),
-                canvas::Stroke::default().with_color(BORDER.resolve(theme)),
+        let color = self.color.resolve(theme);
+        let elapsed = state
+            .now
+            .saturating_duration_since(state.started)
+            .as_secs_f32();
+        let spacing = 11.0;
+        let start = w / 2.0 - spacing;
+        let base_y = h / 2.0 + 2.0;
+        for index in 0..3 {
+            let phase = (elapsed * 1.9 - index as f32 * 0.16).rem_euclid(1.0);
+            let lift = (std::f32::consts::PI * phase).sin().max(0.0);
+            frame.fill(
+                &canvas::Path::circle(
+                    Point::new(start + index as f32 * spacing, base_y - lift * 5.0),
+                    2.4 + 0.6 * lift,
+                ),
+                color.scale_alpha(0.22 + 0.68 * lift),
             );
         }
-        for (values, color) in [(&self.secondary, SUCCESS), (&self.primary, self.color)] {
-            let mut last = None;
-            let trace = canvas::Path::new(|path| {
-                let mut connected = false;
-                for (index, value) in values.iter().enumerate() {
-                    if let Some(value) = value {
-                        let x = (w - 6.0) * (HISTORY_POINTS - values.len() + index) as f32
-                            / (HISTORY_POINTS - 1) as f32;
-                        let y = h - 3.0 - (h - 6.0) * (value / self.max).clamp(0.0, 1.0) as f32;
-                        let point = Point::new(x + 3.0, y);
-                        if connected {
-                            path.line_to(point);
-                        } else {
-                            path.move_to(point);
-                        }
-                        connected = true;
-                        last = Some(point);
-                    } else {
-                        connected = false;
-                        last = None;
-                    }
+        vec![frame.into_geometry()]
+    }
+}
+
+fn entrance_progress(elapsed: Duration) -> f32 {
+    let t = (elapsed.as_secs_f32() / CHART_ENTRANCE.as_secs_f32()).clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+fn reveal_points(points: &[Point], limit: f32) -> Vec<Point> {
+    let mut visible = Vec::with_capacity(points.len());
+    for &point in points {
+        if point.x <= limit {
+            visible.push(point);
+        } else {
+            if let Some(&previous) = visible.last()
+                && limit > previous.x
+            {
+                let span = point.x - previous.x;
+                if span > f32::EPSILON {
+                    let ratio = ((limit - previous.x) / span).clamp(0.0, 1.0);
+                    visible.push(Point::new(
+                        limit,
+                        previous.y + (point.y - previous.y) * ratio,
+                    ));
                 }
-            });
-            let color = color.resolve(theme);
+            }
+            break;
+        }
+    }
+    visible
+}
+
+struct Trend {
+    primary: Vec<Option<f64>>,
+    secondary: Vec<Option<f64>>,
+    max: f64,
+    color: UiColor,
+}
+
+struct TrendState {
+    started: Instant,
+    now: Instant,
+}
+
+impl Default for TrendState {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self { started: now, now }
+    }
+}
+
+impl canvas::Program<Message> for Trend {
+    type State = TrendState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &Event,
+        _: Rectangle,
+        _: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        if let Event::Window(window::Event::RedrawRequested(at)) = event {
+            state.now = state.now.max(*at);
+            if state.now.saturating_duration_since(state.started) < CHART_ENTRANCE {
+                return Some(canvas::Action::request_redraw_at(
+                    *at + CHART_FRAME_INTERVAL,
+                ));
+            }
+        }
+        None
+    }
+
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &Renderer,
+        theme: &Theme,
+        bounds: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let w = frame.width();
+        let h = frame.height();
+        let progress = entrance_progress(state.now.saturating_duration_since(state.started));
+        let limit = 3.0 + (w - 6.0) * progress;
+        let dim = BORDER
+            .resolve(theme)
+            .scale_alpha(0.45 * (0.35 + 0.65 * progress));
+        for fraction in [0.25, 0.5, 0.75] {
+            let y = h - 3.0 - (h - 6.0) * fraction;
             frame.stroke(
-                &trace,
-                canvas::Stroke::default().with_width(1.5).with_color(color),
+                &canvas::Path::line(Point::new(0.0, y), Point::new(w, y)),
+                canvas::Stroke::default().with_width(1.0).with_color(dim),
             );
-            if let Some(point) = last {
-                frame.fill(&canvas::Path::circle(point, 2.0), color);
+        }
+        frame.stroke(
+            &canvas::Path::line(Point::new(0.0, h - 3.0), Point::new(w, h - 3.0)),
+            canvas::Stroke::default()
+                .with_color(BORDER.resolve(theme).scale_alpha(0.35 + 0.65 * progress)),
+        );
+        for (values, color) in [(&self.secondary, SUCCESS), (&self.primary, self.color)] {
+            let mut current = Vec::new();
+            let mut segments: Vec<Vec<Point>> = Vec::new();
+            for (index, value) in values.iter().enumerate() {
+                if let Some(value) = value {
+                    let x = (w - 6.0) * (HISTORY_POINTS - values.len() + index) as f32
+                        / (HISTORY_POINTS - 1) as f32;
+                    let y = h - 3.0 - (h - 6.0) * (value / self.max).clamp(0.0, 1.0) as f32;
+                    current.push(Point::new(x + 3.0, y));
+                } else if !current.is_empty() {
+                    segments.push(std::mem::take(&mut current));
+                }
+            }
+            if !current.is_empty() {
+                segments.push(current);
+            }
+            let color = color.resolve(theme);
+            let line_color = color.scale_alpha(0.3 + 0.7 * progress);
+            let mut frontier = None;
+            for segment in &segments {
+                let visible = reveal_points(segment, limit);
+                if let Some(&point) = visible.last() {
+                    frontier = Some(point);
+                }
+                if visible.len() >= 2 {
+                    let fill = canvas::Path::new(|path| {
+                        path.move_to(Point::new(visible[0].x, h - 3.0));
+                        for point in &visible {
+                            path.line_to(*point);
+                        }
+                        path.line_to(Point::new(visible[visible.len() - 1].x, h - 3.0));
+                        path.close();
+                    });
+                    let gradient = iced::advanced::graphics::gradient::Linear::new(
+                        Point::new(0.0, 0.0),
+                        Point::new(0.0, h),
+                    )
+                    .add_stop(0.0, color.scale_alpha(0.26 * progress))
+                    .add_stop(1.0, color.scale_alpha(0.0));
+                    frame.fill(&fill, gradient);
+                    let trace = canvas::Path::new(|path| {
+                        path.move_to(visible[0]);
+                        for point in &visible[1..] {
+                            path.line_to(*point);
+                        }
+                    });
+                    frame.stroke(
+                        &trace,
+                        canvas::Stroke::default()
+                            .with_width(1.8)
+                            .with_color(line_color)
+                            .with_line_join(canvas::LineJoin::Round)
+                            .with_line_cap(canvas::LineCap::Round),
+                    );
+                }
+            }
+            if let Some(point) = frontier {
+                frame.fill(
+                    &canvas::Path::circle(point, 4.0),
+                    color.scale_alpha(0.25 * progress),
+                );
+                frame.fill(
+                    &canvas::Path::circle(point, 2.2),
+                    color.scale_alpha(0.4 + 0.6 * progress),
+                );
             }
         }
         vec![frame.into_geometry()]
@@ -834,35 +1317,18 @@ fn size(bytes: f64) -> String {
 
 fn collection_button(
     enabled: bool,
-    glow: Option<collection_glow::Motion>,
+    light: Light,
+    state: &'static str,
 ) -> Element<'static, Message> {
-    let mark: Element<'static, Message> = if enabled && glow.is_some() {
-        iced::widget::Space::new().into()
-    } else if enabled {
-        ui_text(SAMPLE_INTERVAL.as_secs().to_string())
-            .size(12)
-            .style(SUCCESS.text_style())
-            .into()
-    } else {
-        icon(Icon::Refresh, MUTED, 15).into()
-    };
-    let control = button(container(mark).center_x(16).center_y(16))
-        .style(move |theme, status| collection_style(theme, status, enabled))
-        .padding([4, 6])
-        .on_press(Message::ToggleMonitorCollection);
-    let control: Element<'static, Message> = if let Some(glow) = glow.filter(|_| enabled) {
-        iced::widget::stack![
-            control,
-            canvas(glow)
-                .width(collection_glow::WIDTH)
-                .height(collection_glow::HEIGHT),
-        ]
-        .into()
-    } else {
-        control.into()
-    };
     tooltip(
-        control,
+        button(
+            column![light.breathe(8.0), caption(state).size(11)]
+                .spacing(4)
+                .align_x(iced::Center),
+        )
+        .style(quiet)
+        .padding([4, 6])
+        .on_press(Message::ToggleMonitorCollection),
         container(caption(if enabled {
             "停止采集"
         } else {
@@ -872,28 +1338,6 @@ fn collection_button(
         tooltip::Position::Bottom,
     )
     .into()
-}
-
-fn collection_style(theme: &Theme, status: button::Status, enabled: bool) -> button::Style {
-    let mut style = quiet(theme, status);
-    if enabled {
-        let base = TERMINAL_MONITOR_PANEL.resolve(theme);
-        let green = SUCCESS.resolve(theme);
-        let weight = if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-            0.25
-        } else {
-            0.16
-        };
-        style.background = Some(
-            iced::Color::from_rgb(
-                base.r + (green.r - base.r) * weight,
-                base.g + (green.g - base.g) * weight,
-                base.b + (green.b - base.b) * weight,
-            )
-            .into(),
-        );
-    }
-    style
 }
 
 #[cfg(test)]
@@ -1023,18 +1467,12 @@ mod tests {
     }
 
     #[test]
-    fn enabled_collection_uses_subtle_green_without_changing_button_outline() {
-        for theme in [Theme::Dark, Theme::Light] {
-            let off = collection_style(&theme, button::Status::Active, false);
-            let on = collection_style(&theme, button::Status::Active, true);
-            assert_eq!(off.border, on.border);
-            assert_eq!(off.shadow, on.shadow);
-            let Some(iced::Background::Color(tint)) = on.background else {
-                panic!("missing enabled tint");
-            };
-            let base = TERMINAL_MONITOR_PANEL.resolve(&theme);
-            assert!((tint.g - tint.r) > (base.g - base.r));
-        }
+    fn status_light_matches_collection_and_sampling_state() {
+        assert_eq!(status_light(false, false, true), Light::Neutral);
+        assert_eq!(status_light(false, true, false), Light::Neutral);
+        assert_eq!(status_light(true, false, false), Light::Online);
+        assert_eq!(status_light(true, true, false), Light::Offline);
+        assert_eq!(status_light(true, false, true), Light::Online);
     }
 
     #[test]
@@ -1113,5 +1551,37 @@ mod tests {
             Some((100.0, 20.0))
         );
         assert_eq!(rate_between((10, 150), (220, 110), 2.0), None);
+    }
+
+    #[test]
+    fn chart_entrance_starts_empty_and_settles_at_full_reveal() {
+        assert_eq!(entrance_progress(Duration::ZERO), 0.0);
+        assert_eq!(entrance_progress(CHART_ENTRANCE), 1.0);
+        assert_eq!(
+            entrance_progress(CHART_ENTRANCE + Duration::from_secs(1)),
+            1.0
+        );
+        let mut previous = 0.0;
+        for step in 1..=20 {
+            let progress = entrance_progress(CHART_ENTRANCE * step / 20);
+            assert!(progress >= previous && progress <= 1.0);
+            previous = progress;
+        }
+    }
+
+    #[test]
+    fn reveal_clips_and_interpolates_the_frontier() {
+        let points = [
+            Point::new(10.0, 4.0),
+            Point::new(20.0, 10.0),
+            Point::new(30.0, 0.0),
+        ];
+        assert!(reveal_points(&points, 5.0).is_empty());
+        assert_eq!(reveal_points(&points, 10.0), vec![Point::new(10.0, 4.0)]);
+        let partial = reveal_points(&points, 15.0);
+        assert_eq!(partial.len(), 2);
+        assert_eq!(partial[1].x, 15.0);
+        assert!((partial[1].y - 7.0).abs() < 0.001);
+        assert_eq!(reveal_points(&points, 100.0), points);
     }
 }

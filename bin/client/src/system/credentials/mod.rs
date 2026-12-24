@@ -1,11 +1,18 @@
 pub(crate) mod identity;
 use std::fmt;
+use std::sync::{Mutex, OnceLock};
 
 use zeroize::Zeroizing;
 
 const SERVICE: &str = super::PROFILE.ssh_service;
 const SYNC_SERVICE: &str = super::PROFILE.sync_service;
 const SYNC_PHRASE_ID: &str = "auto-sync-phrase";
+
+static SYNC_PHRASE_CACHE: OnceLock<Mutex<Option<Secret>>> = OnceLock::new();
+
+fn sync_phrase_cache() -> &'static Mutex<Option<Secret>> {
+    SYNC_PHRASE_CACHE.get_or_init(|| Mutex::new(None))
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct Secret(Zeroizing<String>);
@@ -54,6 +61,14 @@ pub(crate) fn save(id: &str, password: &Secret) -> keyring::Result<()> {
     keyring::Entry::new(SERVICE, id)?.set_password(password.expose())
 }
 
+pub(crate) fn saved(id: &str) -> keyring::Result<Option<Secret>> {
+    match keyring::Entry::new(SERVICE, id)?.get_password() {
+        Ok(password) => Ok(Some(Secret::new(password))),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn remove(id: &str) -> keyring::Result<()> {
     match keyring::Entry::new(SERVICE, id)?.delete_credential() {
         Err(keyring::Error::NoEntry) => Ok(()),
@@ -62,7 +77,11 @@ pub(crate) fn remove(id: &str) -> keyring::Result<()> {
 }
 
 pub(crate) fn save_sync_phrase(phrase: &Secret) -> keyring::Result<()> {
-    keyring::Entry::new(SYNC_SERVICE, SYNC_PHRASE_ID)?.set_password(phrase.expose())
+    keyring::Entry::new(SYNC_SERVICE, SYNC_PHRASE_ID)?.set_password(phrase.expose())?;
+    if let Ok(mut cache) = sync_phrase_cache().lock() {
+        *cache = Some(phrase.clone());
+    }
+    Ok(())
 }
 
 pub(crate) fn sync_phrase() -> keyring::Result<Option<Secret>> {
@@ -73,9 +92,29 @@ pub(crate) fn sync_phrase() -> keyring::Result<Option<Secret>> {
     }
 }
 
+/// Loads the auto-sync phrase once and keeps it for the process lifetime so a
+/// five-minute sync interval does not repeatedly unlock the system keyring.
+/// Changes made through `save_sync_phrase`/`remove_sync_phrase` update it.
+pub(crate) fn cached_sync_phrase() -> keyring::Result<Option<Secret>> {
+    if let Ok(cache) = sync_phrase_cache().lock() {
+        if let Some(phrase) = cache.as_ref() {
+            return Ok(Some(phrase.clone()));
+        }
+    }
+    let phrase = sync_phrase()?;
+    if let (Some(phrase), Ok(mut cache)) = (phrase.as_ref(), sync_phrase_cache().lock()) {
+        *cache = Some(phrase.clone());
+    }
+    Ok(phrase)
+}
+
 pub(crate) fn remove_sync_phrase() -> keyring::Result<()> {
-    match keyring::Entry::new(SYNC_SERVICE, SYNC_PHRASE_ID)?.delete_credential() {
+    let result = match keyring::Entry::new(SYNC_SERVICE, SYNC_PHRASE_ID)?.delete_credential() {
         Err(keyring::Error::NoEntry) => Ok(()),
         result => result,
+    };
+    if let Ok(mut cache) = sync_phrase_cache().lock() {
+        *cache = None;
     }
+    result
 }
