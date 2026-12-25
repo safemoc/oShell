@@ -616,20 +616,24 @@ impl Library {
         .padding(10)
         .width(Fill)
         .style(|theme| card(theme, PANEL, 10));
-        let chain = if host.jump_ids.is_empty() {
-            "直连".to_owned()
-        } else {
-            host.jump_ids
-                .iter()
-                .map(|jump_id| {
-                    self.inventory
-                        .hosts
-                        .iter()
-                        .find(|host| host.id == *jump_id)
-                        .map_or("未知主机".to_owned(), |host| host.name.clone())
-                })
-                .collect::<Vec<_>>()
-                .join(" → ")
+        let chain = match super::super::resolve_route(
+            &self.inventory,
+            Some(id),
+            endpoint,
+            &host.jump_ids,
+            &host.options,
+        ) {
+            Ok(route) if route.is_direct() => crate::i18n::localize("直连"),
+            Ok(route) => match route.proxy {
+                Some(proxy) => format!("{} · {}:{}", proxy.kind, proxy.address, proxy.port),
+                None => route
+                    .hops
+                    .iter()
+                    .map(|hop| hop.endpoint.address.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" → "),
+            },
+            Err(_) => crate::i18n::localize("连接链路配置无效。"),
         };
         let connection = detail_box(
             [
@@ -646,7 +650,7 @@ impl Library {
                 ("认证", endpoint.auth.to_string()),
                 ("连接链路", chain),
             ],
-            Some((command, Event::CopyHostSshCommand(id))),
+            command.map(|command| (command, Event::CopyHostSshCommand(id))),
         );
         let info = detail_box(
             [

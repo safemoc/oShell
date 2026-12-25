@@ -10,7 +10,6 @@ const MAX_ARCHIVE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HOSTS: usize = 4096;
 const MAX_GROUPS: usize = 1024;
 const MAX_TAGS: usize = 128;
-const MAX_JUMPS: usize = 6;
 const MAX_NOTES: usize = 64 * 1024;
 
 type Result<T> = std::result::Result<T, String>;
@@ -123,7 +122,7 @@ impl Archive {
                     .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
                 || host.tags.len() > MAX_TAGS
                 || host.tags.iter().any(|tag| !valid_text(tag, 128, false))
-                || host.jumps.len() > MAX_JUMPS
+                || !host.options.valid_route(host.jumps.len())
                 || host.jumps.iter().collect::<HashSet<_>>().len() != host.jumps.len()
                 || host.jumps.iter().any(|jump| jump == &host.id)
             {
@@ -224,7 +223,7 @@ impl Archive {
                         })
                         .collect::<Result<_>>()?,
                     favorite: host.favorite,
-                    options: host.options.clone(),
+                    options: host.options.portable(),
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -305,7 +304,8 @@ impl Archive {
                 .group
                 .as_ref()
                 .and_then(|name| group_ids.get(name).copied());
-            let options = serde_json::to_string(&host.options).unwrap_or_else(|_| "{}".into());
+            let options = serde_json::to_string(&host.options.portable())
+                .map_err(|_| "无法读取归档的主机选项。")?;
             let id: i64 = tx
                 .query_row(
                     "INSERT INTO hosts(stable_id,name,address,port,username,group_id,notes,auth,key_path,status,favorite,options)

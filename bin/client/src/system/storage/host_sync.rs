@@ -293,7 +293,7 @@ pub(crate) fn capture() -> Result<(HostsSection, CredentialsSection), String> {
             notes: host.notes.clone(),
             favorite: host.favorite,
             credential,
-            options: host.options.clone(),
+            options: host.options.portable(),
         });
     }
 
@@ -449,7 +449,7 @@ pub(crate) fn validate(
                 .is_some_and(|group| !groups.contains_key(&group.to_lowercase()))
             || host.tags.len() > 128
             || host.tags.iter().any(|tag| !field(tag, 128))
-            || host.jumps.len() > 6
+            || !host.options.valid_route(host.jumps.len())
             || host
                 .jumps
                 .iter()
@@ -900,7 +900,7 @@ pub(crate) fn apply(hosts: &HostsSection, credentials: &CredentialsSection) -> R
     let old_hosts = {
         let mut statement = tx
             .prepare(
-                "SELECT stable_id,id,address,port,username,auth,key_path,library_credential_id,credential_id FROM hosts",
+                "SELECT stable_id,id,address,port,username,auth,key_path,library_credential_id,credential_id,options FROM hosts",
             )
             .map_err(|_| "无法读取主机。".to_owned())?;
         let rows = statement
@@ -915,6 +915,8 @@ pub(crate) fn apply(hosts: &HostsSection, credentials: &CredentialsSection) -> R
                     row.get::<_, String>(6)?,
                     row.get::<_, Option<i64>>(7)?,
                     row.get::<_, Option<String>>(8)?,
+                    serde_json::from_str::<HostOptions>(&row.get::<_, String>(9)?)
+                        .unwrap_or_default(),
                 ))
             })
             .map_err(|_| "无法读取主机。".to_owned())?;
@@ -952,19 +954,36 @@ pub(crate) fn apply(hosts: &HostsSection, credentials: &CredentialsSection) -> R
             .group
             .as_ref()
             .and_then(|name| group_ids.get(&name.to_lowercase()).copied());
-        let options = serde_json::to_string(&host.options).unwrap_or_else(|_| "{}".into());
         let old = old_hosts
             .iter()
             .find(|(stable_id, ..)| stable_id == &host.id);
-        let (id, same) = if let Some((_, id, address, port, user, auth, old_path, old_library, _)) =
-            old
+        let mut restored_options = host.options.portable();
+        if let Some((.., options)) = old {
+            restored_options.restore_route_credentials(options);
+        }
+        let options =
+            serde_json::to_string(&restored_options).map_err(|_| "无法读取快照的主机选项。")?;
+        let (id, same) = if let Some((
+            _,
+            id,
+            address,
+            port,
+            user,
+            auth,
+            old_path,
+            old_library,
+            _,
+            old_options,
+        )) = old
         {
             let same = address == &host.address
                 && *port == host.port
                 && user == &host.user
                 && *auth == host.auth as i64
                 && old_path == &key_path
-                && *old_library == library_id;
+                && *old_library == library_id
+                && old_options.inline_hops == restored_options.inline_hops
+                && old_options.proxy == restored_options.proxy;
             tx.execute(
                 "UPDATE hosts SET name=?1,address=?2,port=?3,username=?4,group_id=?5,notes=?6,auth=?7,
                     key_path=?8,credential_id=?9,library_credential_id=?10,favorite=?11,options=?14,
@@ -1108,7 +1127,7 @@ pub(crate) fn apply(hosts: &HostsSection, credentials: &CredentialsSection) -> R
     }
     // Every applied snapshot credential is written to fresh keyring entries
     // and fresh managed-key files, so all old host/direct secrets are stale.
-    for (_, _, _, _, _, _, old_path, _, direct_secret) in &old_hosts {
+    for (_, _, _, _, _, _, old_path, _, direct_secret, _) in &old_hosts {
         cleanup_secrets.extend(direct_secret.clone());
         if !old_path.is_empty() && identity::managed(old_path) {
             cleanup_identities.push(old_path.clone());
