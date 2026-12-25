@@ -1953,7 +1953,9 @@ pub(super) static STRINGS: &[(&str, &str)] = &[
     ),
     ("最大化 / 还原", "Maximize / Restore"),
     ("最小化", "Minimize"),
+    ("最近 1 分钟 · 0–100%", "Last minute · 0–100%"),
     ("最近 5 分钟 · 0–100%", "Last 5 minutes · 0–100%"),
+    ("最近 15 分钟 · 0–100%", "Last 15 minutes · 0–100%"),
     (
         "最近 5 分钟 · 不含回环接口",
         "Last 5 minutes · excluding loopback interface",
@@ -3492,6 +3494,7 @@ pub(super) static STRINGS: &[(&str, &str)] = &[
     ("15 分钟", "15 minutes"),
     ("系统", "System"),
     ("I/O 等待", "I/O wait"),
+    ("已用", "Used"),
     ("缓冲区", "Buffers"),
     ("页面缓存", "Page cache"),
     ("可用", "Available"),
