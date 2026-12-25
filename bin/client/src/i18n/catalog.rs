@@ -3479,6 +3479,7 @@ pub(super) static STRINGS: &[(&str, &str)] = &[
     ),
     ("向右拆分", "Split Right"),
     ("向下拆分", "Split Down"),
+    ("拆分", "Split"),
     ("关闭标签页", "Close Tab"),
     ("关闭其他标签页", "Close Other Tabs"),
     ("关闭所有标签页", "Close All Tabs"),
