@@ -1,12 +1,8 @@
 mod askpass;
+mod proxy;
+mod route;
 
-use std::{
-    collections::HashMap,
-    fs,
-    io::{self, Write},
-    process::Stdio,
-    time::Duration,
-};
+use std::{collections::HashMap, fs, io, process::Stdio, time::Duration};
 
 use iced_term::Terminal;
 use serde::{Deserialize, Serialize};
@@ -19,9 +15,14 @@ use super::{
     terminal,
 };
 use askpass::Bridge;
-pub(crate) use askpass::{Prompt, PromptKind, helper};
+pub(crate) use askpass::{Prompt, PromptKind};
+pub(crate) use route::{DraftSecrets, Hop, InlineHop, MAX_HOPS, Proxy, ProxyKind, Route};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) fn helper() -> Option<io::Result<()>> {
+    route::helper().or_else(askpass::helper)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(i64)]
 pub(crate) enum Auth {
     #[default]
@@ -42,7 +43,7 @@ impl Auth {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Endpoint {
     pub(crate) address: String,
     pub(crate) port: u16,
@@ -66,6 +67,10 @@ pub(crate) struct HostOptions {
     pub(crate) x11_forward: bool,
     pub(crate) startup_command: String,
     pub(crate) env: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) inline_hops: Vec<InlineHop>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) proxy: Option<Proxy>,
 }
 
 impl Default for HostOptions {
@@ -83,11 +88,64 @@ impl Default for HostOptions {
             x11_forward: false,
             startup_command: String::new(),
             env: String::new(),
+            inline_hops: Vec::new(),
+            proxy: None,
         }
     }
 }
 
 impl HostOptions {
+    pub(crate) fn portable(&self) -> Self {
+        let mut options = self.clone();
+        for inline in &mut options.inline_hops {
+            inline.hop.secret_id = None;
+            if inline.hop.endpoint.auth == Auth::IdentityFile {
+                inline.hop.endpoint.key_path = super::credentials::identity::DRAFT_IDENTITY.into();
+            }
+        }
+        if let Some(proxy) = &mut options.proxy {
+            proxy.secret_id = None;
+        }
+        options
+    }
+
+    pub(crate) fn restore_route_credentials(&mut self, previous: &Self) {
+        let portable = previous.portable();
+        for entry in &mut self.inline_hops {
+            if let Some((index, _)) = portable
+                .inline_hops
+                .iter()
+                .enumerate()
+                .find(|(_, old)| old.hop.endpoint == entry.hop.endpoint)
+            {
+                entry.hop = previous.inline_hops[index].hop.clone();
+            }
+        }
+        if self.proxy == portable.proxy {
+            self.proxy = previous.proxy.clone();
+        }
+    }
+
+    pub(crate) fn valid_route(&self, saved_count: usize) -> bool {
+        let count = saved_count + self.inline_hops.len();
+        count <= MAX_HOPS
+            && self
+                .inline_hops
+                .windows(2)
+                .all(|pair| pair[0].position < pair[1].position)
+            && self.inline_hops.iter().all(|entry| {
+                entry.position < count
+                    && entry.hop.inline
+                    && matches!(entry.hop.endpoint.auth, Auth::Password | Auth::IdentityFile)
+                    && !entry.hop.endpoint.user.is_empty()
+                    && validate_hop(&entry.hop.endpoint)
+            })
+            && self
+                .proxy
+                .as_ref()
+                .is_none_or(|proxy| count == 0 && proxy.valid())
+    }
+
     fn env_pairs(&self) -> impl Iterator<Item = (&str, &str)> {
         self.env.lines().filter_map(|line| {
             let (key, value) = line.trim().split_once('=')?;
@@ -112,7 +170,7 @@ pub(crate) struct SshSession {
     trace: TempPath,
     control: Option<TempDir>,
     prompt_marker: Option<String>,
-    _jump_config: Option<TempPath>,
+    transport: route::Transport,
     _managed_keys: Vec<TempPath>,
     bridge: Option<Bridge>,
     pub(crate) pending: bool,
@@ -122,12 +180,12 @@ impl SshSession {
     pub(crate) fn open(
         id: u64,
         endpoint: &Endpoint,
-        hops: &[Endpoint],
+        route: &Route,
         credential: Source,
         options: &HostOptions,
     ) -> io::Result<(Terminal, Self)> {
         let (args, environment, ssh) =
-            Self::prepare(endpoint, hops, credential, true, None, options)?;
+            Self::prepare(endpoint, route, credential, true, None, options)?;
         let terminal = terminal::open(id, "ssh".into(), args, environment)
             .inspect_err(|_| logging::record_ssh(Event::SshFailed, ssh.attempt))?;
         Ok((terminal, ssh))
@@ -135,48 +193,41 @@ impl SshSession {
 
     fn prepare(
         endpoint: &Endpoint,
-        hops: &[Endpoint],
+        route: &Route,
         credential: Source,
         interactive: bool,
-        draft_key: Option<&super::credentials::identity::PrivateKey>,
+        drafts: Option<(
+            Option<&super::credentials::identity::PrivateKey>,
+            &DraftSecrets,
+        )>,
         options: &HostOptions,
     ) -> io::Result<(Vec<String>, HashMap<String, String>, Self)> {
         let mut managed_keys = Vec::new();
-        let mut resolve = |ep: &Endpoint, draft| -> io::Result<Endpoint> {
-            let mut ep = ep.clone();
-            if ep.auth == Auth::IdentityFile {
-                if let Some(file) = super::credentials::identity::materialize(&ep.key_path, draft)?
-                {
-                    ep.key_path = file
-                        .to_str()
-                        .ok_or_else(|| io::Error::other("临时私钥路径不可用"))?
-                        .to_owned();
-                    managed_keys.push(file);
-                }
-            }
-            Ok(ep)
-        };
-        let target = resolve(endpoint, draft_key)?;
-        let resolved_hops = hops
-            .iter()
-            .map(|hop| resolve(hop, None))
-            .collect::<io::Result<Vec<_>>>()?;
+        let mut target = endpoint.clone();
+        materialize(
+            &mut target,
+            drafts.and_then(|(key, _)| key),
+            &mut managed_keys,
+        )?;
         let endpoint = &target;
-        let hops = resolved_hops.as_slice();
         let attempt = Uuid::new_v4();
         let trace = Builder::new()
             .prefix("oshell-ssh-")
             .tempfile_in(super::temporary_directory())?
             .into_temp_path();
         let bridge = Bridge::start(trace.to_path_buf(), endpoint, credential, attempt)?;
-        let mut environment = bridge.environment()?;
+        let mut environment = HashMap::new();
         let mut send_env = Vec::new();
         for (key, value) in options.env_pairs() {
+            if key.starts_with("OSHELL_SSH_") || key.starts_with("SSH_ASKPASS") {
+                continue;
+            }
             environment.insert(key.to_owned(), value.to_owned());
             if !send_env.iter().any(|existing: &String| existing == key) {
                 send_env.push(key.to_owned());
             }
         }
+        environment.extend(bridge.environment()?);
         let term_type = options.term_type.trim();
         environment.insert(
             "TERM".into(),
@@ -199,17 +250,13 @@ impl SshSession {
             })
             .flatten()
             .filter(|dir| dir.path().join("s").as_os_str().len() <= 75);
-        if !hops.is_empty() && !validate_jump_destination(endpoint) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "跳板链路目标地址或账户无效",
-            ));
-        }
-        let jump = jump_profile(hops)?;
         let mut args = vec![
             "-v".into(),
             "-o".into(),
-            format!("ConnectTimeout={}", options.connect_timeout.clamp(1, 3600)),
+            format!(
+                "ConnectTimeout={}",
+                options.connect_timeout.clamp(1, 3600) + 120 * route.hops.len() as u32,
+            ),
             "-o".into(),
             "BatchMode=no".into(),
             "-o".into(),
@@ -242,14 +289,17 @@ impl SshSession {
         } else {
             args.extend(["-o".into(), "ServerAliveInterval=0".into()]);
         }
-        if let Some((config, aliases)) = &jump {
-            args.extend([
-                "-F".into(),
-                config.to_string_lossy().into_owned(),
-                "-J".into(),
-                aliases.clone(),
-            ]);
-        }
+        let empty = DraftSecrets::default();
+        let transport = route::Transport::prepare(
+            endpoint,
+            route,
+            drafts.map_or(&empty, |(_, secrets)| secrets),
+            options,
+            attempt,
+            &mut managed_keys,
+            &mut args,
+            &mut environment,
+        )?;
         if control.is_some() {
             args.extend([
                 "-o".into(),
@@ -261,33 +311,7 @@ impl SshSession {
         if !endpoint.user.is_empty() {
             args.extend(["-l".into(), endpoint.user.clone()]);
         }
-        match endpoint.auth {
-            Auth::Default => {}
-            Auth::Password => args.extend([
-                "-o".into(),
-                "PreferredAuthentications=password,keyboard-interactive".into(),
-                "-o".into(),
-                "PasswordAuthentication=yes".into(),
-                "-o".into(),
-                "KbdInteractiveAuthentication=yes".into(),
-            ]),
-            Auth::Agent => args.extend([
-                "-o".into(),
-                "PreferredAuthentications=publickey".into(),
-                "-o".into(),
-                "IdentityFile=none".into(),
-                "-o".into(),
-                "IdentitiesOnly=no".into(),
-            ]),
-            Auth::IdentityFile => args.extend([
-                "-o".into(),
-                "PreferredAuthentications=publickey".into(),
-                "-o".into(),
-                "IdentitiesOnly=yes".into(),
-                "-i".into(),
-                endpoint.key_path.clone(),
-            ]),
-        }
+        append_auth(&mut args, endpoint);
         if interactive {
             args.push("-t".into());
             if options.x11_forward {
@@ -334,7 +358,7 @@ impl SshSession {
                 trace,
                 control,
                 prompt_marker,
-                _jump_config: jump.map(|(path, _)| path),
+                transport,
                 _managed_keys: managed_keys,
                 bridge: Some(bridge),
                 pending: true,
@@ -352,12 +376,12 @@ impl SshSession {
 
     pub(crate) fn sftp_command(
         endpoint: &Endpoint,
-        hops: &[Endpoint],
+        route: &Route,
         credential: Source,
     ) -> io::Result<(tokio::process::Command, Self)> {
         let (mut args, environment, session) = Self::prepare(
             endpoint,
-            hops,
+            route,
             credential,
             false,
             None,
@@ -382,7 +406,22 @@ impl SshSession {
     }
 
     pub(crate) fn next_prompt(&self) -> Option<Prompt> {
-        self.bridge.as_ref()?.next_prompt()
+        self.routed_prompt().map(|(_, prompt)| prompt)
+    }
+
+    fn routed_prompt(&self) -> Option<(Option<usize>, Prompt)> {
+        for (index, hop) in self.transport.hops.iter().enumerate() {
+            if let Some(mut prompt) = hop.bridge.as_ref().and_then(Bridge::next_prompt) {
+                if let PromptKind::Input { text, .. } = &mut prompt.kind {
+                    *text = format!("{} · {text}", hop.address);
+                }
+                return Some((Some(index), prompt));
+            }
+        }
+        self.bridge
+            .as_ref()?
+            .next_prompt()
+            .map(|prompt| (None, prompt))
     }
 
     pub(crate) fn observe(&mut self, ended: bool, cancelled: bool) -> Option<ConnectionResult> {
@@ -399,16 +438,11 @@ impl SshSession {
             logging::record_ssh(Event::SshCancelled, self.attempt);
             ConnectionResult::Cancelled
         } else if ended {
-            let detail: String = log
-                .lines()
-                .rev()
-                .find(|line| !line.trim().is_empty() && !line.starts_with("debug1:"))
-                .unwrap_or_default()
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(220)
-                .collect();
-            let (event, error) = if log.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
+            let (route_detail, hop) = self.route_failure();
+            let detail = route_detail.unwrap_or_else(|| last_detail(&log));
+            let (event, error) = if log.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
+                || detail.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
+            {
                 (
                     Event::SshHostKeyFailed,
                     "SSH 主机指纹发生变化。请先核对服务器的新指纹。".to_owned(),
@@ -434,37 +468,140 @@ impl SshSession {
                 (Event::SshFailed, format!("SSH 连接失败。{detail}"))
             };
             logging::record_ssh(event, self.attempt);
-            ConnectionResult::Failed(error)
+            ConnectionResult::Failed(
+                hop.map_or(error.clone(), |address| format!("{address} · {error}")),
+            )
         } else {
             return None;
         };
         self.pending = false;
         self.bridge = None;
+        for hop in &mut self.transport.hops {
+            hop.bridge = None;
+        }
         Some(result)
     }
+
+    fn route_failure(&self) -> (Option<String>, Option<String>) {
+        if let Some(hop) = self
+            .transport
+            .hops
+            .iter()
+            .find(|hop| !hop.connected && !hop.authenticated())
+        {
+            if let Some(error) = &hop.local_error {
+                return (Some(error.clone()), Some(hop.address.clone()));
+            }
+            let raw = fs::read(&hop.trace).unwrap_or_default();
+            let raw = String::from_utf8_lossy(&raw);
+            let detail = if raw.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
+                "REMOTE HOST IDENTIFICATION HAS CHANGED".into()
+            } else {
+                last_detail(&raw)
+            };
+            return (
+                (!detail.is_empty()).then_some(detail),
+                Some(hop.address.clone()),
+            );
+        }
+        let detail = self
+            .transport
+            .proxy_trace
+            .as_ref()
+            .and_then(|trace| fs::read_to_string(trace).ok())
+            .filter(|detail| !detail.is_empty());
+        (detail, None)
+    }
+}
+
+fn last_detail(log: &str) -> String {
+    log.lines()
+        .rev()
+        .find(|line| !line.trim().is_empty() && !line.starts_with("debug1:"))
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(220)
+        .collect()
+}
+
+fn append_auth(args: &mut Vec<String>, endpoint: &Endpoint) {
+    match endpoint.auth {
+        Auth::Default => {}
+        Auth::Password => args.extend([
+            "-o".into(),
+            "PreferredAuthentications=password,keyboard-interactive".into(),
+            "-o".into(),
+            "PasswordAuthentication=yes".into(),
+            "-o".into(),
+            "KbdInteractiveAuthentication=yes".into(),
+        ]),
+        Auth::Agent => args.extend([
+            "-o".into(),
+            "PreferredAuthentications=publickey".into(),
+            "-o".into(),
+            "IdentityFile=none".into(),
+            "-o".into(),
+            "IdentitiesOnly=no".into(),
+        ]),
+        Auth::IdentityFile => args.extend([
+            "-o".into(),
+            "PreferredAuthentications=publickey".into(),
+            "-o".into(),
+            "IdentitiesOnly=yes".into(),
+            "-i".into(),
+            endpoint.key_path.clone(),
+        ]),
+    }
+}
+
+fn materialize(
+    endpoint: &mut Endpoint,
+    draft: Option<&super::credentials::identity::PrivateKey>,
+    keys: &mut Vec<TempPath>,
+) -> io::Result<()> {
+    if endpoint.auth == Auth::IdentityFile
+        && let Some(file) = super::credentials::identity::materialize(&endpoint.key_path, draft)?
+    {
+        endpoint.key_path = file
+            .to_str()
+            .ok_or_else(|| io::Error::other("临时私钥路径不可用"))?
+            .to_owned();
+        keys.push(file);
+    }
+    Ok(())
 }
 
 pub(crate) struct ConnectionTest {
     child: tokio::process::Child,
     ssh: SshSession,
     deadline: tokio::time::Instant,
+    finished: Option<ConnectionResult>,
 }
 
 pub(crate) enum TestUpdate {
-    Prompt(Prompt),
+    Prompt(Option<usize>, Prompt),
+    Hop(usize, bool),
     Finished(ConnectionResult),
 }
 
 impl ConnectionTest {
     pub(crate) fn open(
         endpoint: &Endpoint,
-        hops: &[Endpoint],
+        route: &Route,
         credential: Source,
         draft_key: Option<&super::credentials::identity::PrivateKey>,
+        route_drafts: &DraftSecrets,
         options: &HostOptions,
     ) -> io::Result<Self> {
-        let (args, environment, ssh) =
-            SshSession::prepare(endpoint, hops, credential, false, draft_key, options)?;
+        let (args, environment, ssh) = SshSession::prepare(
+            endpoint,
+            route,
+            credential,
+            false,
+            Some((draft_key, route_drafts)),
+            options,
+        )?;
         let mut command = tokio::process::Command::new("ssh");
         command
             .args(args)
@@ -482,10 +619,14 @@ impl ConnectionTest {
             child,
             ssh,
             deadline: tokio::time::Instant::now() + Duration::from_secs(60),
+            finished: None,
         })
     }
 
     pub(crate) async fn next(&mut self) -> TestUpdate {
+        if let Some(result) = self.finished.take() {
+            return TestUpdate::Finished(result);
+        }
         loop {
             let ended = match self.child.try_wait() {
                 Ok(status) => status.is_some(),
@@ -496,16 +637,41 @@ impl ConnectionTest {
                     )));
                 }
             };
-            if let Some(result) = self.ssh.observe(ended, false) {
+            let timed_out = tokio::time::Instant::now() >= self.deadline;
+            let mut pending_hop = None;
+            if let Some((index, hop)) = self
+                .ssh
+                .transport
+                .hops
+                .iter_mut()
+                .enumerate()
+                .find(|(_, hop)| !hop.connected)
+            {
+                if hop.authenticated() {
+                    hop.connected = true;
+                    self.deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+                    return TestUpdate::Hop(index, true);
+                }
+                pending_hop = Some(index);
+            }
+            let result = self.ssh.observe(ended, false).or_else(|| {
+                timed_out.then(|| {
+                    logging::record_ssh(Event::SshTestTimedOut, self.ssh.attempt);
+                    ConnectionResult::Failed("SSH 连接测试超时。".into())
+                })
+            });
+            if let Some(result) = result {
+                if let Some(index) = pending_hop
+                    && matches!(result, ConnectionResult::Failed(_))
+                {
+                    self.finished = Some(result);
+                    return TestUpdate::Hop(index, false);
+                }
                 return TestUpdate::Finished(result);
             }
-            if tokio::time::Instant::now() >= self.deadline {
-                logging::record_ssh(Event::SshTestTimedOut, self.ssh.attempt);
-                return TestUpdate::Finished(ConnectionResult::Failed("SSH 连接测试超时。".into()));
-            }
-            if let Some(prompt) = self.ssh.next_prompt() {
+            if let Some((index, prompt)) = self.ssh.routed_prompt() {
                 self.deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-                return TestUpdate::Prompt(prompt);
+                return TestUpdate::Prompt(index, prompt);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -525,67 +691,25 @@ pub(crate) fn validate_jump_destination(endpoint: &Endpoint) -> bool {
         && endpoint.port != 0
 }
 
-fn config_key_path(endpoint: &Endpoint) -> String {
-    if cfg!(windows) {
-        endpoint.key_path.replace('\\', "/")
-    } else {
-        endpoint.key_path.clone()
-    }
-}
-
 pub(crate) fn validate_hop(endpoint: &Endpoint) -> bool {
-    matches!(
-        endpoint.auth,
-        Auth::Default | Auth::Agent | Auth::IdentityFile
-    ) && validate_jump_destination(endpoint)
-        && (endpoint.auth != Auth::IdentityFile
-            || (!endpoint.key_path.is_empty()
-                && !config_key_path(endpoint)
-                    .chars()
-                    .any(|c| c.is_control() || matches!(c, '"' | '\\' | '$' | '%'))))
+    validate_jump_destination(endpoint)
+        && (endpoint.auth != Auth::IdentityFile || !endpoint.key_path.is_empty())
 }
 
-fn jump_profile(hops: &[Endpoint]) -> io::Result<Option<(TempPath, String)>> {
-    if hops.is_empty() {
-        return Ok(None);
+impl Proxy {
+    pub(crate) fn valid(&self) -> bool {
+        validate_jump_destination(&Endpoint {
+            address: self.address.clone(),
+            port: self.port,
+            user: String::new(),
+            auth: Auth::Default,
+            key_path: String::new(),
+        }) && !self.user.chars().any(char::is_control)
+            && match self.kind {
+                ProxyKind::Socks5 => self.user.len() <= 255,
+                ProxyKind::Http => !self.user.contains(':'),
+            }
     }
-    let mut config = Builder::new()
-        .prefix("oshell-jump-")
-        .tempfile_in(super::temporary_directory())?;
-    let mut aliases = Vec::new();
-    for (i, endpoint) in hops.iter().enumerate() {
-        if i >= 6 || !validate_hop(endpoint) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "跳板地址、账户或认证方式无效",
-            ));
-        }
-        let alias = format!("oshell-hop-{i}");
-        aliases.push(alias.clone());
-        writeln!(
-            config,
-            "Host {alias}\n  HostName {}\n  Port {}",
-            endpoint.address, endpoint.port
-        )?;
-        writeln!(
-            config,
-            "  BatchMode yes\n  StrictHostKeyChecking yes\n  ForwardAgent no\n  PreferredAuthentications publickey\n  ConnectTimeout 10"
-        )?;
-        if !endpoint.user.is_empty() {
-            writeln!(config, "  User {}", endpoint.user)?;
-        }
-        match endpoint.auth {
-            Auth::Agent => writeln!(config, "  IdentityFile none\n  IdentitiesOnly no")?,
-            Auth::IdentityFile => writeln!(
-                config,
-                "  IdentityFile \"{}\"\n  IdentitiesOnly yes",
-                config_key_path(endpoint)
-            )?,
-            _ => {}
-        }
-    }
-    config.flush()?;
-    Ok(Some((config.into_temp_path(), aliases.join(","))))
 }
 
 fn authenticated_line(line: &str) -> bool {
@@ -596,38 +720,7 @@ fn authenticated_line(line: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Auth, Endpoint, authenticated_line, jump_profile, validate_hop};
-
-    #[test]
-    fn config_preserves_order_and_does_not_offer_password_or_unverified_hops() {
-        let mut hop = Endpoint {
-            address: "hop-alpha.example".into(),
-            port: 2222,
-            user: "jump".into(),
-            auth: Auth::Agent,
-            key_path: String::new(),
-        };
-        let second = Endpoint {
-            address: "::1".into(),
-            auth: Auth::IdentityFile,
-            key_path: "~/.ssh/work key".into(),
-            ..hop.clone()
-        };
-        let (profile, aliases) = jump_profile(&[hop.clone(), second]).unwrap().unwrap();
-        assert_eq!(aliases, "oshell-hop-0,oshell-hop-1");
-        let rules = std::fs::read_to_string(&profile).unwrap();
-        assert_eq!(rules.matches("StrictHostKeyChecking yes").count(), 2);
-        assert_eq!(rules.matches("BatchMode yes").count(), 2);
-        assert!(rules.contains("Host oshell-hop-1\n  HostName ::1"));
-        assert!(rules.contains("IdentityFile \"~/.ssh/work key\""));
-        hop.auth = Auth::Password;
-        assert!(!validate_hop(&hop));
-        assert!(jump_profile(&[hop.clone()]).is_err());
-        hop.auth = Auth::Agent;
-        hop.address = "host\nMatch all".into();
-        assert!(jump_profile(&[hop]).is_err());
-        assert!(jump_profile(&[]).unwrap().is_none());
-    }
+    use super::authenticated_line;
 
     #[test]
     fn recognizes_authentication_success_from_openssh_8_and_9() {

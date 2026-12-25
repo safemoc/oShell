@@ -38,7 +38,7 @@ pub(super) fn host_info(host: &Host, password: &str) -> String {
     )
 }
 
-pub(super) fn ssh_command(host: &Host, inventory: &Inventory) -> String {
+pub(super) fn ssh_command(host: &Host, inventory: &Inventory) -> Option<String> {
     fn target(input: &str, port: u16, user: &str) -> String {
         let address = if input.contains(':') {
             format!("[{input}]")
@@ -57,24 +57,26 @@ pub(super) fn ssh_command(host: &Host, inventory: &Inventory) -> String {
         }
     }
 
+    let route = super::resolve_route(
+        inventory,
+        Some(host.id),
+        &host.endpoint,
+        &host.jump_ids,
+        &host.options,
+    )
+    .ok()?;
+    if route.proxy.is_some() {
+        return None;
+    }
     let mut command = String::from("ssh");
-    if !host.jump_ids.is_empty() {
-        let hops = host
-            .jump_ids
-            .iter()
-            .filter_map(|id| inventory.hosts.iter().find(|candidate| candidate.id == *id))
-            .map(|jump| {
-                target(
-                    &jump.endpoint.address,
-                    jump.endpoint.port,
-                    &jump.endpoint.user,
-                )
-            })
-            .collect::<Vec<_>>();
-        if !hops.is_empty() {
-            command.push_str(" -J ");
-            command.push_str(&hops.join(","));
-        }
+    let hops: Vec<_> = route
+        .hops
+        .iter()
+        .map(|hop| target(&hop.endpoint.address, hop.endpoint.port, &hop.endpoint.user))
+        .collect();
+    if !hops.is_empty() {
+        command.push_str(" -J ");
+        command.push_str(&hops.join(","));
     }
     if host.endpoint.port != 22 {
         command.push_str(&format!(" -p {}", host.endpoint.port));
@@ -85,7 +87,7 @@ pub(super) fn ssh_command(host: &Host, inventory: &Inventory) -> String {
         host.endpoint.port,
         &host.endpoint.user,
     ));
-    command
+    Some(command)
 }
 
 impl Status {
@@ -178,7 +180,7 @@ pub(super) struct Draft {
     pub(super) notes: String,
     pub(super) tags: Vec<String>,
     pub(super) new_tag: String,
-    pub(super) jump_ids: Vec<i64>,
+    pub(super) route: super::route::RouteDraft,
     pub(super) auth: Auth,
     pub(super) key_path: String,
     pub(super) private_key: Option<crate::system::credentials::identity::PrivateKey>,
@@ -215,7 +217,7 @@ impl Draft {
             notes: String::new(),
             tags: tag.into_iter().map(str::to_owned).collect(),
             new_tag: String::new(),
-            jump_ids: Vec::new(),
+            route: Default::default(),
             auth: Auth::Password,
             key_path: String::new(),
             private_key: None,
@@ -249,7 +251,7 @@ impl Draft {
             user: host.endpoint.user.clone(),
             notes: host.notes.clone(),
             tags: host.tags.clone(),
-            jump_ids: host.jump_ids.clone(),
+            route: super::route::RouteDraft::edit(host),
             auth: host.endpoint.auth,
             key_path: host.endpoint.key_path.clone(),
             private_key: None,
@@ -277,7 +279,7 @@ impl Draft {
             group_id: self.group.id,
             notes: &self.notes,
             tags: &self.tags,
-            jump_ids: &self.jump_ids,
+            jump_ids: &[],
             clear_password: self.clear_password,
             library_credential_id: self.library_credential_id,
             new_library_credential: None,
@@ -316,6 +318,7 @@ impl Draft {
             x11_forward: self.x11_forward,
             startup_command: self.startup_command.trim().to_owned(),
             env: self.env_vars.clone(),
+            ..HostOptions::default()
         })
     }
 

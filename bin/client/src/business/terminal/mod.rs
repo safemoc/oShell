@@ -1266,7 +1266,7 @@ impl Terminals {
             match SshSession::open(
                 self.next_id,
                 &request.endpoint,
-                &request.hops,
+                &request.route,
                 credential,
                 &request.options,
             ) {
@@ -1364,7 +1364,7 @@ impl Terminals {
         match SshSession::open(
             self.next_id,
             &request.endpoint,
-            &request.hops,
+            &request.route,
             credential,
             &request.options,
         ) {
@@ -1579,14 +1579,14 @@ impl Terminals {
         &self,
         host: i64,
         endpoint: &crate::system::ssh::Endpoint,
-        hops: &[crate::system::ssh::Endpoint],
+        route: &crate::system::ssh::Route,
     ) -> Option<Target> {
         self.sessions.iter().rev().find_map(|session| {
             let (request, ssh) = session.ssh.as_ref()?;
             if ssh.pending
                 || request.saved_host() != host
                 || &request.endpoint != endpoint
-                || request.hops != hops
+                || &request.route != route
             {
                 return None;
             }

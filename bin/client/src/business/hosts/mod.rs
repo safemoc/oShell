@@ -1,5 +1,6 @@
 mod model;
 mod panel;
+mod route;
 mod view;
 
 use std::collections::HashSet;
@@ -14,6 +15,7 @@ use iced::{
     widget,
 };
 use model::{Draft, host_address, host_info, ssh_command, valid_name, valid_username};
+use route::{Jump, Mode, RouteField};
 
 use super::ssh_prompt;
 use crate::config::{self, HostPreferences, HostSortKey};
@@ -21,8 +23,8 @@ use crate::style::sidebar_animation;
 use crate::system::{
     credentials::{self, Secret, Source},
     ssh::{
-        Auth, ConnectionResult, ConnectionTest, Endpoint, HostOptions, Prompt, TestUpdate,
-        validate_hop, validate_jump_destination,
+        Auth, ConnectionResult, ConnectionTest, Endpoint, Hop, HostOptions, MAX_HOPS, Prompt,
+        ProxyKind, Route, TestUpdate, validate_hop, validate_jump_destination,
     },
     storage::hosts::{
         CredentialRecord, Group, Host, Inventory, SavedCredential, Status, StatusProbe, Store,
@@ -273,6 +275,7 @@ struct Editor {
     draft: Draft,
     tab: EditorTab,
     pending_hop: Option<i64>,
+    hop_results: Vec<Option<bool>>,
     tags_expanded: bool,
     startup_editor: widget::text_editor::Content,
     env_editor: widget::text_editor::Content,
@@ -289,6 +292,8 @@ struct EditorTest {
     saved: Option<(i64, i64)>,
     started: Instant,
     prompt: Option<ssh_prompt::Pending>,
+    prompt_hop: Option<usize>,
+    hop_password: Option<(usize, Secret)>,
     corrected_password: Option<Secret>,
     _task: task::Handle,
 }
@@ -408,6 +413,8 @@ pub(crate) struct Message(Event);
 #[derive(Debug, Clone)]
 enum Event {
     ChoosePrivateKey,
+    ChooseHopPrivateKey(Uuid),
+    HopPrivateKeySelected(u64, Uuid, Result<Option<PrivateKey>, &'static str>),
     PastePrivateKey,
     PrivateKeySelected(u64, Result<Option<PrivateKey>, &'static str>),
     Noop,
@@ -426,7 +433,14 @@ enum Event {
     SelectEditorTab(EditorTab),
     AddHop(i64),
     SelectHop(i64),
-    ClearHops,
+    SelectRoute(Mode),
+    AddInlineHop,
+    EditHop(Uuid, RouteField, String),
+    SelectHopAuth(Uuid, Auth),
+    SelectProxyKind(ProxyKind),
+    EditProxy(RouteField, String),
+    EditRoutePassword(Option<Uuid>, Secret),
+    ClearProxyPassword,
     SelectEncoding(String),
     SelectBackspace(String),
     SelectTermType(String),
@@ -506,7 +520,8 @@ enum Event {
     EditPassword(Secret),
     ClearPassword,
     Test,
-    TestPrompt(u64, Prompt),
+    TestPrompt(u64, Option<usize>, Prompt),
+    TestHopFinished(u64, usize, bool),
     EditTestPrompt(Secret),
     ConfirmTestPrompt,
     CancelTestPrompt,
@@ -528,7 +543,7 @@ enum Event {
 
 pub(crate) struct Request {
     pub(crate) endpoint: Endpoint,
-    pub(crate) hops: Vec<Endpoint>,
+    pub(crate) route: Route,
     pub(crate) options: HostOptions,
     pub(crate) title: String,
     pub(crate) credential: Source,
@@ -645,6 +660,7 @@ impl Library {
             event,
             Event::SelectAuth(..)
                 | Event::SelectHostCredential(..)
+                | Event::SelectHopAuth(..)
                 | Event::ShowCredentials
                 | Event::CloseDialog
                 | Event::EditCredential(CredentialEdit::Kind(_))
@@ -692,6 +708,49 @@ impl Library {
                 };
                 return Effect::Ui(task);
             }
+            Event::ChooseHopPrivateKey(id) => {
+                if let Some(Dialog::Host(editor)) = &mut self.dialog
+                    && editor.test.is_none()
+                    && editor
+                        .draft
+                        .route
+                        .inline_mut(id)
+                        .is_some_and(|hop| hop.auth == Auth::IdentityFile)
+                {
+                    self.next_key_input = self.next_key_input.wrapping_add(1);
+                    let token = self.next_key_input;
+                    self.pending_key_input = Some(token);
+                    return Effect::Ui(Task::perform(
+                        async {
+                            tokio::task::spawn_blocking(identity::choose)
+                                .await
+                                .map_err(|_| "无法打开私钥选择器。")?
+                        },
+                        move |result| Message(Event::HopPrivateKeySelected(token, id, result)),
+                    ));
+                }
+            }
+            Event::HopPrivateKeySelected(token, id, result) => {
+                if self.pending_key_input == Some(token) {
+                    self.pending_key_input = None;
+                    if let Some(Dialog::Host(editor)) = &mut self.dialog
+                        && editor.test.is_none()
+                        && let Some(hop) = editor.draft.route.inline_mut(id)
+                        && hop.auth == Auth::IdentityFile
+                    {
+                        match result {
+                            Ok(Some(key)) => {
+                                hop.private_key = Some(key);
+                                hop.key_path.clear();
+                                editor.error = None;
+                                editor.reset_test();
+                            }
+                            Err(error) => editor.error = Some(error.into()),
+                            Ok(None) => {}
+                        }
+                    }
+                }
+            }
             Event::PrivateKeySelected(token, result) => {
                 if self.pending_key_input != Some(token) {
                     return Effect::Ui(Task::none());
@@ -722,7 +781,7 @@ impl Library {
                                 editor.draft.private_key = Some(key);
                                 editor.draft.key_path.clear();
                                 editor.error = None;
-                                editor.result = None;
+                                editor.reset_test();
                             }
                             Err(error) => {
                                 editor.error = Some(error.into());
@@ -1383,6 +1442,7 @@ impl Library {
                         draft,
                         tab: EditorTab::default(),
                         pending_hop: None,
+                        hop_results: Vec::new(),
                         tags_expanded: false,
                         startup_editor,
                         env_editor,
@@ -1398,8 +1458,10 @@ impl Library {
             Event::CopyHostSshCommand(id) => {
                 self.dialog = None;
                 if let Some(host) = self.host(id) {
-                    let command = ssh_command(host, &self.inventory);
-                    return Effect::Ui(iced::clipboard::write(command));
+                    if let Some(command) = ssh_command(host, &self.inventory) {
+                        return Effect::Ui(iced::clipboard::write(command));
+                    }
+                    self.error = Some("此连接链路需要通过 oShell 打开。".into());
                 }
             }
             Event::OpenMoveHosts(ids) => {
@@ -1503,13 +1565,30 @@ impl Library {
                 }
             }
             Event::Test => return Effect::Ui(self.start_test()),
-            Event::TestPrompt(token, prompt) => {
+            Event::TestHopFinished(token, index, success) => {
+                if let Some(Dialog::Host(editor)) = &mut self.dialog
+                    && let Some(test) = &mut editor.test
+                    && test.token == token
+                    && let Some(result) = editor.hop_results.get_mut(index)
+                {
+                    *result = Some(success);
+                    if success
+                        && let Some((_, password)) =
+                            test.hop_password.take_if(|(hop, _)| *hop == index)
+                        && let Some(Jump::Inline(hop)) = editor.draft.route.jumps.get_mut(index)
+                    {
+                        hop.password = password;
+                    }
+                }
+            }
+            Event::TestPrompt(token, index, prompt) => {
                 if let Some(test) = self.editor_test()
                     && test.token == token
                 {
                     let prompt = ssh_prompt::Pending::new(prompt);
                     let requires_input = prompt.requires_input();
                     test.prompt = Some(prompt);
+                    test.prompt_hop = index;
                     if requires_input {
                         return Effect::Ui(widget::operation::focus(widget::Id::new(
                             TEST_INPUT_ID,
@@ -1531,17 +1610,17 @@ impl Library {
                         .is_some_and(ssh_prompt::Pending::can_confirm)
                     && let Some(prompt) = test.prompt.take()
                 {
-                    let correction = if test.endpoint.auth == Auth::Password
-                        && !editor.draft.password.expose().is_empty()
-                    {
-                        prompt.password().cloned()
-                    } else {
-                        None
-                    };
+                    let password = prompt.password().cloned();
                     if prompt.confirm()
-                        && let Some(password) = correction
+                        && let Some(password) = password
                     {
-                        test.corrected_password = Some(password);
+                        if let Some(index) = test.prompt_hop.take() {
+                            test.hop_password = Some((index, password));
+                        } else if test.endpoint.auth == Auth::Password
+                            && !editor.draft.password.expose().is_empty()
+                        {
+                            test.corrected_password = Some(password);
+                        }
                     }
                 }
             }
@@ -1823,6 +1902,7 @@ impl Library {
             draft,
             tab: EditorTab::default(),
             pending_hop: None,
+            hop_results: Vec::new(),
             tags_expanded: false,
             startup_editor,
             env_editor,
@@ -1852,6 +1932,10 @@ impl Library {
         let Some(host) = self.host(id) else {
             return Task::none();
         };
+        if host.has_route() {
+            self.error = Some("请通过连接测试检查使用 SSH 跳板或代理的主机。".into());
+            return Task::none();
+        }
         let endpoint = host.endpoint.clone();
         let credential = host.credential_id.clone();
         let Some((_, attempt)) = self.start_attempt(id, &endpoint, credential.as_deref()) else {
@@ -2000,7 +2084,7 @@ impl Library {
         if editor.test.is_some() {
             return Task::none();
         }
-        editor.result = None;
+        editor.reset_test();
         editor.test_hover_motion = HoverMotion::default();
         let options = match editor.draft.options() {
             Ok(options) => options,
@@ -2012,18 +2096,34 @@ impl Library {
         let Some(endpoint) = editor.endpoint() else {
             return Task::none();
         };
-        let hops = match resolve_hops(
-            &self.inventory,
-            editor.draft.id,
-            &endpoint,
-            &editor.draft.jump_ids,
-        ) {
-            Ok(hops) => hops,
+        let prepared = match editor.draft.route.prepare(options) {
+            Ok(prepared) => prepared,
             Err(reason) => {
                 editor.error = Some(reason.into());
                 return Task::none();
             }
         };
+        let route = match resolve_route(
+            &self.inventory,
+            editor.draft.id,
+            &endpoint,
+            &prepared.ids,
+            &prepared.options,
+        ) {
+            Ok(route) => route,
+            Err(reason) => {
+                editor.error = Some(reason.into());
+                return Task::none();
+            }
+        };
+        let hop_count = route.hops.len();
+        let uses_draft_route_secrets = prepared
+            .secrets
+            .hops
+            .iter()
+            .flatten()
+            .any(|(password, key)| !password.expose().is_empty() || key.is_some())
+            || !prepared.secrets.proxy.expose().is_empty();
         self.next_test += 1;
         let token = self.next_test;
         let id = editor.draft.id;
@@ -2032,7 +2132,6 @@ impl Library {
             && !editor.draft.password.expose().is_empty())
         .then(|| editor.draft.password.clone());
         let reuse = supplied.is_none() && (!editor.draft.clear_password || library_id.is_some());
-        let editor_hops = editor.draft.jump_ids.clone();
         let draft_key = editor.draft.private_key.clone();
         let copied_credential =
             if library_id.is_none() && supplied.is_none() && !editor.draft.clear_password {
@@ -2042,13 +2141,16 @@ impl Library {
             };
         let library_secret = self.library_secret(library_id);
         let matching = id.and_then(|id| self.host(id)).filter(|host| {
-            host.endpoint == endpoint
-                && host.jump_ids == editor_hops
-                && reuse
-                && host.library_credential_id == library_id
+            host.endpoint == endpoint && reuse && host.library_credential_id == library_id
         });
         let saved_credential = matching.and_then(|host| host.credential_id.clone());
         let saved = matching
+            .filter(|host| {
+                !uses_draft_route_secrets
+                    && host.jump_ids == prepared.ids
+                    && host.options.inline_hops == prepared.options.inline_hops
+                    && host.options.proxy == prepared.options.proxy
+            })
             .map(|host| host.id)
             .and_then(|id| self.start_attempt(id, &endpoint, saved_credential.as_deref()));
         let credential = if let Some(password) = supplied {
@@ -2064,16 +2166,26 @@ impl Library {
             iced::stream::channel(1, async move |mut updates| {
                 let result = match ConnectionTest::open(
                     &endpoint,
-                    &hops,
+                    &route,
                     credential,
                     draft_key.as_ref(),
-                    &options,
+                    &prepared.secrets,
+                    &prepared.options,
                 ) {
                     Ok(mut test) => loop {
                         match test.next().await {
-                            TestUpdate::Prompt(prompt) => {
+                            TestUpdate::Prompt(index, prompt) => {
                                 if updates
-                                    .send(Event::TestPrompt(token, prompt))
+                                    .send(Event::TestPrompt(token, index, prompt))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            TestUpdate::Hop(index, success) => {
+                                if updates
+                                    .send(Event::TestHopFinished(token, index, success))
                                     .await
                                     .is_err()
                                 {
@@ -2093,18 +2205,36 @@ impl Library {
         )
         .abortable();
         self.animation_frame = Instant::now();
+        let mut reveal_route = false;
         if let Some(Dialog::Host(editor)) = &mut self.dialog {
+            editor.hop_results = vec![None; hop_count];
+            reveal_route = hop_count != 0 && editor.tab != EditorTab::Route;
+            if reveal_route {
+                editor.tab = EditorTab::Route;
+            }
             editor.test = Some(EditorTest {
                 token,
                 endpoint: tested,
                 saved,
                 started: self.animation_frame,
                 prompt: None,
+                prompt_hop: None,
+                hop_password: None,
                 corrected_password: None,
                 _task: handle.abort_on_drop(),
             });
         }
-        task
+        if reveal_route {
+            Task::batch([
+                widget::operation::snap_to(
+                    HOST_EDITOR_SCROLL,
+                    widget::operation::RelativeOffset::START,
+                ),
+                task,
+            ])
+        } else {
+            task
+        }
     }
 
     fn set_managed_group_color(&mut self, color: u8) {
@@ -2229,18 +2359,26 @@ impl Library {
         if editor.test.is_some() || (!editor.draft.new_tag.trim().is_empty() && !editor.add_tag()) {
             return Task::none();
         }
-        if let Err(reason) = editor.draft.options() {
-            editor.error = Some(reason.to_owned());
-            return Task::none();
-        }
+        let prepared = match editor
+            .draft
+            .options()
+            .and_then(|options| editor.draft.route.prepare(options))
+        {
+            Ok(prepared) => prepared,
+            Err(reason) => {
+                editor.error = Some(reason.to_owned());
+                return Task::none();
+            }
+        };
         let Some(endpoint) = editor.endpoint() else {
             return Task::none();
         };
-        if let Err(reason) = resolve_hops(
+        if let Err(reason) = resolve_route(
             &self.inventory,
             editor.draft.id,
             &endpoint,
-            &editor.draft.jump_ids,
+            &prepared.ids,
+            &prepared.options,
         ) {
             editor.error = Some(reason.into());
             return Task::none();
@@ -2286,29 +2424,58 @@ impl Library {
             .collect()
     }
 
-    pub(crate) fn mcp_target(&self, id: i64) -> Option<(&Endpoint, Vec<Endpoint>)> {
+    pub(crate) fn mcp_target(&self, id: i64) -> Option<(&Endpoint, Route)> {
         let host = self.host(id)?;
-        let hops = resolve_hops(&self.inventory, Some(id), &host.endpoint, &host.jump_ids).ok()?;
-        Some((&host.endpoint, hops))
+        let route = resolve_route(
+            &self.inventory,
+            Some(id),
+            &host.endpoint,
+            &host.jump_ids,
+            &host.options,
+        )
+        .ok()?;
+        Some((&host.endpoint, route))
     }
 
     pub(crate) fn mcp_review(&self, id: i64) -> Option<String> {
         let host = self.host(id)?;
-        let hops = resolve_hops(&self.inventory, Some(id), &host.endpoint, &host.jump_ids).ok()?;
-        let mut route: Vec<String> = hops
+        let route = resolve_route(
+            &self.inventory,
+            Some(id),
+            &host.endpoint,
+            &host.jump_ids,
+            &host.options,
+        )
+        .ok()?;
+        let mut path: Vec<String> = route
+            .hops
             .iter()
-            .map(|hop| format!("{}@[{}]:{}", hop.user, hop.address, hop.port))
+            .map(|hop| {
+                format!(
+                    "{}@[{}]:{}",
+                    hop.endpoint.user, hop.endpoint.address, hop.endpoint.port
+                )
+            })
             .collect();
-        route.push(format!(
+        if let Some(proxy) = route.proxy {
+            path.push(format!("{} [{}]:{}", proxy.kind, proxy.address, proxy.port));
+        }
+        path.push(format!(
             "{}@[{}]:{}",
             host.endpoint.user, host.endpoint.address, host.endpoint.port
         ));
-        Some(format!("{} · {}", host.name, route.join(" → ")))
+        Some(format!("{} · {}", host.name, path.join(" → ")))
     }
 
     pub(crate) fn mcp_connect(&mut self, id: i64) -> Option<Box<Request>> {
         let host = self.host(id)?.clone();
-        let hops = match resolve_hops(&self.inventory, Some(id), &host.endpoint, &host.jump_ids) {
+        let route = match resolve_route(
+            &self.inventory,
+            Some(id),
+            &host.endpoint,
+            &host.jump_ids,
+            &host.options,
+        ) {
             Ok(hops) => hops,
             Err(reason) => {
                 self.error = Some(reason.into());
@@ -2318,7 +2485,7 @@ impl Library {
         let saved = self.start_attempt(id, &host.endpoint, host.credential_id.as_deref())?;
         Some(Box::new(Request {
             endpoint: host.endpoint,
-            hops,
+            route,
             options: host.options,
             title: host.name,
             credential: host.credential_id.map_or(Source::Prompt, Source::Saved),
@@ -2326,17 +2493,21 @@ impl Library {
         }))
     }
 
-    pub(crate) fn sftp_details(
-        &self,
-        id: i64,
-    ) -> Option<(Endpoint, Vec<Endpoint>, Source, String)> {
+    pub(crate) fn sftp_details(&self, id: i64) -> Option<(Endpoint, Route, Source, String)> {
         let host = self.host(id)?;
-        let hops = resolve_hops(&self.inventory, Some(id), &host.endpoint, &host.jump_ids).ok()?;
+        let route = resolve_route(
+            &self.inventory,
+            Some(id),
+            &host.endpoint,
+            &host.jump_ids,
+            &host.options,
+        )
+        .ok()?;
         let credential = host
             .credential_id
             .clone()
             .map_or(Source::Prompt, Source::Saved);
-        Some((host.endpoint.clone(), hops, credential, host.name.clone()))
+        Some((host.endpoint.clone(), route, credential, host.name.clone()))
     }
 
     pub(crate) fn note_hosts(&self) -> impl Iterator<Item = (&str, &str)> {
@@ -2502,6 +2673,11 @@ fn commit_host_to(
     status: Option<Status>,
 ) -> Result<Option<String>, String> {
     let library_name = draft.reusable_name().map_err(str::to_owned)?;
+    let mut prepared = draft
+        .route
+        .prepare(draft.options()?)
+        .map_err(str::to_owned)?;
+    let route_credentials = prepared.persist()?;
     let mut endpoint = endpoint;
     let pending = draft
         .private_key
@@ -2526,6 +2702,8 @@ fn commit_host_to(
     .flatten();
     let credential = secret_id.as_deref().or(copied_secret.as_deref());
     let mut update = draft.storage_update();
+    update.jump_ids = &prepared.ids;
+    update.options = prepared.options;
     update.new_library_credential = library_name.map(|name| CredentialRecord {
         name,
         username: &endpoint.user,
@@ -2534,6 +2712,7 @@ fn commit_host_to(
     });
     match store.save(update, &endpoint, status, credential) {
         Ok(removed) => {
+            route_credentials.retain();
             if let Some(pending) = pending {
                 pending.retain();
             }
@@ -2548,16 +2727,19 @@ fn commit_host_to(
     }
 }
 
-fn resolve_hops(
+fn resolve_route(
     inventory: &Inventory,
     target_id: Option<i64>,
     target: &Endpoint,
     ids: &[i64],
-) -> Result<Vec<Endpoint>, &'static str> {
-    if ids.len() > 6 {
-        return Err("最多支持六台跳板。");
+    options: &HostOptions,
+) -> Result<Route, &'static str> {
+    if !options.valid_route(ids.len()) {
+        return Err("连接链路配置无效。");
     }
-    if !ids.is_empty() && !validate_jump_destination(target) {
+    if (!ids.is_empty() || !options.inline_hops.is_empty() || options.proxy.is_some())
+        && !validate_jump_destination(target)
+    {
         return Err("跳板链路目标需使用不带区域后缀的 IP 或域名，以及普通 SSH 用户名。");
     }
     let socket = |ep: &Endpoint| {
@@ -2577,18 +2759,36 @@ fn resolve_hops(
             .iter()
             .find(|host| host.id == *id)
             .ok_or("保存的跳板已不可用，请重新配置。")?;
-        if Some(*id) == target_id || !seen.insert(socket(&hop.endpoint)) {
+        if Some(*id) == target_id {
             return Err("连接链路不能重复使用目标或同一跳板。");
         }
-        if !hop.jump_ids.is_empty() || !validate_hop(&hop.endpoint) {
+        if hop.has_route() || hop.endpoint.auth == Auth::Password || !validate_hop(&hop.endpoint) {
             return Err("请使用未配置跳板的主机作为中转，且采用默认密钥、私钥文件或 SSH Agent。");
         }
-        hops.push(hop.endpoint.clone());
+        hops.push(Hop {
+            endpoint: hop.endpoint.clone(),
+            inline: false,
+            secret_id: None,
+        });
     }
-    Ok(hops)
+    for entry in &options.inline_hops {
+        hops.insert(entry.position, entry.hop.clone());
+    }
+    if hops.iter().any(|hop| !seen.insert(socket(&hop.endpoint))) {
+        return Err("连接链路不能重复使用目标或同一跳板。");
+    }
+    Ok(Route {
+        hops,
+        proxy: options.proxy.clone(),
+    })
 }
 
 impl Editor {
+    fn reset_test(&mut self) {
+        self.result = None;
+        self.hop_results.clear();
+    }
+
     fn current_test_result(&self) -> Option<&TestResult> {
         self.result.as_ref().filter(|result| {
             self.draft
@@ -2631,96 +2831,148 @@ impl Editor {
     fn update(&mut self, event: Event) {
         self.error = None;
         match event {
+            Event::SelectRoute(mode) if self.draft.route.mode != mode => {
+                self.draft.route.mode = mode;
+                if mode == Mode::Ssh && self.draft.route.jumps.is_empty() {
+                    self.draft.route.jumps.push(Jump::Inline(Box::default()));
+                }
+                self.reset_test();
+            }
+            Event::AddInlineHop if self.draft.route.jumps.len() < MAX_HOPS => {
+                self.draft.route.jumps.push(Jump::Inline(Box::default()));
+                self.reset_test();
+            }
             Event::AddHop(id)
-                if self.draft.jump_ids.len() < 6
+                if self.draft.route.jumps.len() < MAX_HOPS
                     && self.draft.id != Some(id)
-                    && !self.draft.jump_ids.contains(&id) =>
+                    && !self
+                        .draft
+                        .route
+                        .jumps
+                        .iter()
+                        .any(|jump| matches!(jump, Jump::Saved(saved) if *saved == id)) =>
             {
-                self.draft.jump_ids.push(id);
+                self.draft.route.jumps.push(Jump::Saved(id));
                 self.pending_hop = None;
-                self.result = None;
+                self.reset_test();
             }
             Event::SelectHop(id) => self.pending_hop = Some(id),
-            Event::ClearHops => {
-                self.draft.jump_ids.clear();
-                self.pending_hop = None;
-                self.result = None;
+            Event::EditHop(id, field, value) => {
+                if let Some(hop) = self.draft.route.inline_mut(id) {
+                    hop.edit(field, value);
+                    self.reset_test();
+                }
             }
-            Event::RemoveHop(index) if index < self.draft.jump_ids.len() => {
-                self.draft.jump_ids.remove(index);
-                self.result = None;
+            Event::SelectHopAuth(id, auth) => {
+                if let Some(hop) = self.draft.route.inline_mut(id) {
+                    hop.set_auth(auth);
+                    self.reset_test();
+                }
             }
-            Event::MoveHop(index, down) if index < self.draft.jump_ids.len() => {
+            Event::SelectProxyKind(kind) => {
+                self.draft.route.proxy.set_kind(kind);
+                self.reset_test();
+            }
+            Event::EditProxy(field, value) => {
+                self.draft.route.proxy.edit(field, value);
+                self.reset_test();
+            }
+            Event::EditRoutePassword(id, password) => {
+                if let Some(id) = id {
+                    if let Some(hop) = self.draft.route.inline_mut(id) {
+                        hop.password = password;
+                    }
+                } else {
+                    self.draft.route.proxy.password = password;
+                }
+                self.reset_test();
+            }
+            Event::ClearProxyPassword => {
+                self.draft.route.proxy.secret_id = None;
+                self.draft.route.proxy.password = Secret::default();
+                self.reset_test();
+            }
+            Event::RemoveHop(index) if index < self.draft.route.jumps.len() => {
+                self.draft.route.jumps.remove(index);
+                self.reset_test();
+            }
+            Event::MoveHop(index, down) if index < self.draft.route.jumps.len() => {
                 let other = if down {
                     index.checked_add(1)
                 } else {
                     index.checked_sub(1)
                 };
-                if let Some(other) = other.filter(|n| *n < self.draft.jump_ids.len()) {
-                    self.draft.jump_ids.swap(index, other);
-                    self.result = None;
+                if let Some(other) = other.filter(|n| *n < self.draft.route.jumps.len()) {
+                    self.draft.route.jumps.swap(index, other);
+                    self.reset_test();
                 }
             }
             Event::SelectEncoding(value) => {
                 self.draft.encoding = value;
-                self.result = None;
+                self.reset_test();
             }
             Event::SelectBackspace(value) => {
                 self.draft.backspace = value;
-                self.result = None;
+                self.reset_test();
             }
             Event::SelectTermType(value) => {
                 self.draft.term_type = value;
-                self.result = None;
+                self.reset_test();
             }
             Event::ToggleKeepalive => {
                 self.draft.keepalive = !self.draft.keepalive;
-                self.result = None;
+                self.reset_test();
             }
             Event::ToggleX11 => {
                 self.draft.x11_forward = !self.draft.x11_forward;
-                self.result = None;
+                self.reset_test();
             }
             Event::EditStartup(action) => {
                 self.startup_editor.perform(action);
                 self.draft.startup_command = self.startup_editor.text();
-                self.result = None;
+                self.reset_test();
             }
             Event::EditEnv(action) => {
                 self.env_editor.perform(action);
                 self.draft.env_vars = self.env_editor.text();
-                self.result = None;
+                self.reset_test();
             }
             Event::EditField(field, value) => match field {
                 Field::Name => self.draft.name = value,
-                Field::Address => self.draft.address = value,
-                Field::Port => self.draft.port = value,
+                Field::Address => {
+                    self.draft.address = value;
+                    self.reset_test();
+                }
+                Field::Port => {
+                    self.draft.port = value;
+                    self.reset_test();
+                }
                 Field::User => {
                     self.draft.user = value;
-                    self.result = None;
+                    self.reset_test();
                 }
                 Field::Notes => self.draft.notes = value,
                 Field::NewTag => self.draft.new_tag = value,
                 Field::Command => self.draft.command = value,
                 Field::ConnectTimeout => {
                     self.draft.connect_timeout = value;
-                    self.result = None;
+                    self.reset_test();
                 }
                 Field::AuthTimeout => {
                     self.draft.auth_timeout = value;
-                    self.result = None;
+                    self.reset_test();
                 }
                 Field::IdleTimeout => {
                     self.draft.idle_timeout = value;
-                    self.result = None;
+                    self.reset_test();
                 }
                 Field::KeepaliveInterval => {
                     self.draft.keepalive_interval = value;
-                    self.result = None;
+                    self.reset_test();
                 }
                 Field::KeepaliveCount => {
                     self.draft.keepalive_count = value;
-                    self.result = None;
+                    self.reset_test();
                 }
             },
             Event::EditPassword(password) => {
@@ -2729,18 +2981,18 @@ impl Editor {
                     self.draft.copy_credential_id = None;
                 }
                 self.draft.password = password;
-                self.result = None;
+                self.reset_test();
             }
             Event::ClearPassword => {
                 self.draft.clear_password = !self.draft.clear_password;
                 self.draft.password = Secret::default();
-                self.result = None;
+                self.reset_test();
             }
             Event::SelectGroup(group) => self.draft.group = group,
             Event::SelectAuth(auth) if self.draft.auth != auth => {
                 self.draft.select_credential(None);
                 self.draft.auth = auth;
-                self.result = None;
+                self.reset_test();
             }
             Event::SaveToCredentialLibrary(save) => {
                 self.draft.credential_name = save.then(|| self.draft.name.clone());
@@ -2769,6 +3021,8 @@ impl Editor {
             Event::Import => {
                 if let Err(error) = self.draft.import_command() {
                     self.error = Some(error.to_owned());
+                } else {
+                    self.reset_test();
                 }
             }
             _ => {}
@@ -2928,6 +3182,70 @@ mod tests {
     }
 
     #[test]
+    fn jump_test_results_follow_the_active_attempt_and_clear_on_route_edit() -> rusqlite::Result<()>
+    {
+        use super::{Mode, RouteField};
+
+        let mut library = Library::with_store(Ok(Store::in_memory()?));
+        library.update(Message(Event::OpenHost(None)));
+        library.update(Message(Event::EditField(
+            Field::Address,
+            "target.example".into(),
+        )));
+        library.update(Message(Event::SelectRoute(Mode::Ssh)));
+        library.update(Message(Event::AddInlineHop));
+        library.update(Message(Event::AddInlineHop));
+        let Some(Dialog::Host(editor)) = &library.dialog else {
+            panic!("host editor must be open");
+        };
+        let ids: Vec<_> = editor
+            .draft
+            .route
+            .jumps
+            .iter()
+            .map(|jump| match jump {
+                super::Jump::Inline(hop) => hop.id,
+                _ => panic!("expected an inline jump host"),
+            })
+            .collect();
+        for (index, id) in ids.iter().enumerate() {
+            library.update(Message(Event::EditHop(
+                *id,
+                RouteField::Address,
+                format!("hop-{index}.example"),
+            )));
+            library.update(Message(Event::EditHop(
+                *id,
+                RouteField::User,
+                "test".into(),
+            )));
+        }
+        library.update(Message(Event::Test));
+        let token = library.editor_test().expect("running test").token;
+        library.update(Message(Event::TestHopFinished(token, 0, true)));
+        library.update(Message(Event::TestHopFinished(token, 1, false)));
+        library.update(Message(Event::TestHopFinished(token + 1, 2, true)));
+        library.update(Message(Event::TestFinished(
+            token,
+            ConnectionResult::Failed("Denied".into()),
+        )));
+        let Some(Dialog::Host(editor)) = &library.dialog else {
+            panic!("host editor must be open");
+        };
+        assert_eq!(editor.hop_results, [Some(true), Some(false), None]);
+        library.update(Message(Event::EditHop(
+            ids[1],
+            RouteField::Port,
+            "2222".into(),
+        )));
+        let Some(Dialog::Host(editor)) = &library.dialog else {
+            panic!("host editor must be open");
+        };
+        assert!(editor.hop_results.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn successful_password_retry_updates_the_draft_before_saving() -> rusqlite::Result<()> {
         use crate::system::ssh::{Prompt, PromptKind};
         use std::sync::mpsc;
@@ -2949,6 +3267,7 @@ mod tests {
             let (reply, received) = mpsc::channel();
             library.update(Message(Event::TestPrompt(
                 token,
+                None,
                 Prompt {
                     kind: PromptKind::Input {
                         text: String::new(),

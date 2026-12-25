@@ -369,7 +369,7 @@ impl Desktop {
                 let endpoint = self.files.remote_host().and_then(|host| {
                     self.hosts
                         .mcp_target(host)
-                        .map(|(end, hops)| (end.clone(), !hops.is_empty()))
+                        .map(|(end, route)| (end.clone(), !route.is_direct()))
                 });
                 let refresh = self.refresh_file_connection();
                 return Task::batch([
@@ -689,8 +689,8 @@ impl Desktop {
 
     fn file_target(&self, host: i64) -> Option<crate::system::transfer::sftp::Target> {
         use crate::system::{terminal::metrics::Target, transfer::sftp};
-        let (endpoint, hops) = self.hosts.mcp_target(host)?;
-        match self.terminals.diagnostic_target(host, endpoint, &hops)? {
+        let (endpoint, route) = self.hosts.mcp_target(host)?;
+        match self.terminals.diagnostic_target(host, endpoint, &route)? {
             Target::Remote { socket, endpoint } => {
                 Some(sftp::Target::multiplexed(socket, endpoint))
             }
@@ -707,13 +707,13 @@ impl Desktop {
             return Task::none();
         }
         if cfg!(windows) {
-            let Some((endpoint, hops, credential, title)) = self.hosts.sftp_details(host) else {
+            let Some((endpoint, route, credential, title)) = self.hosts.sftp_details(host) else {
                 self.files.remote_error("主机不存在或跳板配置无效。");
                 return Task::none();
             };
             return self
                 .files
-                .connect_independent(endpoint, hops, credential, title)
+                .connect_independent(endpoint, route, credential, title)
                 .map(Message::Files);
         }
         if let Some(target) = self.file_target(host) {
@@ -809,8 +809,8 @@ impl Desktop {
                 host,
                 check,
             } => {
-                let target = self.hosts.mcp_target(host).and_then(|(endpoint, hops)| {
-                    self.terminals.diagnostic_target(host, endpoint, &hops)
+                let target = self.hosts.mcp_target(host).and_then(|(endpoint, route)| {
+                    self.terminals.diagnostic_target(host, endpoint, &route)
                 });
                 let Some(target) = target else {
                     self.mcp.finish(
@@ -832,8 +832,8 @@ impl Desktop {
                 )
             }
             mcp::Action::Execute { request, host, command } => {
-                let target = self.hosts.mcp_target(host).and_then(|(endpoint, hops)| {
-                    self.terminals.diagnostic_target(host, endpoint, &hops)
+                let target = self.hosts.mcp_target(host).and_then(|(endpoint, route)| {
+                    self.terminals.diagnostic_target(host, endpoint, &route)
                 });
                 let Some(target) = target else {
                     self.mcp.finish(request, "failed", "目标没有已认证的 SSH 共享通道，请先连接".into());
