@@ -3652,4 +3652,25 @@ pub(super) static STRINGS: &[(&str, &str)] = &[
         "Keepalive interval must be 1–3600 seconds.",
     ),
     ("失败次数必须为 1–100。", "Retries must be 1–100."),
+    (
+        "模型只能访问下方勾选的主机；是否允许在这些主机上执行远程命令由第二组勾选单独控制。SSH 密码及指纹仍由用户确认。",
+        "The model can only access the hosts checked below; whether remote commands may run on those hosts is controlled separately by the second set of checkboxes. SSH passwords and fingerprints still require user confirmation.",
+    ),
+    ("允许访问的主机", "Hosts allowed to access"),
+    (
+        "仅允许明确勾选的主机；模型可通过 oShell 已配置的 SSH 主机连接并查看连接状态，不访问本机 Shell，不导出 SSH 凭证。",
+        "Only explicitly checked hosts are allowed. The model can connect and read connection state through SSH hosts configured in oShell; it cannot access the local shell or export SSH credentials.",
+    ),
+    (
+        "允许执行远程命令的主机",
+        "Hosts allowed to execute remote commands",
+    ),
+    (
+        "仅可勾选已允许访问的主机；勾选后模型可无需逐条确认在这些主机执行远程命令，不接受本地 Shell 或交互输入。",
+        "Only hosts allowed to access can be checked. Once checked, the model can execute remote commands on these hosts without per-command approval; local shells and interactive input are not accepted.",
+    ),
+    (
+        "请先勾选允许访问的主机。",
+        "Check hosts allowed to access first.",
+    ),
 ];

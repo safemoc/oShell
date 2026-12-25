@@ -768,18 +768,18 @@ impl Desktop {
         for host in &mut hosts {
             host.connected = self.file_target(host.id).is_some();
         }
-        self.mcp.sync(hosts.clone(), || self.commands.mcp_templates());
+        self.mcp.sync(hosts.clone());
         let action = self.mcp.update(message);
         if self.mcp.running() {
-            self.mcp
-                .sync(hosts, || self.commands.mcp_templates());
+            self.mcp.sync(hosts);
         }
         match action {
             mcp::Action::None => Task::none(),
             mcp::Action::Clipboard(text) => iced::clipboard::write(text),
             mcp::Action::Connect { request, host } => {
                 if self.file_target(host).is_some() {
-                    self.mcp.finish(request, "completed", "SSH 已连接且共享通道可用".into());
+                    self.mcp
+                        .finish(request, "completed", "SSH 已连接且共享通道可用".into());
                     return Task::none();
                 }
                 let Some(connection) = self.hosts.mcp_connect(host) else {
@@ -831,28 +831,25 @@ impl Desktop {
                     move |result| Message::Mcp(mcp::Message::Finished(request, result)),
                 )
             }
-            mcp::Action::Execute { request, host, command } => {
+            mcp::Action::Execute {
+                request,
+                host,
+                command,
+            } => {
                 let target = self.hosts.mcp_target(host).and_then(|(endpoint, route)| {
                     self.terminals.diagnostic_target(host, endpoint, &route)
                 });
                 let Some(target) = target else {
-                    self.mcp.finish(request, "failed", "目标没有已认证的 SSH 共享通道，请先连接".into());
+                    self.mcp.finish(
+                        request,
+                        "failed",
+                        "目标没有已认证的 SSH 共享通道，请先连接".into(),
+                    );
                     return Task::none();
                 };
-                Task::perform(
-                    mcp::remote::execute(target, command),
-                    move |result| Message::Mcp(mcp::Message::Finished(request, result)),
-                )
-            }
-            mcp::Action::Upload { request, host, source, destination } => {
-                let Some(target) = self.file_target(host) else {
-                    self.mcp.finish(request, "failed", "目标没有已认证的 SSH 共享通道，请先连接".into());
-                    return Task::none();
-                };
-                Task::perform(
-                    mcp::remote::upload(target, source, destination),
-                    move |result| Message::Mcp(mcp::Message::Finished(request, result)),
-                )
+                Task::perform(mcp::remote::execute(target, command), move |result| {
+                    Message::Mcp(mcp::Message::Finished(request, result))
+                })
             }
         }
     }
@@ -1042,9 +1039,6 @@ impl Desktop {
 
         if let Some(error) = self.terminals.error_view() {
             layout = layout.push(error.map(Message::Terminal));
-        }
-        if let Some(review) = self.mcp.banner(|id| self.hosts.mcp_review(id)) {
-            layout = layout.push(review.map(Message::Mcp));
         }
         let page = match self.page {
             Page::Hosts => self.hosts.view(status_elapsed).map(Message::Hosts),

@@ -91,7 +91,6 @@ event_catalog! {
     TransferFailed => Warn, "sftp", "transfer_failed";
     McpAutoConnect => Info, "mcp", "automatic_connection_started";
     McpRemoteCommand => Info, "mcp", "remote_command_started";
-    McpUpload => Info, "mcp", "file_upload_started";
     McpCompleted => Info, "mcp", "action_completed";
     McpFailed => Warn, "mcp", "action_failed";
     McpDenied => Warn, "mcp", "action_denied";
