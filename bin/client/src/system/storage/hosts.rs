@@ -1,6 +1,6 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use crate::system::ssh::{Auth, Endpoint};
+use crate::system::ssh::{Auth, Endpoint, HostOptions};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[repr(i64)]
@@ -27,6 +27,7 @@ pub(crate) struct Host {
     pub(crate) stable_id: String,
     pub(crate) name: String,
     pub(crate) endpoint: Endpoint,
+    pub(crate) options: HostOptions,
     pub(crate) group: Group,
     pub(crate) notes: String,
     pub(crate) jump_ids: Vec<i64>,
@@ -120,6 +121,7 @@ pub(crate) struct HostUpdate<'a> {
     pub(crate) clear_password: bool,
     pub(crate) library_credential_id: Option<i64>,
     pub(crate) new_library_credential: Option<CredentialRecord<'a>>,
+    pub(crate) options: HostOptions,
 }
 
 pub(crate) struct Store(Connection);
@@ -164,7 +166,8 @@ impl Store {
                 attempt INTEGER NOT NULL DEFAULT 0,
                 credential_id TEXT,
                 favorite INTEGER NOT NULL DEFAULT 0 CHECK(favorite IN (0, 1)),
-                last_used_order INTEGER
+                last_used_order INTEGER,
+                options TEXT NOT NULL DEFAULT '{}'
             );
             CREATE TABLE IF NOT EXISTS host_tags (
                 host_id INTEGER NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
@@ -238,6 +241,11 @@ impl Store {
                 "sync_id",
                 "ALTER TABLE credentials ADD COLUMN sync_id TEXT",
             ),
+            (
+                "hosts",
+                "options",
+                "ALTER TABLE hosts ADD COLUMN options TEXT NOT NULL DEFAULT '{}'",
+            ),
         ] {
             let exists: bool = transaction.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
@@ -307,7 +315,7 @@ impl Store {
             .prepare(
                 "SELECT h.id, h.name, h.address, h.port, h.username, g.id, g.name, h.notes, h.auth,
                     h.key_path, h.status, h.credential_id, g.parent_id, g.color, h.library_credential_id,
-                    h.favorite, h.last_used_order, h.stable_id
+                    h.favorite, h.last_used_order, h.stable_id, h.options
              FROM hosts h LEFT JOIN host_groups g ON h.group_id = g.id
              ORDER BY h.name COLLATE NOCASE, h.id",
             )?
@@ -321,10 +329,12 @@ impl Store {
                     },
                     None => Group::ungrouped(),
                 };
+                let options = serde_json::from_str(&row.get::<_, String>(18)?).unwrap_or_default();
                 Ok(Host {
                     id: row.get(0)?,
                     stable_id: row.get(17)?,
                     name: row.get(1)?,
+                    options,
                     group,
                     notes: row.get(7)?,
                     tags: Vec::new(),
@@ -616,6 +626,7 @@ impl Store {
             draft.name.trim()
         };
         let status = tested.unwrap_or_default() as i64;
+        let options = serde_json::to_string(&draft.options).unwrap_or_else(|_| "{}".into());
         let fields = params![
             name,
             endpoint.address,
@@ -627,30 +638,31 @@ impl Store {
             endpoint.key_path,
             status,
             credential,
-            library_id
+            library_id,
+            options
         ];
         let id: i64 = match draft.id {
             Some(id) => {
                 let saved = tx.query_row(
                     "UPDATE hosts SET name=?1, address=?2, port=?3, username=?4, group_id=?5,
-                         notes=?6, auth=?7, key_path=?8, credential_id=?10, library_credential_id=?12,
-                         status=CASE WHEN address=?2 AND port=?3 AND username=?4 AND auth=?7 AND key_path=?8 AND credential_id IS ?10 AND library_credential_id IS ?12
+                         notes=?6, auth=?7, key_path=?8, options=?13, credential_id=?10, library_credential_id=?12,
+                         status=CASE WHEN address=?2 AND port=?3 AND username=?4 AND auth=?7 AND key_path=?8 AND options=?13 AND credential_id IS ?10 AND library_credential_id IS ?12
                                      THEN status ELSE ?9 END,
-                         last_used_order=CASE WHEN address=?2 AND port=?3 AND username=?4 AND auth=?7 AND key_path=?8 AND credential_id IS ?10 AND library_credential_id IS ?12
+                         last_used_order=CASE WHEN address=?2 AND port=?3 AND username=?4 AND auth=?7 AND key_path=?8 AND options=?13 AND credential_id IS ?10 AND library_credential_id IS ?12
                                               THEN last_used_order ELSE NULL END,
-                         attempt=CASE WHEN address=?2 AND port=?3 AND username=?4 AND auth=?7 AND key_path=?8 AND credential_id IS ?10 AND library_credential_id IS ?12
+                         attempt=CASE WHEN address=?2 AND port=?3 AND username=?4 AND auth=?7 AND key_path=?8 AND options=?13 AND credential_id IS ?10 AND library_credential_id IS ?12
                                       THEN attempt ELSE attempt+1 END
                      WHERE id=?11 RETURNING id",
                     params![name, endpoint.address, endpoint.port, endpoint.user, draft.group_id,
-                        draft.notes.trim(), endpoint.auth as i64, endpoint.key_path, status, credential, id, library_id],
+                        draft.notes.trim(), endpoint.auth as i64, endpoint.key_path, status, credential, id, library_id, options],
                     |row| row.get(0),
                 )?;
                 tx.execute("DELETE FROM host_tags WHERE host_id=?1", [id])?;
                 saved
             }
             None => tx.query_row(
-                "INSERT INTO hosts(name,address,port,username,group_id,notes,auth,key_path,status,credential_id,library_credential_id)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) RETURNING id",
+                "INSERT INTO hosts(name,address,port,username,group_id,notes,auth,key_path,status,credential_id,library_credential_id,options)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) RETURNING id",
                 fields,
                 |row| row.get(0),
             )?,
@@ -812,6 +824,7 @@ mod tests {
             clear_password: false,
             library_credential_id: None,
             new_library_credential: None,
+            options: Default::default(),
         };
         store.save(update("first", &[]), &endpoint(2222), None, None)?;
         store.save(update("second", &[]), &endpoint(2223), None, None)?;
@@ -876,6 +889,7 @@ mod tests {
                 clear_password: false,
                 library_credential_id: None,
                 new_library_credential: None,
+                options: Default::default(),
             },
             &endpoint,
             Some(Status::Offline),
@@ -992,6 +1006,7 @@ mod tests {
             clear_password: false,
             library_credential_id: None,
             new_library_credential: None,
+            options: Default::default(),
         };
         let record = || CredentialRecord {
             name: "Demo key",
@@ -1005,6 +1020,7 @@ mod tests {
                     HostUpdate {
                         id: Some(i64::MAX),
                         new_library_credential: Some(record()),
+                        options: Default::default(),
                         ..update("missing")
                     },
                     &endpoint("example.invalid"),
@@ -1017,6 +1033,7 @@ mod tests {
         store.save(
             HostUpdate {
                 new_library_credential: Some(record()),
+                options: Default::default(),
                 ..update("first")
             },
             &endpoint("first.example.invalid"),
@@ -1082,6 +1099,7 @@ mod tests {
             clear_password: false,
             library_credential_id: None,
             new_library_credential: None,
+            options: Default::default(),
         };
         for name in ["alpha", "beta", "jump-owner"] {
             store.save(empty(name), &endpoint, None, None)?;
@@ -1119,6 +1137,48 @@ mod tests {
         assert!(!store.delete_group(group.id.unwrap())?);
         assert_eq!(store.delete_hosts(&[beta]).unwrap(), 1);
         assert!(store.delete_group(group.id.unwrap())?);
+        Ok(())
+    }
+
+    #[test]
+    fn advanced_options_are_saved_and_loaded() -> rusqlite::Result<()> {
+        use super::{Auth, Endpoint, HostOptions, HostUpdate};
+
+        let mut store = Store::in_memory()?;
+        let endpoint = Endpoint {
+            address: "example.invalid".into(),
+            port: 22,
+            user: "tester".into(),
+            auth: Auth::Agent,
+            key_path: String::new(),
+        };
+        let options = HostOptions {
+            connect_timeout: 9,
+            keepalive: false,
+            encoding: "GBK".into(),
+            x11_forward: true,
+            startup_command: "tmux attach".into(),
+            env: "LANG=C\nTZ=Asia/Shanghai".into(),
+            ..Default::default()
+        };
+        store.save(
+            HostUpdate {
+                id: None,
+                name: "options",
+                group_id: None,
+                notes: "",
+                jump_ids: &[],
+                tags: &[],
+                clear_password: false,
+                library_credential_id: None,
+                new_library_credential: None,
+                options: options.clone(),
+            },
+            &endpoint,
+            None,
+            None,
+        )?;
+        assert_eq!(store.read()?.hosts[0].options, options);
         Ok(())
     }
 }

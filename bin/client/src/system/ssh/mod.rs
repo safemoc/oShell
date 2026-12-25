@@ -9,6 +9,7 @@ use std::{
 };
 
 use iced_term::Terminal;
+use serde::{Deserialize, Serialize};
 use tempfile::{Builder, TempDir, TempPath};
 use uuid::Uuid;
 
@@ -50,6 +51,55 @@ pub(crate) struct Endpoint {
     pub(crate) key_path: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct HostOptions {
+    pub(crate) connect_timeout: u32,
+    pub(crate) auth_timeout: u32,
+    pub(crate) idle_timeout: u32,
+    pub(crate) keepalive: bool,
+    pub(crate) keepalive_interval: u32,
+    pub(crate) keepalive_count: u32,
+    pub(crate) encoding: String,
+    pub(crate) backspace: String,
+    pub(crate) term_type: String,
+    pub(crate) x11_forward: bool,
+    pub(crate) startup_command: String,
+    pub(crate) env: String,
+}
+
+impl Default for HostOptions {
+    fn default() -> Self {
+        Self {
+            connect_timeout: 15,
+            auth_timeout: 30,
+            idle_timeout: 0,
+            keepalive: true,
+            keepalive_interval: 30,
+            keepalive_count: 3,
+            encoding: "UTF-8".into(),
+            backspace: "DEL".into(),
+            term_type: "xterm-256color".into(),
+            x11_forward: false,
+            startup_command: String::new(),
+            env: String::new(),
+        }
+    }
+}
+
+impl HostOptions {
+    fn env_pairs(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.env.lines().filter_map(|line| {
+            let (key, value) = line.trim().split_once('=')?;
+            let key = key.trim();
+            (!key.is_empty()
+                && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !key.starts_with(|c: char| c.is_ascii_digit()))
+            .then_some((key, value))
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum ConnectionResult {
     Connected,
@@ -74,8 +124,10 @@ impl SshSession {
         endpoint: &Endpoint,
         hops: &[Endpoint],
         credential: Source,
+        options: &HostOptions,
     ) -> io::Result<(Terminal, Self)> {
-        let (args, environment, ssh) = Self::prepare(endpoint, hops, credential, true, None)?;
+        let (args, environment, ssh) =
+            Self::prepare(endpoint, hops, credential, true, None, options)?;
         let terminal = terminal::open(id, "ssh".into(), args, environment)
             .inspect_err(|_| logging::record_ssh(Event::SshFailed, ssh.attempt))?;
         Ok((terminal, ssh))
@@ -87,6 +139,7 @@ impl SshSession {
         credential: Source,
         interactive: bool,
         draft_key: Option<&super::credentials::identity::PrivateKey>,
+        options: &HostOptions,
     ) -> io::Result<(Vec<String>, HashMap<String, String>, Self)> {
         let mut managed_keys = Vec::new();
         let mut resolve = |ep: &Endpoint, draft| -> io::Result<Endpoint> {
@@ -117,6 +170,22 @@ impl SshSession {
             .into_temp_path();
         let bridge = Bridge::start(trace.to_path_buf(), endpoint, credential, attempt)?;
         let mut environment = bridge.environment()?;
+        let mut send_env = Vec::new();
+        for (key, value) in options.env_pairs() {
+            environment.insert(key.to_owned(), value.to_owned());
+            if !send_env.iter().any(|existing: &String| existing == key) {
+                send_env.push(key.to_owned());
+            }
+        }
+        let term_type = options.term_type.trim();
+        environment.insert(
+            "TERM".into(),
+            if term_type.is_empty() {
+                "xterm-256color".into()
+            } else {
+                term_type.to_owned()
+            },
+        );
         let prompt_marker = interactive.then(|| format!("oshell-ssh-prompt-{}", Uuid::new_v4()));
         if let Some(marker) = &prompt_marker {
             environment.insert("OSHELL_PROMPT_MARKER".into(), marker.clone());
@@ -140,7 +209,7 @@ impl SshSession {
         let mut args = vec![
             "-v".into(),
             "-o".into(),
-            "ConnectTimeout=10".into(),
+            format!("ConnectTimeout={}", options.connect_timeout.clamp(1, 3600)),
             "-o".into(),
             "BatchMode=no".into(),
             "-o".into(),
@@ -157,6 +226,22 @@ impl SshSession {
             "-p".into(),
             endpoint.port.to_string(),
         ];
+        if options.keepalive {
+            args.extend([
+                "-o".into(),
+                format!(
+                    "ServerAliveInterval={}",
+                    options.keepalive_interval.clamp(1, 3600)
+                ),
+                "-o".into(),
+                format!(
+                    "ServerAliveCountMax={}",
+                    options.keepalive_count.clamp(1, 100)
+                ),
+            ]);
+        } else {
+            args.extend(["-o".into(), "ServerAliveInterval=0".into()]);
+        }
         if let Some((config, aliases)) = &jump {
             args.extend([
                 "-F".into(),
@@ -205,8 +290,12 @@ impl SshSession {
         }
         if interactive {
             args.push("-t".into());
-            if prompt_marker.is_some() {
-                args.extend(["-o".into(), "SendEnv=OSHELL_PROMPT_MARKER".into()]);
+            if options.x11_forward {
+                args.push("-X".into());
+            }
+            if prompt_marker.is_some() && !send_env.iter().any(|key| key == "OSHELL_PROMPT_MARKER")
+            {
+                send_env.push("OSHELL_PROMPT_MARKER".into());
             }
         } else {
             args.extend([
@@ -219,7 +308,16 @@ impl SshSession {
                 "ForkAfterAuthentication=no".into(),
             ]);
         }
+        if !send_env.is_empty() {
+            args.extend(["-o".into(), format!("SendEnv={}", send_env.join(" "))]);
+        }
         args.extend(["--".into(), endpoint.address.clone()]);
+        if interactive {
+            let command = options.startup_command.trim();
+            if !command.is_empty() {
+                args.push(command.to_owned());
+            }
+        }
         logging::record_ssh(
             if interactive {
                 Event::SshTerminalStarted
@@ -257,8 +355,14 @@ impl SshSession {
         hops: &[Endpoint],
         credential: Source,
     ) -> io::Result<(tokio::process::Command, Self)> {
-        let (mut args, environment, session) =
-            Self::prepare(endpoint, hops, credential, false, None)?;
+        let (mut args, environment, session) = Self::prepare(
+            endpoint,
+            hops,
+            credential,
+            false,
+            None,
+            &HostOptions::default(),
+        )?;
         let mode = args
             .iter()
             .position(|arg| arg == "-NT")
@@ -357,9 +461,10 @@ impl ConnectionTest {
         hops: &[Endpoint],
         credential: Source,
         draft_key: Option<&super::credentials::identity::PrivateKey>,
+        options: &HostOptions,
     ) -> io::Result<Self> {
         let (args, environment, ssh) =
-            SshSession::prepare(endpoint, hops, credential, false, draft_key)?;
+            SshSession::prepare(endpoint, hops, credential, false, draft_key, options)?;
         let mut command = tokio::process::Command::new("ssh");
         command
             .args(args)

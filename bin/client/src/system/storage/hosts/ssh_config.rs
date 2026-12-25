@@ -64,6 +64,7 @@ pub(crate) fn import_text(store: &mut Store, text: &str) -> Result<(usize, usize
                     clear_password: false,
                     library_credential_id: None,
                     new_library_credential: None,
+                    options: Default::default(),
                 },
                 &endpoint,
                 None,

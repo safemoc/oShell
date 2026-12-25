@@ -21,8 +21,8 @@ use crate::style::sidebar_animation;
 use crate::system::{
     credentials::{self, Secret, Source},
     ssh::{
-        Auth, ConnectionResult, ConnectionTest, Endpoint, Prompt, TestUpdate, validate_hop,
-        validate_jump_destination,
+        Auth, ConnectionResult, ConnectionTest, Endpoint, HostOptions, Prompt, TestUpdate,
+        validate_hop, validate_jump_destination,
     },
     storage::hosts::{
         CredentialRecord, Group, Host, Inventory, SavedCredential, Status, StatusProbe, Store,
@@ -272,7 +272,10 @@ enum CredentialEdit {
 struct Editor {
     draft: Draft,
     tab: EditorTab,
+    pending_hop: Option<i64>,
     tags_expanded: bool,
+    startup_editor: widget::text_editor::Content,
+    env_editor: widget::text_editor::Content,
     test_hover_motion: HoverMotion,
     error: Option<String>,
     test: Option<EditorTest>,
@@ -392,6 +395,11 @@ enum Field {
     Notes,
     NewTag,
     Command,
+    ConnectTimeout,
+    AuthTimeout,
+    IdleTimeout,
+    KeepaliveInterval,
+    KeepaliveCount,
 }
 
 #[derive(Debug, Clone)]
@@ -417,6 +425,15 @@ enum Event {
     TestButtonHover(bool),
     SelectEditorTab(EditorTab),
     AddHop(i64),
+    SelectHop(i64),
+    ClearHops,
+    SelectEncoding(String),
+    SelectBackspace(String),
+    SelectTermType(String),
+    ToggleKeepalive,
+    ToggleX11,
+    EditStartup(widget::text_editor::Action),
+    EditEnv(widget::text_editor::Action),
     RemoveHop(usize),
     MoveHop(usize, bool),
     ToggleEditorTags,
@@ -512,6 +529,7 @@ enum Event {
 pub(crate) struct Request {
     pub(crate) endpoint: Endpoint,
     pub(crate) hops: Vec<Endpoint>,
+    pub(crate) options: HostOptions,
     pub(crate) title: String,
     pub(crate) credential: Source,
     saved: (i64, i64),
@@ -1358,10 +1376,16 @@ impl Library {
                         .filter(|_| host.library_credential_id.is_none());
                     draft.clear_password = false;
                     self.cancel_new_host_animation();
+                    let startup_editor =
+                        widget::text_editor::Content::with_text(&draft.startup_command);
+                    let env_editor = widget::text_editor::Content::with_text(&draft.env_vars);
                     self.dialog = Some(Dialog::Host(Box::new(Editor {
                         draft,
                         tab: EditorTab::default(),
+                        pending_hop: None,
                         tags_expanded: false,
+                        startup_editor,
+                        env_editor,
                         test_hover_motion: HoverMotion::default(),
                         error: None,
                         test: None,
@@ -1793,10 +1817,15 @@ impl Library {
                 Draft::new(group, tag)
             }
         };
+        let startup_editor = widget::text_editor::Content::with_text(&draft.startup_command);
+        let env_editor = widget::text_editor::Content::with_text(&draft.env_vars);
         self.dialog = Some(Dialog::Host(Box::new(Editor {
             draft,
             tab: EditorTab::default(),
+            pending_hop: None,
             tags_expanded: false,
+            startup_editor,
+            env_editor,
             test_hover_motion: HoverMotion::default(),
             error: None,
             test: None,
@@ -1973,6 +2002,13 @@ impl Library {
         }
         editor.result = None;
         editor.test_hover_motion = HoverMotion::default();
+        let options = match editor.draft.options() {
+            Ok(options) => options,
+            Err(reason) => {
+                editor.error = Some(reason.to_owned());
+                return Task::none();
+            }
+        };
         let Some(endpoint) = editor.endpoint() else {
             return Task::none();
         };
@@ -2026,26 +2062,31 @@ impl Library {
         let tested = endpoint.clone();
         let (task, handle) = Task::run(
             iced::stream::channel(1, async move |mut updates| {
-                let result =
-                    match ConnectionTest::open(&endpoint, &hops, credential, draft_key.as_ref()) {
-                        Ok(mut test) => loop {
-                            match test.next().await {
-                                TestUpdate::Prompt(prompt) => {
-                                    if updates
-                                        .send(Event::TestPrompt(token, prompt))
-                                        .await
-                                        .is_err()
-                                    {
-                                        return;
-                                    }
+                let result = match ConnectionTest::open(
+                    &endpoint,
+                    &hops,
+                    credential,
+                    draft_key.as_ref(),
+                    &options,
+                ) {
+                    Ok(mut test) => loop {
+                        match test.next().await {
+                            TestUpdate::Prompt(prompt) => {
+                                if updates
+                                    .send(Event::TestPrompt(token, prompt))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
                                 }
-                                TestUpdate::Finished(result) => break result,
                             }
-                        },
-                        Err(error) => {
-                            ConnectionResult::Failed(format!("无法启动系统 OpenSSH。{error}"))
+                            TestUpdate::Finished(result) => break result,
                         }
-                    };
+                    },
+                    Err(error) => {
+                        ConnectionResult::Failed(format!("无法启动系统 OpenSSH。{error}"))
+                    }
+                };
                 let _ = updates.send(Event::TestFinished(token, result)).await;
             }),
             Message,
@@ -2188,6 +2229,10 @@ impl Library {
         if editor.test.is_some() || (!editor.draft.new_tag.trim().is_empty() && !editor.add_tag()) {
             return Task::none();
         }
+        if let Err(reason) = editor.draft.options() {
+            editor.error = Some(reason.to_owned());
+            return Task::none();
+        }
         let Some(endpoint) = editor.endpoint() else {
             return Task::none();
         };
@@ -2274,6 +2319,7 @@ impl Library {
         Some(Box::new(Request {
             endpoint: host.endpoint,
             hops,
+            options: host.options,
             title: host.name,
             credential: host.credential_id.map_or(Source::Prompt, Source::Saved),
             saved,
@@ -2591,6 +2637,13 @@ impl Editor {
                     && !self.draft.jump_ids.contains(&id) =>
             {
                 self.draft.jump_ids.push(id);
+                self.pending_hop = None;
+                self.result = None;
+            }
+            Event::SelectHop(id) => self.pending_hop = Some(id),
+            Event::ClearHops => {
+                self.draft.jump_ids.clear();
+                self.pending_hop = None;
                 self.result = None;
             }
             Event::RemoveHop(index) if index < self.draft.jump_ids.len() => {
@@ -2608,6 +2661,36 @@ impl Editor {
                     self.result = None;
                 }
             }
+            Event::SelectEncoding(value) => {
+                self.draft.encoding = value;
+                self.result = None;
+            }
+            Event::SelectBackspace(value) => {
+                self.draft.backspace = value;
+                self.result = None;
+            }
+            Event::SelectTermType(value) => {
+                self.draft.term_type = value;
+                self.result = None;
+            }
+            Event::ToggleKeepalive => {
+                self.draft.keepalive = !self.draft.keepalive;
+                self.result = None;
+            }
+            Event::ToggleX11 => {
+                self.draft.x11_forward = !self.draft.x11_forward;
+                self.result = None;
+            }
+            Event::EditStartup(action) => {
+                self.startup_editor.perform(action);
+                self.draft.startup_command = self.startup_editor.text();
+                self.result = None;
+            }
+            Event::EditEnv(action) => {
+                self.env_editor.perform(action);
+                self.draft.env_vars = self.env_editor.text();
+                self.result = None;
+            }
             Event::EditField(field, value) => match field {
                 Field::Name => self.draft.name = value,
                 Field::Address => self.draft.address = value,
@@ -2619,6 +2702,26 @@ impl Editor {
                 Field::Notes => self.draft.notes = value,
                 Field::NewTag => self.draft.new_tag = value,
                 Field::Command => self.draft.command = value,
+                Field::ConnectTimeout => {
+                    self.draft.connect_timeout = value;
+                    self.result = None;
+                }
+                Field::AuthTimeout => {
+                    self.draft.auth_timeout = value;
+                    self.result = None;
+                }
+                Field::IdleTimeout => {
+                    self.draft.idle_timeout = value;
+                    self.result = None;
+                }
+                Field::KeepaliveInterval => {
+                    self.draft.keepalive_interval = value;
+                    self.result = None;
+                }
+                Field::KeepaliveCount => {
+                    self.draft.keepalive_count = value;
+                    self.result = None;
+                }
             },
             Event::EditPassword(password) => {
                 if !password.expose().is_empty() {

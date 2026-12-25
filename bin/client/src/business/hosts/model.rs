@@ -2,7 +2,7 @@ use std::{fmt, net::Ipv6Addr};
 
 use crate::system::{
     credentials::Secret,
-    ssh::{Auth, Endpoint},
+    ssh::{Auth, Endpoint, HostOptions},
     storage::hosts::{Group, Host, HostUpdate, Inventory, SavedCredential, Status},
 };
 
@@ -189,6 +189,18 @@ pub(super) struct Draft {
     pub(super) credential_name: Option<String>,
     /// Direct keyring credential copied with a duplicated host.
     pub(super) copy_credential_id: Option<String>,
+    pub(super) connect_timeout: String,
+    pub(super) auth_timeout: String,
+    pub(super) idle_timeout: String,
+    pub(super) keepalive: bool,
+    pub(super) keepalive_interval: String,
+    pub(super) keepalive_count: String,
+    pub(super) encoding: String,
+    pub(super) backspace: String,
+    pub(super) term_type: String,
+    pub(super) x11_forward: bool,
+    pub(super) startup_command: String,
+    pub(super) env_vars: String,
 }
 
 impl Draft {
@@ -213,6 +225,18 @@ impl Draft {
             library_credential_id: None,
             credential_name: None,
             copy_credential_id: None,
+            connect_timeout: "15".into(),
+            auth_timeout: "30".into(),
+            idle_timeout: "0".into(),
+            keepalive: true,
+            keepalive_interval: "30".into(),
+            keepalive_count: "3".into(),
+            encoding: "UTF-8".into(),
+            backspace: "DEL".into(),
+            term_type: "xterm-256color".into(),
+            x11_forward: false,
+            startup_command: String::new(),
+            env_vars: String::new(),
         }
     }
 
@@ -230,6 +254,18 @@ impl Draft {
             key_path: host.endpoint.key_path.clone(),
             private_key: None,
             library_credential_id: host.library_credential_id,
+            connect_timeout: host.options.connect_timeout.to_string(),
+            auth_timeout: host.options.auth_timeout.to_string(),
+            idle_timeout: host.options.idle_timeout.to_string(),
+            keepalive: host.options.keepalive,
+            keepalive_interval: host.options.keepalive_interval.to_string(),
+            keepalive_count: host.options.keepalive_count.to_string(),
+            encoding: host.options.encoding.clone(),
+            backspace: host.options.backspace.clone(),
+            term_type: host.options.term_type.clone(),
+            x11_forward: host.options.x11_forward,
+            startup_command: host.options.startup_command.clone(),
+            env_vars: host.options.env.clone(),
             ..Self::new(host.group.clone(), None)
         }
     }
@@ -245,7 +281,42 @@ impl Draft {
             clear_password: self.clear_password,
             library_credential_id: self.library_credential_id,
             new_library_credential: None,
+            options: self.options().unwrap_or_default(),
         }
+    }
+
+    pub(super) fn options(&self) -> Result<HostOptions, &'static str> {
+        fn number(value: &str, min: u32, max: u32) -> Option<u32> {
+            value
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|number| (min..=max).contains(number))
+        }
+        let connect_timeout =
+            number(&self.connect_timeout, 1, 3600).ok_or("连接超时必须为 1–3600 秒。")?;
+        let auth_timeout =
+            number(&self.auth_timeout, 1, 3600).ok_or("认证超时必须为 1–3600 秒。")?;
+        let idle_timeout =
+            number(&self.idle_timeout, 0, 1440).ok_or("空闲断开必须为 0–1440 分钟。")?;
+        let keepalive_interval =
+            number(&self.keepalive_interval, 1, 3600).ok_or("心跳间隔必须为 1–3600 秒。")?;
+        let keepalive_count =
+            number(&self.keepalive_count, 1, 100).ok_or("失败次数必须为 1–100。")?;
+        Ok(HostOptions {
+            connect_timeout,
+            auth_timeout,
+            idle_timeout,
+            keepalive: self.keepalive,
+            keepalive_interval,
+            keepalive_count,
+            encoding: self.encoding.clone(),
+            backspace: self.backspace.clone(),
+            term_type: self.term_type.clone(),
+            x11_forward: self.x11_forward,
+            startup_command: self.startup_command.trim().to_owned(),
+            env: self.env_vars.clone(),
+        })
     }
 
     pub(super) fn endpoint(&self) -> Result<Endpoint, &'static str> {
@@ -458,6 +529,7 @@ mod tests {
                 auth: Auth::Password,
                 key_path: String::new(),
             },
+            options: Default::default(),
             group: Group::ungrouped(),
             notes: "line one\nline two".into(),
             jump_ids: Vec::new(),

@@ -4,7 +4,7 @@ use rusqlite::{TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use super::{Inventory, Status, Store, attach_host_tag};
-use crate::system::ssh::{Auth, Endpoint};
+use crate::system::ssh::{Auth, Endpoint, HostOptions};
 
 const MAX_ARCHIVE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HOSTS: usize = 4096;
@@ -45,6 +45,8 @@ struct ArchiveHost {
     tags: Vec<String>,
     jumps: Vec<String>,
     favorite: bool,
+    #[serde(default)]
+    options: HostOptions,
 }
 
 fn valid_text(value: &str, limit: usize, multiline: bool) -> bool {
@@ -222,6 +224,7 @@ impl Archive {
                         })
                         .collect::<Result<_>>()?,
                     favorite: host.favorite,
+                    options: host.options.clone(),
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -302,10 +305,11 @@ impl Archive {
                 .group
                 .as_ref()
                 .and_then(|name| group_ids.get(name).copied());
+            let options = serde_json::to_string(&host.options).unwrap_or_else(|_| "{}".into());
             let id: i64 = tx
                 .query_row(
-                    "INSERT INTO hosts(stable_id,name,address,port,username,group_id,notes,auth,key_path,status,favorite)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'',?9,?10) RETURNING id",
+                    "INSERT INTO hosts(stable_id,name,address,port,username,group_id,notes,auth,key_path,status,favorite,options)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'',?9,?10,?11) RETURNING id",
                     params![
                         host.id,
                         host.name,
@@ -316,7 +320,8 @@ impl Archive {
                         host.notes,
                         Auth::Default as i64,
                         Status::Unknown as i64,
-                        host.favorite
+                        host.favorite,
+                        options
                     ],
                     |row| row.get(0),
                 )
@@ -389,6 +394,7 @@ mod tests {
                     clear_password: false,
                     library_credential_id: None,
                     new_library_credential: None,
+                    options: Default::default(),
                 },
                 &endpoint("jump.invalid"),
                 None,
@@ -408,6 +414,7 @@ mod tests {
                     clear_password: false,
                     library_credential_id: None,
                     new_library_credential: None,
+                    options: Default::default(),
                 },
                 &endpoint("target.invalid"),
                 None,

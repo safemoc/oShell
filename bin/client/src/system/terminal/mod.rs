@@ -90,10 +90,12 @@ pub(super) fn open(
     args: Vec<String>,
     mut environment: HashMap<String, String>,
 ) -> io::Result<Terminal> {
-    environment.extend([
-        ("TERM".into(), "xterm-256color".into()),
-        ("COLORTERM".into(), "truecolor".into()),
-    ]);
+    environment
+        .entry("TERM".into())
+        .or_insert_with(|| "xterm-256color".into());
+    environment
+        .entry("COLORTERM".into())
+        .or_insert_with(|| "truecolor".into());
     let font = config::typography();
     Terminal::new(
         id,
