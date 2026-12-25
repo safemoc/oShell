@@ -3,22 +3,19 @@ use crate::style::{self as style, control::button};
 pub(crate) mod remote;
 mod server;
 
-pub(crate) use server::{Diagnostic, Host, Template};
-use server::{Job, Operation, Permission, Permissions, Policy, Service, Snapshot};
+pub(crate) use server::{Diagnostic, Host};
+use server::{Operation, Policy, Service, Snapshot};
 
 use iced::{
     Center, Element, Fill,
     widget::{checkbox, column, container, row, scrollable},
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
-};
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 use crate::style::{
-    ACCENT, FIELD, Icon, MUTED, PANEL, caption, heading, icon, primary, quiet, raw_caption,
-    secondary, surface, ui_text,
+    ACCENT, FIELD, Icon, MUTED, caption, heading, icon, quiet, raw_caption, secondary, surface,
+    ui_text,
 };
 
 #[derive(Debug, Clone)]
@@ -26,16 +23,12 @@ pub(crate) enum Message {
     Open,
     Close,
     Toggle(bool),
-    Permission(u8, bool),
+    Execute(i64, bool),
     Host(i64, bool),
     Copy,
     Tick,
-    Approve(Uuid),
     Deny(Uuid),
     Finished(Uuid, Result<String, String>),
-    UploadDirectory(String),
-    AddUploadDirectory,
-    RemoveUploadDirectory(PathBuf),
 }
 
 pub(crate) enum Action {
@@ -54,38 +47,16 @@ pub(crate) enum Action {
         host: i64,
         command: String,
     },
-    Upload {
-        request: Uuid,
-        host: i64,
-        source: PathBuf,
-        destination: String,
-    },
     Clipboard(String),
 }
-
-const PERMISSIONS: [(Permission, &str); 7] = [
-    (Permission::Hosts, "允许读取已勾选主机（仅名称与 ID）"),
-    (Permission::Commands, "允许读取命令库（个人片段只显示名称）"),
-    (Permission::Connect, "允许申请连接授权主机"),
-    (Permission::Diagnostics, "允许申请只读诊断"),
-    (
-        Permission::AutoConnect,
-        "允许自动连接已授权主机（无需逐次确认）",
-    ),
-    (Permission::Execute, "允许自动执行远程命令（无需逐条确认）"),
-    (Permission::Upload, "允许自动上传授权目录中的文件"),
-];
 
 #[derive(Default)]
 pub(crate) struct Hub {
     service: Option<Service>,
-    permissions: Permissions,
     allowed: BTreeSet<i64>,
+    execute: BTreeSet<i64>,
     known_routes: BTreeMap<i64, String>,
-    pending: Vec<Job>,
     notice: Option<&'static str>,
-    upload_dirs: BTreeSet<PathBuf>,
-    directory_input: String,
     history: Vec<(Uuid, String, &'static str, &'static str)>,
 }
 
@@ -94,7 +65,7 @@ impl Hub {
         self.service.is_some()
     }
 
-    pub(crate) fn sync(&mut self, hosts: Vec<Host>, commands: impl FnOnce() -> Vec<Template>) {
+    pub(crate) fn sync(&mut self, hosts: Vec<Host>) {
         let routes: BTreeMap<_, _> = hosts
             .iter()
             .filter_map(|h| h.review.clone().map(|route| (h.id, route)))
@@ -106,20 +77,14 @@ impl Hub {
                 .is_some_and(|route| routes.get(id) == Some(route))
         });
         self.known_routes = routes;
+        self.execute.retain(|id| self.allowed.contains(id));
         let Some(service) = &self.service else { return };
-        let snapshot = Snapshot {
-            hosts,
-            commands: if self.permissions.allows(Permission::Commands) {
-                commands()
-            } else {
-                vec![]
-            },
-        };
+        let snapshot = Snapshot { hosts };
         let mut policy = service.data.lock().unwrap_or_else(|e| e.into_inner());
         policy.snapshot = snapshot;
         policy.allowed = self.allowed.clone();
+        policy.execute = self.execute.clone();
         policy.prune();
-        self.pending = policy.dashboard();
         self.history = policy.history();
     }
 
@@ -127,9 +92,8 @@ impl Hub {
         match message {
             Message::Toggle(true) if self.service.is_none() => {
                 let mut policy = Policy::default();
-                policy.permissions = self.permissions;
                 policy.allowed = self.allowed.clone();
-                policy.upload_dirs = self.upload_dirs.clone();
+                policy.execute = self.execute.clone();
                 match Service::start(policy) {
                     Ok(service) => {
                         self.service = Some(service);
@@ -140,44 +104,31 @@ impl Hub {
             }
             Message::Toggle(false) => {
                 self.service = None;
-                self.pending.clear();
                 self.history.clear();
                 self.notice = None;
             }
-            Message::Permission(index, enabled) => {
-                if let Some((permission, _)) = PERMISSIONS.get(usize::from(index)) {
-                    self.permissions.set(*permission, enabled);
-                    self.edit(|state| state.permissions.set(*permission, enabled));
+            Message::Execute(id, enabled) => {
+                if enabled && self.allowed.contains(&id) {
+                    self.execute.insert(id);
+                } else {
+                    self.execute.remove(&id);
                 }
+                let choices = self.execute.clone();
+                self.edit(|state| state.execute = choices);
             }
             Message::Host(id, allowed) => {
                 if allowed && self.known_routes.contains_key(&id) {
                     self.allowed.insert(id);
                 } else {
                     self.allowed.remove(&id);
+                    self.execute.remove(&id);
                 }
-                let choices = self.allowed.clone();
-                self.edit(|state| state.allowed = choices);
-            }
-            Message::UploadDirectory(dir) => self.directory_input = dir,
-            Message::AddUploadDirectory => match server::authorize_dir(&self.directory_input) {
-                Ok(path) => {
-                    if self.upload_dirs.len() >= 16 {
-                        self.notice = Some("最多授权 16 个上传目录");
-                    } else {
-                        self.upload_dirs.insert(path);
-                        let dirs = self.upload_dirs.clone();
-                        self.edit(|state| state.upload_dirs = dirs);
-                        self.directory_input.clear();
-                        self.notice = Some("上传源目录已授权");
-                    }
-                }
-                Err(error) => self.notice = Some(error),
-            },
-            Message::RemoveUploadDirectory(path) => {
-                self.upload_dirs.remove(&path);
-                let dirs = self.upload_dirs.clone();
-                self.edit(|state| state.upload_dirs = dirs);
+                let allowed = self.allowed.clone();
+                let execute = self.execute.clone();
+                self.edit(|state| {
+                    state.allowed = allowed;
+                    state.execute = execute;
+                });
             }
             Message::Copy => {
                 if let Some(service) = &self.service {
@@ -190,11 +141,8 @@ impl Hub {
                     return Action::Clipboard(config.to_string());
                 }
             }
-            Message::Approve(id) => {
-                return self.next_job(Some(id));
-            }
             Message::Tick => {
-                return self.next_job(None);
+                return self.next_job();
             }
             Message::Deny(id) => self.edit(|state| state.deny(id)),
             Message::Finished(id, result) => match result {
@@ -206,23 +154,18 @@ impl Hub {
         Action::None
     }
 
-    fn next_job(&mut self, approval: Option<Uuid>) -> Action {
+    fn next_job(&mut self) -> Action {
         let Some(service) = &self.service else {
             return Action::None;
         };
         let mut policy = service.data.lock().unwrap_or_else(|e| e.into_inner());
-        let job = if let Some(id) = approval {
-            policy.begin(id)
-        } else {
-            policy.claim_automatic()
-        };
-        self.pending = policy.dashboard();
+        let job = policy.claim_next();
         self.history = policy.history();
         let Some(job) = job else { return Action::None };
         let request = job.id;
         let host = job.host.id;
         match job.operation {
-            Operation::Connect | Operation::AutoConnect => Action::Connect { request, host },
+            Operation::Connect => Action::Connect { request, host },
             Operation::Diagnostic(check) => Action::Diagnostic {
                 request,
                 host,
@@ -233,28 +176,6 @@ impl Hub {
                 host,
                 command,
             },
-            Operation::Upload {
-                source,
-                destination,
-            } => {
-                // A moved or replaced path must not escape the configured scope.
-                if source
-                    .to_str()
-                    .and_then(|s| server::source_path(s).ok())
-                    .as_ref()
-                    != Some(&source)
-                {
-                    policy.finish(request, "failed", "本机源文件已变化，禁止上传".into());
-                    self.history = policy.history();
-                    return Action::None;
-                }
-                Action::Upload {
-                    request,
-                    host,
-                    source,
-                    destination,
-                }
-            }
         }
     }
 
@@ -263,53 +184,12 @@ impl Hub {
             let mut policy = service.data.lock().unwrap_or_else(|e| e.into_inner());
             edit(&mut policy);
             policy.prune();
-            self.pending = policy.dashboard();
             self.history = policy.history();
         }
     }
 
     pub(crate) fn finish(&mut self, id: Uuid, status: &'static str, text: String) {
         self.edit(|policy| policy.finish(id, status, text));
-    }
-
-    pub(crate) fn banner(
-        &self,
-        review: impl Fn(i64) -> Option<String>,
-    ) -> Option<Element<'_, Message>> {
-        let job = self.pending.first()?;
-        let description = match &job.operation {
-            Operation::Connect => crate::i18n::localize("连接此主机"),
-            Operation::Diagnostic(check) => {
-                crate::i18n::localize(&format!("执行只读命令：{}", check.command()))
-            }
-            _ => return None,
-        };
-        let target =
-            review(job.host.id).filter(|current| Some(current) == job.host.review.as_ref());
-        let request = match &target {
-            Some(target) => crate::i18n::localize(&format!("MCP 请求：{description} · {target}")),
-            None => crate::i18n::localize(&format!("MCP 请求：{description} · 主机已不可用")),
-        };
-        Some(
-            container(
-                row![
-                    icon(Icon::Shield, ACCENT, 16),
-                    heading(request).width(Fill),
-                    button(ui_text("拒绝"))
-                        .style(secondary)
-                        .on_press(Message::Deny(job.id)),
-                    button(ui_text("确认一次"))
-                        .style(primary)
-                        .on_press_maybe(target.map(|_| Message::Approve(job.id))),
-                ]
-                .align_y(Center)
-                .spacing(9),
-            )
-            .padding([7, 12])
-            .width(Fill)
-            .style(|t| surface(t, PANEL, 6))
-            .into(),
-        )
     }
 
     pub(crate) fn view(&self, hosts: Vec<Host>, width: u32) -> Element<'_, Message> {
@@ -328,55 +208,39 @@ impl Hub {
                 .label(crate::i18n::localize("启用本地 MCP"))
                 .on_toggle(Message::Toggle),
             heading("权限").size(style::type_size(style::Type::Body)),
-            caption("默认关闭。自动权限适用于所有已勾选主机，无逐条确认；关闭权限将拒绝后续和排队请求。SSH 密码及指纹仍由用户确认。"),
+            caption("模型只能访问下方勾选的主机；是否允许在这些主机上执行远程命令由第二组勾选单独控制。SSH 密码及指纹仍由用户确认。"),
         ]
         .spacing(9);
-        for (index, (permission, label)) in PERMISSIONS.iter().enumerate() {
-            options = options.push(
-                checkbox(self.permissions.allows(*permission))
-                    .label(crate::i18n::localize(label))
-                    .on_toggle(move |checked| Message::Permission(index as u8, checked)),
-            );
-        }
         options = options
-            .push(heading("可申请操作的主机").size(style::type_size(style::Type::Body)))
+            .push(heading("允许访问的主机").size(style::type_size(style::Type::Body)))
             .push(caption(
-                "仅允许明确勾选的主机；远程命令不访问本机 Shell，不导出 SSH 凭证。",
+                "仅允许明确勾选的主机；模型可通过 oShell 已配置的 SSH 主机连接并查看连接状态，不访问本机 Shell，不导出 SSH 凭证。",
             ));
         if hosts.is_empty() {
             options = options.push(caption("主机库还没有可授权的机器。"));
         }
-        for host in hosts {
+        for host in &hosts {
             let id = host.id;
             options = options.push(
                 checkbox(self.allowed.contains(&id))
-                    .label(host.name)
+                    .label(host.name.clone())
                     .on_toggle(move |checked| Message::Host(id, checked)),
             );
         }
         options = options
-            .push(heading("允许上传的本机源目录").size(style::type_size(style::Type::Body)))
+            .push(heading("允许执行远程命令的主机").size(style::type_size(style::Type::Body)))
             .push(caption(
-                "仅上传授权目录内普通文件，不覆盖远端文件；禁止凭证与密钥文件。",
-            ))
-            .push(
-                style::ui_input("绝对目录路径", &self.directory_input)
-                    .on_input(Message::UploadDirectory),
-            )
-            .push(
-                button(ui_text("授权目录"))
-                    .style(secondary)
-                    .on_press(Message::AddUploadDirectory),
-            );
-        for dir in &self.upload_dirs {
+                "仅可勾选已允许访问的主机；勾选后模型可无需逐条确认在这些主机执行远程命令，不接受本地 Shell 或交互输入。",
+            ));
+        if !hosts.iter().any(|host| self.allowed.contains(&host.id)) {
+            options = options.push(caption("请先勾选允许访问的主机。"));
+        }
+        for host in hosts.iter().filter(|host| self.allowed.contains(&host.id)) {
+            let id = host.id;
             options = options.push(
-                row![
-                    raw_caption(dir.display().to_string()).width(Fill),
-                    button(ui_text("移除"))
-                        .style(quiet)
-                        .on_press(Message::RemoveUploadDirectory(dir.clone())),
-                ]
-                .align_y(Center),
+                checkbox(self.execute.contains(&id))
+                    .label(host.name.clone())
+                    .on_toggle(move |checked| Message::Execute(id, checked)),
             );
         }
         options = options
