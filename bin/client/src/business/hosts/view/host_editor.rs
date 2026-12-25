@@ -312,9 +312,9 @@ impl Library {
                 "密码"
             });
             let label = if credential.username.is_empty() {
-                format!("{} · {kind}", credential.name)
+                format!("{} {kind}", credential.name)
             } else {
-                format!("{} · {} · {kind}", credential.name, credential.username)
+                format!("{} {} {kind}", credential.name, credential.username)
             };
             CredentialChoice {
                 id: Some(credential.id),
