@@ -227,6 +227,7 @@ pub(crate) enum Message {
     OpenInPane(pane_grid::Pane),
     Select(u64),
     Split(SplitDirection),
+    #[allow(dead_code)]
     MergePanes,
     FocusPane(pane_grid::Pane),
     PaneResized(pane_grid::ResizeEvent),
@@ -1988,26 +1989,12 @@ impl Terminals {
     }
 
     fn split_controls(&self) -> Element<'static, Message> {
-        row![
-            terminal_icon_button(
-                Icon::Terminal,
-                "单屏",
-                Message::MergePanes,
-                self.panes.len() <= 1
-            ),
-            terminal_icon_button(
-                Icon::Split,
-                "向右拆分",
-                Message::Split(SplitDirection::Right),
-                false
-            ),
-            terminal_icon_button(
-                Icon::SplitDown,
-                "向下拆分",
-                Message::Split(SplitDirection::Down),
-                false
-            ),
-        ]
+        row![terminal_icon_button(
+            Icon::Split,
+            "拆分",
+            Message::Split(SplitDirection::Right),
+            false
+        )]
         .spacing(2)
         .align_y(iced::Center)
         .into()
