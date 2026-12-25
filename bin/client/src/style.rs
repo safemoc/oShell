@@ -565,8 +565,10 @@ pub(crate) enum Icon {
     Keyboard,
     Shield,
     Cloud,
+    Link,
     Info,
     Chevron,
+    ChevronUp,
     ChevronLeft,
     Minimize,
     Maximize,
@@ -633,8 +635,12 @@ pub(crate) fn icon<'a, M: 'a>(kind: Icon, color: impl Into<UiColor>, size: u32) 
         Icon::Keyboard => "M3 6h18v12H3zM7 10h.01m3.5 0h.01m3.5 0h.01m3.5 0h.01M7 14h.01m3.5 0h7",
         Icon::Shield => "M12 3l7 3v5c0 5-3 8-7 10-4-2-7-5-7-10V6zM9 12l2 2 4-4",
         Icon::Cloud => "M7 18a4 4 0 0 1 0-8 5 5 0 0 1 9.7 1.2A3.5 3.5 0 0 1 17 18z",
+        Icon::Link => {
+            "M10 13a5 5 0 0 0 7 0l2-2a5 5 0 0 0-7-7l-1 1M14 11a5 5 0 0 0-7 0l-2 2a5 5 0 0 0 7 7l1-1"
+        }
         Icon::Info => "M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0zM12 11v5m0-8h.01",
         Icon::Chevron => "m9 6 6 6-6 6",
+        Icon::ChevronUp => "m6 15 6-6 6 6",
         Icon::ChevronLeft => "m15 6-6 6 6 6",
         Icon::Minimize => "M6 14h12",
         Icon::Maximize => "M6 6h12v12H6z",

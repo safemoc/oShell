@@ -1234,7 +1234,7 @@ impl Terminals {
             Event::LocalTerminalFailed
         });
         let (terminal, hook) = result.map_err(|error| error.to_string())?;
-        let title = format!("本地 {requested}");
+        let title = crate::i18n::localize("本地");
         let id = self.add_terminal(terminal, title, None, light);
         if let Some(session) = self.sessions.last_mut() {
             session.prompt_hook = hook;
@@ -1263,7 +1263,13 @@ impl Terminals {
                 return None;
             };
             let credential = std::mem::take(&mut request.credential);
-            match SshSession::open(self.next_id, &request.endpoint, &request.hops, credential) {
+            match SshSession::open(
+                self.next_id,
+                &request.endpoint,
+                &request.hops,
+                credential,
+                &request.options,
+            ) {
                 Ok((terminal, ssh)) => {
                     let hook = ssh
                         .prompt_marker()
@@ -1289,13 +1295,13 @@ impl Terminals {
                 }
             }
         } else {
-            match self.open_local_session(light) {
-                Ok(id) => id,
+            return match self.open_local_session(light) {
+                Ok(id) => Some(id),
                 Err(error) => {
                     self.terminal_error = Some(format!("无法打开本地终端。{error}"));
-                    return None;
+                    None
                 }
-            }
+            };
         };
         if let Some(session) = self
             .sessions
@@ -1355,7 +1361,13 @@ impl Terminals {
         hosts: &mut Library,
     ) -> Navigation {
         let credential = std::mem::take(&mut request.credential);
-        match SshSession::open(self.next_id, &request.endpoint, &request.hops, credential) {
+        match SshSession::open(
+            self.next_id,
+            &request.endpoint,
+            &request.hops,
+            credential,
+            &request.options,
+        ) {
             Ok((terminal, ssh)) => {
                 let hook = ssh
                     .prompt_marker()

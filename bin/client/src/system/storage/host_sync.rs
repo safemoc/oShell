@@ -8,6 +8,7 @@ use crate::system::credentials::{
     self, Secret, Source,
     identity::{self, PendingIdentity, PrivateKey},
 };
+use crate::system::ssh::HostOptions;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -74,6 +75,8 @@ struct Host {
     notes: String,
     favorite: bool,
     credential: Option<String>,
+    #[serde(default)]
+    options: HostOptions,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -290,6 +293,7 @@ pub(crate) fn capture() -> Result<(HostsSection, CredentialsSection), String> {
             notes: host.notes.clone(),
             favorite: host.favorite,
             credential,
+            options: host.options.clone(),
         });
     }
 
@@ -948,6 +952,7 @@ pub(crate) fn apply(hosts: &HostsSection, credentials: &CredentialsSection) -> R
             .group
             .as_ref()
             .and_then(|name| group_ids.get(&name.to_lowercase()).copied());
+        let options = serde_json::to_string(&host.options).unwrap_or_else(|_| "{}".into());
         let old = old_hosts
             .iter()
             .find(|(stable_id, ..)| stable_id == &host.id);
@@ -962,7 +967,7 @@ pub(crate) fn apply(hosts: &HostsSection, credentials: &CredentialsSection) -> R
                 && *old_library == library_id;
             tx.execute(
                 "UPDATE hosts SET name=?1,address=?2,port=?3,username=?4,group_id=?5,notes=?6,auth=?7,
-                    key_path=?8,credential_id=?9,library_credential_id=?10,favorite=?11,
+                    key_path=?8,credential_id=?9,library_credential_id=?10,favorite=?11,options=?14,
                     status=CASE WHEN ?12 THEN status ELSE 0 END,
                     last_used_order=CASE WHEN ?12 THEN last_used_order ELSE NULL END,
                     attempt=CASE WHEN ?12 THEN attempt ELSE attempt+1 END
@@ -980,7 +985,8 @@ pub(crate) fn apply(hosts: &HostsSection, credentials: &CredentialsSection) -> R
                     library_id,
                     host.favorite,
                     same,
-                    id
+                    id,
+                    options
                 ],
             )
             .map_err(|_| "无法更新主机。".to_owned())?;
@@ -988,8 +994,8 @@ pub(crate) fn apply(hosts: &HostsSection, credentials: &CredentialsSection) -> R
         } else {
             let id = tx
                 .query_row(
-                    "INSERT INTO hosts(stable_id,name,address,port,username,group_id,notes,auth,key_path,favorite,library_credential_id,credential_id)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) RETURNING id",
+                    "INSERT INTO hosts(stable_id,name,address,port,username,group_id,notes,auth,key_path,favorite,library_credential_id,credential_id,options)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) RETURNING id",
                     params![
                         host.id,
                         host.name,
@@ -1002,7 +1008,8 @@ pub(crate) fn apply(hosts: &HostsSection, credentials: &CredentialsSection) -> R
                         key_path,
                         host.favorite,
                         library_id,
-                        credential_id
+                        credential_id,
+                        options
                     ],
                     |row| row.get(0),
                 )
