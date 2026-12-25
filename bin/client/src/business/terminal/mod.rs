@@ -227,6 +227,7 @@ pub(crate) enum Message {
     OpenInPane(pane_grid::Pane),
     Select(u64),
     Split(SplitDirection),
+    #[allow(dead_code)]
     MergePanes,
     FocusPane(pane_grid::Pane),
     PaneResized(pane_grid::ResizeEvent),
@@ -261,6 +262,7 @@ pub(crate) enum Message {
     RefreshMonitor,
     ToggleMonitorCollection,
     SelectMonitorTab(monitor::Tab),
+    SelectMonitorCpuRange(monitor::CpuRange),
     SortMonitorProcesses(monitor::ProcessSort),
     MonitorSample {
         id: u64,
@@ -1012,8 +1014,7 @@ impl Terminals {
                 None => Navigation::Stay,
             },
             Message::ToggleDrawer(drawer) => {
-                self.toggle_drawer(drawer, active);
-                Navigation::Stay
+                return (Navigation::Stay, self.toggle_drawer(drawer, active));
             }
             Message::ResizeWorkspace(width) => {
                 self.workspace_width = width;
@@ -1021,6 +1022,10 @@ impl Terminals {
             }
             Message::SelectMonitorTab(tab) => {
                 self.monitor.select(tab);
+                Navigation::Stay
+            }
+            Message::SelectMonitorCpuRange(range) => {
+                self.monitor.cpu_range = range;
                 Navigation::Stay
             }
             Message::SortMonitorProcesses(sort) => {
@@ -1266,7 +1271,7 @@ impl Terminals {
             match SshSession::open(
                 self.next_id,
                 &request.endpoint,
-                &request.hops,
+                &request.route,
                 credential,
                 &request.options,
             ) {
@@ -1364,7 +1369,7 @@ impl Terminals {
         match SshSession::open(
             self.next_id,
             &request.endpoint,
-            &request.hops,
+            &request.route,
             credential,
             &request.options,
         ) {
@@ -1579,14 +1584,14 @@ impl Terminals {
         &self,
         host: i64,
         endpoint: &crate::system::ssh::Endpoint,
-        hops: &[crate::system::ssh::Endpoint],
+        route: &crate::system::ssh::Route,
     ) -> Option<Target> {
         self.sessions.iter().rev().find_map(|session| {
             let (request, ssh) = session.ssh.as_ref()?;
             if ssh.pending
                 || request.saved_host() != host
                 || &request.endpoint != endpoint
-                || request.hops != hops
+                || &request.route != route
             {
                 return None;
             }
@@ -1599,15 +1604,16 @@ impl Terminals {
         })
     }
 
-    fn toggle_drawer(&mut self, drawer: Drawer, active: Option<u64>) {
+    fn toggle_drawer(&mut self, drawer: Drawer, active: Option<u64>) -> Task<Message> {
         let open = !self.monitor_visibility.value() || self.drawer != drawer;
         self.drawer = drawer;
         self.monitor_frame = Instant::now();
         self.monitor_visibility.go_mut(open, self.monitor_frame);
         if self.monitor_open() {
-            self.monitor.sync(self.monitor_target(active));
+            self.refresh_monitor(active)
         } else {
-            self.monitor.set_collecting(false);
+            self.monitor.discard_pending();
+            Task::none()
         }
     }
 
@@ -1988,26 +1994,12 @@ impl Terminals {
     }
 
     fn split_controls(&self) -> Element<'static, Message> {
-        row![
-            terminal_icon_button(
-                Icon::Terminal,
-                "单屏",
-                Message::MergePanes,
-                self.panes.len() <= 1
-            ),
-            terminal_icon_button(
-                Icon::Split,
-                "向右拆分",
-                Message::Split(SplitDirection::Right),
-                false
-            ),
-            terminal_icon_button(
-                Icon::SplitDown,
-                "向下拆分",
-                Message::Split(SplitDirection::Down),
-                false
-            ),
-        ]
+        row![terminal_icon_button(
+            Icon::Split,
+            "拆分",
+            Message::Split(SplitDirection::Right),
+            false
+        )]
         .spacing(2)
         .align_y(iced::Center)
         .into()
@@ -2192,18 +2184,22 @@ fn latest(terminal: &mut Terminal) {
 #[test]
 fn shortcut_drawers_are_exclusive_and_stop_monitor_when_switched() {
     let mut terminals = Terminals::new();
-    terminals.toggle_drawer(Drawer::Monitor, Some(1));
+    let _ = terminals.toggle_drawer(Drawer::Monitor, Some(1));
     assert_eq!(terminals.open_drawer(), Some(Drawer::Monitor));
-    terminals.monitor.set_collecting(true);
+    assert!(terminals.monitor.collecting());
     for drawer in [Drawer::Notes, Drawer::Commands, Drawer::Files, Drawer::Ai] {
-        terminals.toggle_drawer(drawer, Some(1));
+        let _ = terminals.toggle_drawer(drawer, Some(1));
         assert_eq!(terminals.open_drawer(), Some(drawer));
-        assert!(!terminals.monitor.collecting());
+        assert!(!terminals.monitor_open());
     }
-    terminals.toggle_drawer(Drawer::Ai, Some(1));
+    let _ = terminals.toggle_drawer(Drawer::Ai, Some(1));
     assert_eq!(terminals.open_drawer(), None);
-    terminals.toggle_drawer(Drawer::Monitor, Some(1));
+    let _ = terminals.toggle_drawer(Drawer::Monitor, Some(1));
     assert_eq!(terminals.open_drawer(), Some(Drawer::Monitor));
+    assert!(terminals.monitor.collecting());
+    terminals.monitor.set_collecting(false);
+    let _ = terminals.toggle_drawer(Drawer::Monitor, Some(1));
+    let _ = terminals.toggle_drawer(Drawer::Monitor, Some(1));
     assert!(!terminals.monitor.collecting());
 }
 

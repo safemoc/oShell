@@ -39,6 +39,14 @@ pub(crate) struct Host {
     pub(crate) library_credential_id: Option<i64>,
 }
 
+impl Host {
+    pub(crate) fn has_route(&self) -> bool {
+        !self.jump_ids.is_empty()
+            || !self.options.inline_hops.is_empty()
+            || self.options.proxy.is_some()
+    }
+}
+
 pub(crate) struct StatusProbe {
     pub(crate) id: i64,
     pub(crate) attempt: i64,
@@ -590,13 +598,20 @@ impl Store {
             Some(ref record) => Some(record.insert(&tx)?),
             None => draft.library_credential_id,
         };
-        let (old_credential, old_library_id, same_endpoint) = match draft.id {
+        let (old_credential, old_library_id, same_endpoint, old_options) = match draft.id {
             Some(id) => tx.query_row(
-                "SELECT credential_id, library_credential_id, address=?2 AND port=?3 AND username=?4 AND auth=?5 AND key_path=?6 FROM hosts WHERE id=?1",
+                "SELECT credential_id, library_credential_id, address=?2 AND port=?3 AND username=?4 AND auth=?5 AND key_path=?6, options FROM hosts WHERE id=?1",
                 params![id, endpoint.address, endpoint.port, endpoint.user, endpoint.auth as i64, endpoint.key_path],
-                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<i64>>(1)?, row.get::<_, bool>(2)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, bool>(2)?,
+                        serde_json::from_str::<HostOptions>(&row.get::<_, String>(3)?).unwrap_or_default(),
+                    ))
+                },
             )?,
-            None => (None, None, false),
+            None => (None, None, false, HostOptions::default()),
         };
         let shared_secret: Option<String> = match library_id {
             Some(id) => tx.query_row(
@@ -684,7 +699,11 @@ impl Store {
                 params![status, id],
             )?;
         }
-        if !same_endpoint || old_jumps != draft.jump_ids {
+        if !same_endpoint
+            || old_jumps != draft.jump_ids
+            || old_options.inline_hops != draft.options.inline_hops
+            || old_options.proxy != draft.options.proxy
+        {
             tx.execute("UPDATE hosts SET status=0, last_used_order=NULL, attempt=attempt+1 WHERE id IN (SELECT host_id FROM host_jumps WHERE jump_id=?1)", [id])?;
         }
         for tag in draft.tags {
@@ -740,7 +759,10 @@ impl Store {
 
     pub(crate) fn start_status_refresh(&self) -> Result<Vec<StatusProbe>> {
         self.0
-            .prepare("UPDATE hosts SET attempt=attempt+1 WHERE NOT EXISTS (SELECT 1 FROM host_jumps WHERE host_id=hosts.id) RETURNING id, attempt, address, port")?
+            .prepare("UPDATE hosts SET attempt=attempt+1 WHERE NOT EXISTS (SELECT 1 FROM host_jumps WHERE host_id=hosts.id)
+                AND CASE WHEN json_valid(options) THEN coalesce(json_array_length(options, '$.inline_hops'), 0) = 0
+                  AND coalesce(json_type(options, '$.proxy'), 'null') = 'null' ELSE 1 END
+                RETURNING id, attempt, address, port")?
             .query_map([], |row| {
                 Ok(StatusProbe {
                     id: row.get(0)?,
@@ -1137,6 +1159,88 @@ mod tests {
         assert!(!store.delete_group(group.id.unwrap())?);
         assert_eq!(store.delete_hosts(&[beta]).unwrap(), 1);
         assert!(store.delete_group(group.id.unwrap())?);
+        Ok(())
+    }
+
+    #[test]
+    fn inline_and_proxy_routes_survive_storage_and_skip_direct_probes() -> rusqlite::Result<()> {
+        use super::{Auth, Endpoint, HostOptions, HostUpdate};
+        use crate::system::ssh::{Hop, InlineHop, Proxy, ProxyKind};
+
+        let mut store = Store::in_memory()?;
+        let target = Endpoint {
+            address: "target.example".into(),
+            port: 22,
+            user: "test".into(),
+            auth: Auth::Agent,
+            key_path: String::new(),
+        };
+        let credentials = Some("local-route-reference".to_owned());
+        let routes = [
+            (
+                "inline",
+                HostOptions {
+                    inline_hops: vec![InlineHop {
+                        position: 0,
+                        hop: Hop {
+                            endpoint: Endpoint {
+                                address: "jump.example".into(),
+                                auth: Auth::Password,
+                                ..target.clone()
+                            },
+                            secret_id: credentials.clone(),
+                            inline: true,
+                        },
+                    }],
+                    ..HostOptions::default()
+                },
+            ),
+            (
+                "proxy",
+                HostOptions {
+                    proxy: Some(Proxy {
+                        kind: ProxyKind::Socks5,
+                        address: "proxy.example".into(),
+                        port: 1080,
+                        user: "test".into(),
+                        secret_id: credentials,
+                    }),
+                    ..HostOptions::default()
+                },
+            ),
+        ];
+        for (name, options) in routes {
+            store.save(
+                HostUpdate {
+                    id: None,
+                    name,
+                    group_id: None,
+                    notes: "",
+                    jump_ids: &[],
+                    tags: &[],
+                    clear_password: false,
+                    library_credential_id: None,
+                    new_library_credential: None,
+                    options: options.clone(),
+                },
+                &target,
+                None,
+                None,
+            )?;
+            let saved = store
+                .read()?
+                .hosts
+                .into_iter()
+                .find(|host| host.name == name)
+                .unwrap();
+            assert_eq!(saved.options, options);
+            assert!(
+                !serde_json::to_string(&options.portable())
+                    .unwrap()
+                    .contains("local-route-reference")
+            );
+        }
+        assert!(store.start_status_refresh()?.is_empty());
         Ok(())
     }
 

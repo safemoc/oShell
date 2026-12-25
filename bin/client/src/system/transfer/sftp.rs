@@ -32,7 +32,7 @@ pub(crate) struct Target {
     pub socket: PathBuf,
     pub endpoint: Endpoint,
     shared: Option<std::sync::Arc<tokio::sync::Mutex<Client>>>,
-    hops: Vec<Endpoint>,
+    route: crate::system::ssh::Route,
 }
 impl std::fmt::Debug for Target {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -45,15 +45,19 @@ impl Target {
             socket,
             endpoint,
             shared: None,
-            hops: Vec::new(),
+            route: Default::default(),
         }
     }
     pub(crate) fn independent(&self) -> bool {
         self.shared.is_some()
     }
 
-    pub(crate) fn matches_route(&self, endpoint: &Endpoint, hops: &[Endpoint]) -> bool {
-        &self.endpoint == endpoint && self.hops == hops
+    pub(crate) fn matches_route(
+        &self,
+        endpoint: &Endpoint,
+        route: &crate::system::ssh::Route,
+    ) -> bool {
+        &self.endpoint == endpoint && &self.route == route
     }
 
     async fn open(self) -> io::Result<ClientLease> {
@@ -92,7 +96,7 @@ impl std::ops::DerefMut for ClientLease {
 
 pub(crate) async fn open_independent<F>(
     endpoint: Endpoint,
-    hops: Vec<Endpoint>,
+    route: crate::system::ssh::Route,
     credential: crate::system::credentials::Source,
     mut on_prompt: F,
 ) -> io::Result<Target>
@@ -101,7 +105,7 @@ where
 {
     use futures_util::future::{Either, select};
     let (process, ssh) =
-        crate::system::ssh::SshSession::sftp_command(&endpoint, &hops, credential)?;
+        crate::system::ssh::SshSession::sftp_command(&endpoint, &route, credential)?;
     let mut client = Client::spawn(process)?;
     let initialized = {
         let hello = Box::pin(client.initialize(Duration::from_secs(125)));
@@ -124,7 +128,7 @@ where
         socket: PathBuf::new(),
         endpoint,
         shared: Some(std::sync::Arc::new(tokio::sync::Mutex::new(client))),
-        hops,
+        route,
     })
 }
 
@@ -981,7 +985,7 @@ mod tests {
                         key_path: String::new(),
                     },
                     shared: Some(std::sync::Arc::new(tokio::sync::Mutex::new(client))),
-                    hops: Vec::new(),
+                    route: Default::default(),
                 };
                 assert!(
                     list(target.clone(), parent.clone())
@@ -1148,7 +1152,7 @@ mod tests {
                     key_path: String::new(),
                 },
                 shared: Some(std::sync::Arc::new(tokio::sync::Mutex::new(client))),
-                hops: Vec::new(),
+                route: Default::default(),
             };
             assert_eq!(
                 upload_opened(
@@ -1187,7 +1191,7 @@ mod tests {
         let user = std::env::var("OSHELL_TEST_SSH_USER").unwrap_or_else(|_| "oshell-test".into());
         let target = Target {
             shared: None,
-            hops: Vec::new(),
+            route: Default::default(),
             socket,
             endpoint: Endpoint {
                 address: "127.0.0.1".into(),

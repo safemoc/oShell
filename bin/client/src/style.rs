@@ -548,7 +548,6 @@ pub(crate) enum Icon {
     Folder,
     FolderMove,
     Split,
-    SplitDown,
     Activity,
     Pencil,
     Clipboard,
@@ -608,7 +607,6 @@ pub(crate) fn icon<'a, M: 'a>(kind: Icon, color: impl Into<UiColor>, size: u32) 
         }
         Icon::FolderMove => "M3 8V6h6l2 2h10v12H3v-3m0-4h11m-3-3 3 3-3 3",
         Icon::Split => "M4 4h16v16H4zM12 4v16",
-        Icon::SplitDown => "M4 4h16v16H4zM4 12h16",
         Icon::Activity => "M2 12h5l3-8 4 16 3-8h5",
         Icon::Pencil => "m4 16-1 5 5-1L21 7l-4-4L4 16zm10-10 4 4M4 16l4 4",
         Icon::Clipboard => "M8 5H5v16h14V5h-3m-8-2h8v5H8zM8 12h8m-8 4h6",

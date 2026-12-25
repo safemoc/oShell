@@ -109,7 +109,7 @@ impl Files {
     pub(crate) fn connect_independent(
         &mut self,
         endpoint: Endpoint,
-        hops: Vec<Endpoint>,
+        route: crate::system::ssh::Route,
         credential: crate::system::credentials::Source,
         title: String,
     ) -> Task<Message> {
@@ -118,7 +118,7 @@ impl Files {
         let nonce = self.independent_nonce;
         let (task, handle) = Task::run(
             iced::stream::channel(8, async move |mut updates| {
-                let result = sftp::open_independent(endpoint, hops, credential, |prompt| {
+                let result = sftp::open_independent(endpoint, route, credential, |prompt| {
                     updates
                         .try_send(Message::IndependentPrompt(nonce, prompt))
                         .is_ok()
@@ -217,10 +217,13 @@ impl Files {
         self.sftp.target = Some(target);
         self.sftp.load(".".into(), Move::Refresh)
     }
-    pub(crate) fn validate_independent_route(&mut self, route: Option<(&Endpoint, Vec<Endpoint>)>) {
+    pub(crate) fn validate_independent_route(
+        &mut self,
+        route: Option<(&Endpoint, crate::system::ssh::Route)>,
+    ) {
         if self.sftp.target.as_ref().is_some_and(|t| {
             t.independent()
-                && !route.is_some_and(|(endpoint, hops)| t.matches_route(endpoint, &hops))
+                && !route.is_some_and(|(endpoint, route)| t.matches_route(endpoint, &route))
         }) {
             self.remote_error("主机地址或跳板路线已更改，请重新连接 SFTP。");
         }

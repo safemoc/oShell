@@ -4,10 +4,12 @@ use std::{
 };
 
 use iced::{
-    Border, Element, Event, Fill, Point, Rectangle, Renderer, Size, Task, Theme, mouse,
+    Border, Element, Event, Fill, Point, Rectangle, Renderer, Size, Task, Theme,
+    advanced::text::{self, Paragraph},
+    mouse,
     widget::{
-        Space, button, canvas, column, container, progress_bar, row, scrollable, text::Wrapping,
-        tooltip,
+        Space, button, canvas, column, container, progress_bar, responsive, row, scrollable,
+        text::Wrapping, tooltip,
     },
     window,
 };
@@ -16,17 +18,19 @@ use super::Message;
 use crate::{
     style::{
         ACCENT, ACCENT_SURFACE, BORDER, FIELD, GOLD, Icon, LARGE_PANEL, MUTED, RED, SUCCESS,
-        TERMINAL_MONITOR_PANEL, UiColor, caption, heading, icon, panel, quiet, raw_heading,
-        raw_text, selected, status_dot::Light, surface, ui_text,
+        TERMINAL_MONITOR_PANEL, UiColor, caption, heading, icon, panel, quiet, raw_caption,
+        raw_heading, raw_text, selected, status_dot::Light, surface, ui_text,
     },
     system::terminal::metrics::{Cpu, Sample, Target, collect},
 };
 
 pub(super) const PANEL_WIDTH: f32 = 344.0;
 pub(super) const SAMPLE_INTERVAL: Duration = Duration::from_secs(3);
-const HISTORY_POINTS: usize = (5 * 60 / SAMPLE_INTERVAL.as_secs()) as usize;
+const NETWORK_HISTORY_POINTS: usize = (5 * 60 / SAMPLE_INTERVAL.as_secs()) as usize;
 const CHART_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const CHART_ENTRANCE: Duration = Duration::from_millis(560);
+const OVERVIEW_PROCESS_ROWS: usize = 6;
+const PROCESS_PAGE_LIMIT: usize = 100;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Tab {
@@ -43,8 +47,32 @@ pub(crate) enum ProcessSort {
     Memory,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum CpuRange {
+    One = 1,
+    #[default]
+    Five = 5,
+    Fifteen = 15,
+}
+
+impl CpuRange {
+    const ALL: [Self; 3] = [Self::One, Self::Five, Self::Fifteen];
+
+    fn duration(self) -> Duration {
+        Duration::from_secs(self as u64 * 60)
+    }
+
+    fn labels(self) -> (&'static str, &'static str) {
+        match self {
+            Self::One => ("1 分钟", "最近 1 分钟 · 0–100%"),
+            Self::Five => ("5 分钟", "最近 5 分钟 · 0–100%"),
+            Self::Fifteen => ("15 分钟", "最近 15 分钟 · 0–100%"),
+        }
+    }
+}
+
 struct Reading {
+    at: Instant,
     cpu: Option<f32>,
     speed: Option<(f64, f64)>,
 }
@@ -54,7 +82,7 @@ pub(super) struct Monitor {
     request: u64,
     active: Option<u64>,
     waiting: bool,
-    collecting: bool,
+    paused: bool,
     discard_inflight: bool,
     snapshot: Option<(Sample, Instant)>,
     cpu: Option<f32>,
@@ -63,6 +91,7 @@ pub(super) struct Monitor {
     interface_speed: HashMap<String, (f64, f64)>,
     process_cpu: HashMap<u32, f32>,
     pub(super) sort: ProcessSort,
+    pub(super) cpu_range: CpuRange,
     error: Option<String>,
     tab: Tab,
     history: VecDeque<Reading>,
@@ -91,11 +120,11 @@ impl Monitor {
     }
 
     pub(super) fn collecting(&self) -> bool {
-        self.collecting
+        !self.paused
     }
 
     pub(super) fn set_collecting(&mut self, enable: bool) {
-        self.collecting = enable;
+        self.paused = !enable;
         if !enable {
             self.discard_pending();
         }
@@ -117,7 +146,7 @@ impl Monitor {
         target: Result<Option<Target>, &'static str>,
     ) -> Task<Message> {
         self.sync(Some(id));
-        if !self.collecting {
+        if !self.collecting() {
             return Task::none();
         }
         let target = match target {
@@ -161,15 +190,15 @@ impl Monitor {
         if std::mem::take(&mut self.discard_inflight) || self.active != Some(id) {
             // If the user re-enabled collection while the old backend request
             // was finishing, trigger a fresh request now (never overlap).
-            return self.collecting;
+            return self.collecting();
         }
-        if !self.collecting {
+        if !self.collecting() {
             return false;
         }
+        let at = Instant::now();
         let ok = result.is_ok();
         match result {
             Ok(now) => {
-                let at = Instant::now();
                 let old = self.snapshot.as_ref();
                 self.cpu = match (now.cpu, old.and_then(|(s, _)| s.cpu)) {
                     (Some(Cpu::Percent(p)), _) => Some(p),
@@ -215,13 +244,19 @@ impl Monitor {
                 self.error = Some(error);
             }
         }
-        if self.history.len() == HISTORY_POINTS {
-            self.history.pop_front();
-        }
         self.history.push_back(Reading {
+            at,
             cpu: ok.then_some(self.cpu).flatten(),
             speed: ok.then_some(self.speed).flatten(),
         });
+        while self.history.len() > NETWORK_HISTORY_POINTS
+            && self
+                .history
+                .front()
+                .is_some_and(|reading| at.duration_since(reading.at) > CpuRange::Fifteen.duration())
+        {
+            self.history.pop_front();
+        }
         false
     }
 
@@ -235,14 +270,8 @@ impl Monitor {
         let cpu = current.then_some(self.cpu).flatten();
         let speed = current.then_some(self.speed).flatten();
         let error = if current { self.error.as_deref() } else { None };
-        let history = self
-            .history
-            .iter()
-            .copied()
-            .filter(|_| current)
-            .collect::<Vec<_>>();
-        let light = status_light(self.collecting, error.is_some(), data.is_some());
-        let state = monitor_state(self.collecting, error.is_some(), data.is_some());
+        let collecting = self.collecting();
+        let light = status_light(collecting, error.is_some());
         let header = row![
             row![
                 icon(Icon::Activity, ACCENT, 15),
@@ -264,14 +293,11 @@ impl Monitor {
                         raw_heading(label.to_owned())
                             .size(17)
                             .wrapping(Wrapping::WordOrGlyph),
-                        caption(
-                            data.and_then(|s| s.system.clone())
-                                .unwrap_or_else(|| "未知系统".into())
-                        ),
+                        system_caption(data.and_then(|s| s.system.clone())),
                     ]
                     .spacing(2)
                     .width(Fill),
-                    collection_button(self.collecting, light, state),
+                    collection_button(light),
                 ]
                 .align_y(iced::Center)
                 .spacing(10),
@@ -299,7 +325,7 @@ impl Monitor {
                         )
                     ),
                 ]
-                .spacing(6),
+                .spacing(4),
             ]
             .spacing(10),
         );
@@ -321,16 +347,27 @@ impl Monitor {
                     .wrapping(Wrapping::WordOrGlyph),
             ]));
         }
-        let (rx, tx) = split_speed(&history);
+        let (rx, tx) = self
+            .history
+            .iter()
+            .skip(self.history.len().saturating_sub(NETWORK_HISTORY_POINTS))
+            .filter(|_| current)
+            .map(|point| (point.speed.map(|(r, _)| r), point.speed.map(|(_, t)| t)))
+            .unzip();
         let (download, upload) = speed.map_or((None, None), |(r, t)| (Some(r), Some(t)));
         match self.tab {
             Tab::Overview => {
-                let cpu_history = history
-                    .iter()
-                    .map(|point| point.cpu.map(f64::from))
-                    .collect();
+                let cpu_history = if current {
+                    cpu_series(&self.history, self.cpu_range)
+                } else {
+                    Vec::new()
+                };
                 let cpu_parts = self.cpu_parts.filter(|_| current);
                 let load = data.and_then(|s| s.load);
+                let ranges = row(CpuRange::ALL.into_iter().enumerate().map(|(i, range)| {
+                    load_button(range, self.cpu_range, load.map(|values| values[i]))
+                }))
+                .spacing(6);
                 content = content
                     .push(card(
                         column![
@@ -340,15 +377,10 @@ impl Monitor {
                                 cpu.map_or(ACCENT, utilization_color)
                             ),
                             chart(cpu_history, Vec::new(), 100.0, 82, ACCENT),
-                            caption("最近 5 分钟 · 0–100%"),
+                            caption(self.cpu_range.labels().1),
                             breakdown_bar(cpu_parts),
                             breakdown_legend(cpu_parts),
-                            row![
-                                load_tile("1 分钟", load.map(|l| l[0])),
-                                load_tile("5 分钟", load.map(|l| l[1])),
-                                load_tile("15 分钟", load.map(|l| l[2])),
-                            ]
-                            .spacing(6),
+                            ranges,
                         ]
                         .spacing(8),
                     ))
@@ -360,10 +392,10 @@ impl Monitor {
                         ]
                         .spacing(8),
                     )
-                    .push(storage_card(data))
-                    .push(self.process_list(data, 6, "活跃进程"));
+                    .push(storage_card(data, collecting && error.is_none()))
+                    .push(self.process_list(data));
             }
-            Tab::Processes => content = content.push(self.process_list(data, 100, "进程")),
+            Tab::Processes => content = content.push(self.process_list(data)),
             Tab::Network => {
                 let rx_peak = peak(&rx);
                 let tx_peak = peak(&tx);
@@ -383,7 +415,7 @@ impl Monitor {
                                 network_metric("↑ 发送", upload, tx_peak, SUCCESS),
                             ]
                             .spacing(8),
-                            chart(rx, tx, scale, 96, ACCENT),
+                            chart(network_series(rx), network_series(tx), scale, 96, ACCENT),
                             caption("最近 5 分钟 · 不含回环接口"),
                         ]
                         .spacing(9),
@@ -436,12 +468,9 @@ impl Monitor {
         .into()
     }
 
-    fn process_list(
-        &self,
-        data: Option<&Sample>,
-        limit: usize,
-        title: &'static str,
-    ) -> Element<'static, Message> {
+    fn process_list(&self, data: Option<&Sample>) -> Element<'static, Message> {
+        let overview = self.tab == Tab::Overview;
+        let title = if overview { "活跃进程" } else { "进程" };
         let mut block = column![
             row![
                 heading(title).width(Fill),
@@ -482,37 +511,68 @@ impl Monitor {
         if self.process_cpu.is_empty() && self.sort == ProcessSort::Cpu {
             block = block.push(caption("等待两次采样计算 CPU"));
         }
-        for (index, process) in processes.iter().take(limit).enumerate() {
+        let row_count = if overview {
+            processes.len()
+        } else {
+            processes.len().min(PROCESS_PAGE_LIMIT)
+        };
+        let row_height = (25.0 * crate::config::typography().line_height + 8.0).ceil();
+        let mut rows = column![].spacing(if overview { 0 } else { 7 });
+        for (index, process) in processes.iter().take(row_count).enumerate() {
             let pct = self.process_cpu.get(&process.pid).copied();
             let color = pct.map_or(MUTED, utilization_color);
-            block = block.push(
-                row![
-                    container(
-                        ui_text(format!("{:02}", index + 1))
-                            .size(11)
-                            .style(MUTED.text_style())
-                    )
-                    .width(22),
-                    column![
-                        raw_heading(process.name.clone()).wrapping(Wrapping::WordOrGlyph),
-                        caption(format!("PID {}", process.pid))
-                    ]
-                    .width(Fill)
-                    .spacing(2),
-                    column![
-                        ui_text(percent_label(pct))
-                            .size(12)
-                            .style(color.text_style()),
-                        caption(size(process.memory as f64))
-                    ]
-                    .align_x(iced::Right)
-                    .spacing(2),
+            let name = if overview {
+                raw_heading(process.name.clone())
+                    .size(14)
+                    .wrapping(Wrapping::None)
+            } else {
+                raw_heading(process.name.clone()).wrapping(Wrapping::WordOrGlyph)
+            };
+            let item = row![
+                container(
+                    ui_text(format!("{:02}", index + 1))
+                        .size(11)
+                        .style(MUTED.text_style())
+                )
+                .width(30),
+                container(
+                    column![name, caption(format!("PID {}", process.pid)).size(11)].spacing(2)
+                )
+                .width(Fill)
+                .clip(overview),
+                column![
+                    ui_text(percent_label(pct))
+                        .size(12)
+                        .style(color.text_style()),
+                    caption(size(process.memory as f64)).size(11)
                 ]
-                .align_y(iced::Center)
-                .spacing(6),
-            );
+                .align_x(iced::Right)
+                .spacing(2),
+            ]
+            .align_y(iced::Center)
+            .spacing(6);
+            rows = rows.push(if overview {
+                item.height(row_height)
+            } else {
+                item
+            });
         }
-        if processes.len() > limit || sample.processes_limited {
+        block = if overview {
+            block.push(
+                scrollable(rows)
+                    .width(Fill)
+                    .height(row_count.min(OVERVIEW_PROCESS_ROWS) as f32 * row_height)
+                    .direction(scrollable::Direction::Vertical(
+                        scrollable::Scrollbar::new()
+                            .width(4)
+                            .scroller_width(4)
+                            .spacing(5),
+                    )),
+            )
+        } else {
+            block.push(rows)
+        };
+        if processes.len() > row_count || sample.processes_limited {
             let suffix = if sample.processes_limited {
                 "＋（采样已达上限）"
             } else {
@@ -520,7 +580,7 @@ impl Monitor {
             };
             block = block.push(caption(format!(
                 "显示 {}/{}{suffix}",
-                processes.len().min(limit),
+                row_count,
                 processes.len()
             )));
         }
@@ -581,7 +641,7 @@ fn rate_between(now: (u64, u64), old: (u64, u64), secs: f64) -> Option<(f64, f64
     ))
 }
 
-fn status_light(collecting: bool, error: bool, _data: bool) -> Light {
+fn status_light(collecting: bool, error: bool) -> Light {
     if !collecting {
         Light::Neutral
     } else if error {
@@ -591,16 +651,52 @@ fn status_light(collecting: bool, error: bool, _data: bool) -> Light {
     }
 }
 
-fn monitor_state(collecting: bool, error: bool, data: bool) -> &'static str {
-    if !collecting {
-        "已暂停"
-    } else if error {
-        "采样异常"
-    } else if data {
-        "实时采集中"
-    } else {
-        "等待数据"
-    }
+fn system_caption(system: Option<String>) -> Element<'static, Message> {
+    let Some(system) = system else {
+        return caption("未知系统").into();
+    };
+
+    responsive(move |size| {
+        let typography = crate::config::typography();
+        let line = |value| {
+            raw_caption(value)
+                .size(typography.size)
+                .wrapping(Wrapping::None)
+        };
+        let fits = |value: &str| {
+            let paragraph = <Renderer as text::Renderer>::Paragraph::with_text(text::Text {
+                content: value,
+                bounds: Size::INFINITE,
+                size: iced::Pixels(typography.size),
+                line_height: crate::style::line_height(),
+                font: typography.font(),
+                align_x: text::Alignment::Left,
+                align_y: iced::alignment::Vertical::Top,
+                shaping: text::Shaping::Advanced,
+                wrapping: Wrapping::None,
+            });
+            paragraph.min_width() <= size.width
+        };
+        if fits(&system) {
+            return line(system.clone()).into();
+        }
+
+        let boundaries: Vec<_> = system.char_indices().map(|(index, _)| index).collect();
+        let shorten = |end| format!("{}…", system[..end].trim_end());
+        let fitting = boundaries.partition_point(|&end| fits(&shorten(end)));
+        let shortened = shorten(boundaries[fitting.saturating_sub(1)]);
+        tooltip(
+            line(shortened),
+            container(raw_caption(system.clone()).wrapping(Wrapping::WordOrGlyph)).max_width(320),
+            tooltip::Position::Bottom,
+        )
+        .gap(4)
+        .padding(8)
+        .style(|theme| surface(theme, FIELD, 8))
+        .into()
+    })
+    .height(iced::Shrink)
+    .into()
 }
 
 fn utilization_color(percent: f32) -> UiColor {
@@ -697,30 +793,54 @@ fn missing_detail(data: Option<&Sample>) -> &'static str {
 }
 
 fn stat_tile(label: &'static str, value: String) -> Element<'static, Message> {
-    container(column![caption(label).size(11), heading(value).size(13)].spacing(2))
-        .width(Fill)
-        .padding([7, 9])
-        .style(|theme| surface(theme, FIELD, 8))
-        .into()
-}
-
-fn load_tile(label: &'static str, value: Option<f32>) -> Element<'static, Message> {
-    detail_tile(
-        label,
-        value.map_or_else(|| "—".into(), |v| format!("{v:.2}")),
-    )
-}
-
-fn detail_tile(label: &'static str, value: String) -> Element<'static, Message> {
     container(
         column![
-            caption(label).size(11),
-            ui_text(value).size(12).style(MUTED.text_style()),
+            caption(label).size(11).wrapping(Wrapping::None),
+            heading(value).size(12).wrapping(Wrapping::None),
+        ]
+        .spacing(2),
+    )
+    .width(Fill)
+    .clip(true)
+    .padding([7, 6])
+    .style(|theme| surface(theme, FIELD, 8))
+    .into()
+}
+
+fn load_button(range: CpuRange, active: CpuRange, value: Option<f32>) -> Element<'static, Message> {
+    button(
+        column![
+            caption(range.labels().0).size(11),
+            ui_text(value.map_or_else(|| "—".into(), |v| format!("{v:.2}"))).size(12),
         ]
         .spacing(2),
     )
     .width(Fill)
     .padding([6, 8])
+    .style(move |theme, status| {
+        if range == active {
+            selected(theme, status)
+        } else {
+            quiet(theme, status)
+        }
+    })
+    .on_press(Message::SelectMonitorCpuRange(range))
+    .into()
+}
+
+fn detail_tile(label: &'static str, value: String, color: UiColor) -> Element<'static, Message> {
+    container(
+        column![
+            ui_text(label).size(11).style(color.text_style()),
+            ui_text(value)
+                .size(10)
+                .wrapping(Wrapping::None)
+                .style(MUTED.text_style()),
+        ]
+        .spacing(2),
+    )
+    .width(Fill)
+    .padding([6, 4])
     .style(|theme| surface(theme, FIELD, 8))
     .into()
 }
@@ -746,14 +866,28 @@ fn usage_bar(percent: Option<f32>) -> Element<'static, Message> {
 }
 
 fn breakdown_bar(parts: Option<[f32; 3]>) -> Element<'static, Message> {
-    canvas(Breakdown { parts }).width(Fill).height(8).into()
+    stacked_bar(
+        parts.map(|parts| parts.map(|value| value / 100.0)),
+        [ACCENT, GOLD, RED],
+    )
 }
 
-struct Breakdown {
-    parts: Option<[f32; 3]>,
+fn stacked_bar<const N: usize>(
+    fractions: Option<[f32; N]>,
+    colors: [UiColor; N],
+) -> Element<'static, Message> {
+    canvas(StackedBar { fractions, colors })
+        .width(Fill)
+        .height(8)
+        .into()
 }
 
-impl canvas::Program<Message> for Breakdown {
+struct StackedBar<const N: usize> {
+    fractions: Option<[f32; N]>,
+    colors: [UiColor; N],
+}
+
+impl<const N: usize> canvas::Program<Message> for StackedBar<N> {
     type State = ();
 
     fn draw(
@@ -771,19 +905,34 @@ impl canvas::Program<Message> for Breakdown {
             &canvas::Path::rounded_rectangle(Point::ORIGIN, Size::new(w, h), (h / 2.0).into()),
             BORDER.resolve(theme).scale_alpha(0.55),
         );
-        if let Some([user, sys, io]) = self.parts {
-            let mut consumed: f32 = 0.0;
-            for (value, color) in [(user, ACCENT), (sys, GOLD), (io, RED)] {
-                let advance = (value.max(0.0) / 100.0).min(1.0);
-                let start = w * consumed.min(1.0);
-                let end = w * (consumed + advance).min(1.0);
-                if end > start {
+        if let Some(fractions) = self.fractions {
+            let mut start = 0.0;
+            for (fraction, color) in fractions.into_iter().zip(self.colors) {
+                let end = (start + fraction.max(0.0)).min(1.0);
+                let width = (end - start) * w;
+                if width > 0.0 {
+                    let radius = (h / 2.0).min(width);
+                    let left = if start == 0.0 { radius } else { 0.0 };
+                    let right = if end >= 1.0 - f32::EPSILON {
+                        radius
+                    } else {
+                        0.0
+                    };
                     frame.fill(
-                        &canvas::Path::rectangle(Point::new(start, 0.0), Size::new(end - start, h)),
+                        &canvas::Path::rounded_rectangle(
+                            Point::new(start * w, 0.0),
+                            Size::new(width, h),
+                            iced::border::Radius {
+                                top_left: left,
+                                top_right: right,
+                                bottom_right: right,
+                                bottom_left: left,
+                            },
+                        ),
                         color.resolve(theme),
                     );
                 }
-                consumed += advance;
+                start = end;
             }
         }
         vec![frame.into_geometry()]
@@ -818,7 +967,10 @@ fn legend_item(
 }
 
 fn memory_card(data: Option<&Sample>) -> Element<'static, Message> {
-    let memory = data.and_then(|s| s.memory);
+    let memory_parts = data.and_then(memory_breakdown);
+    let memory = memory_parts
+        .map(|(total, parts)| (parts[0], total))
+        .or_else(|| data.and_then(|s| s.memory));
     let percent = usage_percent(memory);
     let mut block = column![
         metric_header(
@@ -826,23 +978,27 @@ fn memory_card(data: Option<&Sample>) -> Element<'static, Message> {
             percent_label(percent),
             percent.map_or(ACCENT, utilization_color)
         ),
-        usage_bar(percent),
+        memory_parts.map_or_else(
+            || usage_bar(percent),
+            |(total, parts)| {
+                stacked_bar(
+                    Some(parts.map(|bytes| (bytes as f64 / total as f64) as f32)),
+                    MEMORY_PARTS.map(|(_, color)| color),
+                )
+            },
+        ),
         caption(memory.map_or_else(
             || "暂无数据".into(),
             |(used, total)| format!("{} / {}", size(used as f64), size(total as f64))
         )),
     ]
     .spacing(7);
-    if let Some([free, available, buffers, cached]) = data.and_then(|s| s.memory_parts) {
-        block = block.push(
-            row![
-                detail_tile("可用", size(available as f64)),
-                detail_tile("空闲", size(free as f64)),
-                detail_tile("缓冲区", size(buffers as f64)),
-                detail_tile("页面缓存", size(cached as f64)),
-            ]
-            .spacing(5),
-        );
+    if let Some((_, parts)) = memory_parts {
+        let tiles = MEMORY_PARTS
+            .into_iter()
+            .zip(parts)
+            .map(|((label, color), bytes)| detail_tile(label, size(bytes as f64), color));
+        block = block.push(row(tiles).spacing(5));
     }
     if let Some((used, total)) = data.and_then(|s| s.swap) {
         block = block.push(caption("交换空间").size(11));
@@ -869,10 +1025,33 @@ fn memory_card(data: Option<&Sample>) -> Element<'static, Message> {
     card(block)
 }
 
-fn storage_card(data: Option<&Sample>) -> Element<'static, Message> {
+const MEMORY_PARTS: [(&str, UiColor); 4] = [
+    ("已用", ACCENT),
+    ("缓冲区", GOLD),
+    ("页面缓存", SUCCESS),
+    ("空闲", MUTED),
+];
+
+fn memory_breakdown(sample: &Sample) -> Option<(u64, [u64; 4])> {
+    let (_, total) = sample.memory.filter(|(_, total)| *total > 0)?;
+    let [free, _, buffers, cached] = sample.memory_parts?;
+    // MemAvailable includes reclaimable memory and overlaps the cache.
+    let used = total
+        .checked_sub(free)?
+        .checked_sub(buffers)?
+        .checked_sub(cached)?;
+    Some((total, [used, buffers, cached, free]))
+}
+
+fn storage_card(data: Option<&Sample>, loading: bool) -> Element<'static, Message> {
     let mut block = column![].spacing(9);
     let Some(sample) = data else {
-        return card(column![heading("存储空间"), caption("等待可用采样")].spacing(9));
+        let pending = if loading {
+            loading_panel(ACCENT, 52, Some("等待可用采样"))
+        } else {
+            caption("等待可用采样").into()
+        };
+        return card(column![heading("存储空间"), pending].spacing(9));
     };
     block = block.push(
         row![
@@ -994,7 +1173,7 @@ fn rate_card(
             heading(rate_label(value))
                 .size(15)
                 .style(color.text_style()),
-            chart(values, Vec::new(), max, 34, color),
+            chart(network_series(values), Vec::new(), max, 34, color),
         ]
         .spacing(5),
     )
@@ -1016,11 +1195,40 @@ fn network_metric(
     .into()
 }
 
-fn split_speed(history: &[Reading]) -> (Vec<Option<f64>>, Vec<Option<f64>>) {
-    history
-        .iter()
-        .map(|point| (point.speed.map(|(r, _)| r), point.speed.map(|(_, t)| t)))
-        .unzip()
+type Series = Vec<(f32, Option<f64>)>;
+
+fn cpu_series(history: &VecDeque<Reading>, range: CpuRange) -> Series {
+    let Some(latest) = history.back() else {
+        return Vec::new();
+    };
+    let span = range.duration();
+    let mut series = Vec::new();
+    let mut previous = None;
+    for reading in history {
+        let age = latest.at.duration_since(reading.at);
+        if age > span {
+            continue;
+        }
+        let x = 1.0 - age.as_secs_f32() / span.as_secs_f32();
+        if previous.is_some_and(|at| reading.at.duration_since(at) > SAMPLE_INTERVAL * 2) {
+            series.push((x, None));
+        }
+        series.push((x, reading.cpu.map(f64::from)));
+        previous = Some(reading.at);
+    }
+    series
+}
+
+fn network_series(values: Vec<Option<f64>>) -> Series {
+    let offset = NETWORK_HISTORY_POINTS - values.len();
+    values
+        .into_iter()
+        .enumerate()
+        .map(|(i, value)| {
+            let x = (offset + i) as f32 / (NETWORK_HISTORY_POINTS - 1) as f32;
+            (x, value)
+        })
+        .collect()
 }
 
 fn peak(values: &[Option<f64>]) -> Option<f64> {
@@ -1028,14 +1236,19 @@ fn peak(values: &[Option<f64>]) -> Option<f64> {
 }
 
 fn chart(
-    primary: Vec<Option<f64>>,
-    secondary: Vec<Option<f64>>,
+    primary: Series,
+    secondary: Series,
     max: f64,
     height: u32,
     color: UiColor,
 ) -> Element<'static, Message> {
-    if primary.iter().chain(&secondary).all(Option::is_none) {
-        return chart_loading(color, height);
+    if primary
+        .iter()
+        .chain(&secondary)
+        .all(|(_, value)| value.is_none())
+    {
+        let caption = (height >= 56).then_some("等待趋势数据");
+        return loading_panel(color, height, caption);
     }
     canvas(Trend {
         primary,
@@ -1048,12 +1261,16 @@ fn chart(
     .into()
 }
 
-fn chart_loading(color: UiColor, height: u32) -> Element<'static, Message> {
+fn loading_panel(
+    color: UiColor,
+    height: u32,
+    label: Option<&'static str>,
+) -> Element<'static, Message> {
     let dots = canvas(Loading { color }).width(Fill).height(20);
-    let body: Element<'static, Message> = if height >= 56 {
+    let body: Element<'static, Message> = if let Some(label) = label {
         column![
             dots,
-            container(caption("等待趋势数据").size(11))
+            container(caption(label).size(11))
                 .width(Fill)
                 .center_x(Fill)
         ]
@@ -1165,8 +1382,8 @@ fn reveal_points(points: &[Point], limit: f32) -> Vec<Point> {
 }
 
 struct Trend {
-    primary: Vec<Option<f64>>,
-    secondary: Vec<Option<f64>>,
+    primary: Series,
+    secondary: Series,
     max: f64,
     color: UiColor,
 }
@@ -1235,10 +1452,9 @@ impl canvas::Program<Message> for Trend {
         for (values, color) in [(&self.secondary, SUCCESS), (&self.primary, self.color)] {
             let mut current = Vec::new();
             let mut segments: Vec<Vec<Point>> = Vec::new();
-            for (index, value) in values.iter().enumerate() {
+            for &(position, value) in values {
                 if let Some(value) = value {
-                    let x = (w - 6.0) * (HISTORY_POINTS - values.len() + index) as f32
-                        / (HISTORY_POINTS - 1) as f32;
+                    let x = (w - 6.0) * position;
                     let y = h - 3.0 - (h - 6.0) * (value / self.max).clamp(0.0, 1.0) as f32;
                     current.push(Point::new(x + 3.0, y));
                 } else if !current.is_empty() {
@@ -1315,28 +1531,18 @@ fn size(bytes: f64) -> String {
     }
 }
 
-fn collection_button(
-    enabled: bool,
-    light: Light,
-    state: &'static str,
-) -> Element<'static, Message> {
-    tooltip(
-        button(
-            column![light.breathe(8.0), caption(state).size(11)]
-                .spacing(4)
-                .align_x(iced::Center),
-        )
-        .style(quiet)
-        .padding([4, 6])
-        .on_press(Message::ToggleMonitorCollection),
-        container(caption(if enabled {
-            "停止采集"
-        } else {
-            "开启采集 · 每 3 秒"
-        }))
-        .padding(5),
-        tooltip::Position::Bottom,
+fn collection_button(light: Light) -> Element<'static, Message> {
+    button(
+        container(light.breathe(8.0))
+            .width(Fill)
+            .height(Fill)
+            .center(Fill),
     )
+    .style(quiet)
+    .padding(0)
+    .width(28)
+    .height(28)
+    .on_press(Message::ToggleMonitorCollection)
     .into()
 }
 
@@ -1348,7 +1554,6 @@ mod tests {
         let mut model = Monitor {
             active: Some(1),
             request: 5,
-            collecting: true,
             ..Monitor::default()
         };
         model.receive(
@@ -1391,7 +1596,6 @@ mod tests {
         let mut monitor = Monitor {
             active: Some(1),
             request: 7,
-            collecting: true,
             ..Monitor::default()
         };
         monitor.select(Tab::Network);
@@ -1422,7 +1626,7 @@ mod tests {
     }
 
     #[test]
-    fn collection_defaults_off_and_pause_ignores_old_results_without_clearing_data() {
+    fn collection_defaults_on_and_pause_ignores_old_results_without_clearing_data() {
         let mut monitor = Monitor {
             active: Some(1),
             request: 1,
@@ -1434,13 +1638,7 @@ mod tests {
                 ..Sample::default()
             })
         };
-        assert!(!monitor.collecting());
-        let _ = monitor.refresh(1, Ok(Some(Target::Local)));
-        assert!(!monitor.waiting);
-        monitor.receive(1, 1, reading(12.0));
-        assert!(monitor.history.is_empty());
-
-        monitor.set_collecting(true);
+        assert!(monitor.collecting());
         let _ = monitor.refresh(1, Ok(Some(Target::Local)));
         assert!(monitor.waiting);
         let first = monitor.request;
@@ -1468,11 +1666,10 @@ mod tests {
 
     #[test]
     fn status_light_matches_collection_and_sampling_state() {
-        assert_eq!(status_light(false, false, true), Light::Neutral);
-        assert_eq!(status_light(false, true, false), Light::Neutral);
-        assert_eq!(status_light(true, false, false), Light::Online);
-        assert_eq!(status_light(true, true, false), Light::Offline);
-        assert_eq!(status_light(true, false, true), Light::Online);
+        assert_eq!(status_light(false, false), Light::Neutral);
+        assert_eq!(status_light(false, true), Light::Neutral);
+        assert_eq!(status_light(true, false), Light::Online);
+        assert_eq!(status_light(true, true), Light::Offline);
     }
 
     #[test]
@@ -1480,22 +1677,19 @@ mod tests {
         let mut monitor = Monitor {
             active: Some(1),
             request: 1,
-            collecting: true,
             ..Monitor::default()
         };
-        for i in 0..HISTORY_POINTS + 2 {
-            monitor.receive(
-                1,
-                1,
-                Ok(Sample {
-                    cpu: Some(Cpu::Percent(i as f32)),
-                    ..Sample::default()
-                }),
-            );
+        let latest = Instant::now();
+        for i in (1..=320).rev() {
+            monitor.history.push_back(Reading {
+                at: latest - SAMPLE_INTERVAL * i,
+                cpu: Some(i as f32),
+                speed: None,
+            });
         }
-        assert_eq!(monitor.history.len(), HISTORY_POINTS);
-        assert_eq!(monitor.history.front().and_then(|p| p.cpu), Some(2.0));
         monitor.receive(1, 1, Err("unavailable".into()));
+        assert_eq!(monitor.history.len(), 300);
+        assert_eq!(monitor.history.front().and_then(|p| p.cpu), Some(299.0));
         assert!(
             monitor
                 .history
@@ -1508,6 +1702,53 @@ mod tests {
         monitor.sync(Some(2));
         assert!(monitor.history.is_empty());
         assert_eq!(monitor.tab, Tab::Network);
+    }
+
+    #[test]
+    fn cpu_ranges_filter_and_position_samples_by_elapsed_time() {
+        let latest = Instant::now();
+        let history = [901, 900, 301, 300, 61, 60, 3, 0].map(|age| Reading {
+            at: latest - Duration::from_secs(age),
+            cpu: Some(age as f32),
+            speed: None,
+        });
+        let history = VecDeque::from(history);
+        for (range, expected) in [
+            (CpuRange::One, &[60.0, 3.0, 0.0][..]),
+            (CpuRange::Five, &[300.0, 61.0, 60.0, 3.0, 0.0][..]),
+            (
+                CpuRange::Fifteen,
+                &[900.0, 301.0, 300.0, 61.0, 60.0, 3.0, 0.0][..],
+            ),
+        ] {
+            let series = cpu_series(&history, range);
+            assert_eq!(series[0], (0.0, Some(expected[0])));
+            assert_eq!(series[series.len() - 1], (1.0, Some(0.0)));
+            assert_eq!(
+                series
+                    .iter()
+                    .filter_map(|&(_, value)| value)
+                    .collect::<Vec<_>>(),
+                expected,
+            );
+        }
+        let one_minute = cpu_series(&history, CpuRange::One);
+        assert_eq!(one_minute[1], (0.95, None));
+        assert_eq!(one_minute[2], (0.95, Some(3.0)));
+    }
+
+    #[test]
+    fn memory_breakdown_counts_reclaimable_memory_only_once() {
+        let mut sample = Sample {
+            memory: Some((25, 100)),
+            memory_parts: Some([30, 75, 5, 40]),
+            ..Sample::default()
+        };
+        assert_eq!(memory_breakdown(&sample), Some((100, [25, 5, 40, 30])));
+        sample.memory_parts = Some([30, 70, 5, 40]);
+        assert_eq!(memory_breakdown(&sample), Some((100, [25, 5, 40, 30])));
+        sample.memory_parts = Some([60, 70, 5, 40]);
+        assert_eq!(memory_breakdown(&sample), None);
     }
 
     #[test]

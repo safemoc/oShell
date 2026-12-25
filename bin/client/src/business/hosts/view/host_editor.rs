@@ -7,18 +7,24 @@ use iced::{
 };
 
 use super::{
-    super::{Editor, EditorTab, Event, Field, HOST_EDITOR_SCROLL, Library, Message, TEST_INPUT_ID},
+    super::{
+        Editor, EditorTab, Event, Field, HOST_EDITOR_SCROLL, Library, Message, TEST_INPUT_ID,
+        route::{HopDraft, Jump, Mode, RouteField},
+    },
     View, divider,
     test_animation::TestIndicator,
 };
 use crate::{
     config,
     style::{
-        ACCENT, FIELD, Icon, LARGE_PANEL, MUTED, PANEL, RED, SCRIM, TEXT, UiColor, caption, card,
-        heading, icon, input, primary, quiet, raw_text, secondary, section_heading, selected,
-        surface, ui_editor, ui_input, ui_pick_list, ui_text,
+        ACCENT, FIELD, Icon, LARGE_PANEL, MUTED, PANEL, RED, SCRIM, SUCCESS, TEXT, UiColor,
+        caption, card, heading, icon, input, primary, quiet, raw_text, secondary, section_heading,
+        selected, surface, ui_editor, ui_input, ui_pick_list, ui_text,
     },
-    system::{credentials::Secret, ssh::Auth},
+    system::{
+        credentials::Secret,
+        ssh::{Auth, MAX_HOPS, ProxyKind},
+    },
 };
 
 const MAX_WIDTH: f32 = 1000.0;
@@ -179,10 +185,18 @@ impl Library {
         if let Some(test) = &editor.test
             && let Some(prompt) = &test.prompt
         {
+            let address = test
+                .prompt_hop
+                .and_then(|index| draft.route.jumps.get(index))
+                .and_then(|jump| match jump {
+                    Jump::Saved(id) => self.host(*id).map(|host| host.endpoint.address.as_str()),
+                    Jump::Inline(hop) => Some(hop.address.as_str()),
+                })
+                .unwrap_or(&test.endpoint.address);
             stack![
                 dialog,
                 prompt.view(
-                    &test.endpoint.address,
+                    address,
                     TEST_INPUT_ID,
                     |input| Message(Event::EditTestPrompt(input)),
                     Message(Event::ConfirmTestPrompt),
@@ -312,9 +326,9 @@ impl Library {
                 "密码"
             });
             let label = if credential.username.is_empty() {
-                format!("{} · {kind}", credential.name)
+                format!("{} {kind}", credential.name)
             } else {
-                format!("{} · {} · {kind}", credential.name, credential.username)
+                format!("{} {} {kind}", credential.name, credential.username)
             };
             CredentialChoice {
                 id: Some(credential.id),
@@ -736,243 +750,369 @@ fn advanced<'a>(editor: &'a Editor, layout: EditorLayout) -> View<'a> {
     }
 }
 
-const MAX_HOPS: usize = 6;
-
-fn chain_mode<'a>(label: &'static str, active: bool, on_press: Option<Message>) -> View<'a> {
-    let on_press = on_press.or(active.then_some(Message(Event::Noop)));
-    let enabled = on_press.is_some();
-    let content = container(ui_text(label).style(if active { TEXT } else { MUTED }.text_style()))
-        .width(Fill)
-        .center_x(Fill)
-        .padding([6, 0]);
-    button(content)
-        .width(Fill)
-        .padding(0)
-        .style(move |theme: &Theme, status: button::Status| {
-            if active {
-                selected(theme, status)
-            } else if !enabled {
-                button::Style {
-                    text_color: MUTED.resolve(theme),
-                    ..button::Style::default()
-                }
+fn hop_action<'a>(symbol: Icon) -> iced::widget::button::Button<'a, Message> {
+    button(icon(symbol, MUTED, 14))
+        .style(|theme, status| {
+            if status == button::Status::Disabled {
+                button::Style::default()
             } else {
                 quiet(theme, status)
             }
         })
-        .on_press_maybe(on_press)
-        .into()
-}
-
-fn hop_action_style(theme: &Theme, status: button::Status) -> button::Style {
-    if matches!(status, button::Status::Disabled) {
-        button::Style::default()
-    } else {
-        quiet(theme, status)
-    }
-}
-
-fn hop_action<'a>(symbol: Icon) -> iced::widget::button::Button<'a, Message> {
-    button(icon(symbol, MUTED, 14))
-        .style(hop_action_style)
         .padding([4, 6])
 }
 
 fn route<'a>(library: &'a Library, editor: &'a Editor, layout: EditorLayout) -> View<'a> {
-    let draft = &editor.draft;
-    let active = editor.test.is_none() && !editor.saving;
-    let hops = draft.jump_ids.len();
+    let mode = editor.draft.route.mode;
+    let enabled = editor.test.is_none() && !editor.saving;
+    let tabs = row![
+        tab_button(
+            "直连",
+            mode == Mode::Direct,
+            enabled,
+            Event::SelectRoute(Mode::Direct)
+        ),
+        tab_button(
+            "SSH 跳板",
+            mode == Mode::Ssh,
+            enabled,
+            Event::SelectRoute(Mode::Ssh)
+        ),
+        tab_button(
+            "代理",
+            mode == Mode::Proxy,
+            enabled,
+            Event::SelectRoute(Mode::Proxy)
+        ),
+    ]
+    .spacing(if layout.narrow { 20 } else { 28 });
+    let body = match mode {
+        Mode::Direct => route_path(library, editor, false),
+        Mode::Ssh => jump_chain(library, editor, layout, enabled),
+        Mode::Proxy => proxy_fields(editor, layout, enabled),
+    };
+    column![tabs, divider(), body]
+        .spacing(layout.vertical(10, 16))
+        .width(Fill)
+        .into()
+}
 
-    let mut path_parts = vec![crate::i18n::localize("本机")];
-    for id in &draft.jump_ids {
-        path_parts.push(library.host(*id).map_or_else(
-            || crate::i18n::localize("不可用的跳板"),
-            |host| host.endpoint.address.clone(),
-        ));
+fn route_path<'a>(library: &Library, editor: &Editor, via_ssh: bool) -> View<'a> {
+    let mut path = vec![crate::i18n::localize("本机")];
+    if via_ssh {
+        path.extend(editor.draft.route.jumps.iter().map(|jump| match jump {
+            Jump::Saved(id) => library.host(*id).map_or_else(
+                || crate::i18n::localize("不可用的跳板"),
+                |host| host.endpoint.address.clone(),
+            ),
+            Jump::Inline(hop) if !hop.address.trim().is_empty() => hop.address.trim().to_owned(),
+            Jump::Inline(_) => crate::i18n::localize("SSH 跳板"),
+        }));
     }
-    let target = draft.address.trim();
-    path_parts.push(if target.is_empty() {
+    let target = editor.draft.address.trim();
+    path.push(if target.is_empty() {
         crate::i18n::localize("目标主机")
     } else {
         target.to_owned()
     });
-    let path = path_parts.join(" → ");
-
-    let header = row![
-        row![icon(Icon::Link, ACCENT, 16), heading("网络路径")]
-            .spacing(8)
-            .align_y(iced::Center),
-        Space::new().width(Fill),
-        caption(format!("跳板机 · {hops} 跳")),
-    ]
-    .align_y(iced::Center);
-
-    let direct = hops == 0;
-    let mode = container(
+    container(
         row![
-            chain_mode(
-                "直连",
-                direct,
-                (!direct && active).then_some(Message(Event::ClearHops)),
-            ),
-            chain_mode("跳板机链", !direct, None),
-            chain_mode("代理", false, None),
-        ]
-        .spacing(4)
-        .width(Fill),
-    )
-    .padding(4)
-    .width(Fill)
-    .style(|theme| surface(theme, FIELD, 10));
-
-    let summary = container(
-        row![
-            icon(Icon::Split, MUTED, 15),
-            raw_text(path)
+            icon(if via_ssh { Icon::Split } else { Icon::Link }, MUTED, 15),
+            raw_text(path.join(" → "))
                 .width(Fill)
-                .wrapping(text::Wrapping::WordOrGlyph),
+                .wrapping(text::Wrapping::WordOrGlyph)
         ]
-        .spacing(8)
-        .align_y(iced::Center),
+        .align_y(iced::Center)
+        .spacing(8),
     )
     .padding([10, 12])
     .width(Fill)
-    .style(|theme| card(theme, FIELD, 8));
+    .style(|theme| card(theme, FIELD, 8))
+    .into()
+}
 
-    let mut list = column![].spacing(6).width(Fill);
-    if draft.jump_ids.is_empty() {
-        list = list.push(
-            container(caption("当前为直连。添加已保存的主机作为 SSH 跳板。"))
-                .padding([10, 12])
-                .width(Fill)
-                .style(|theme| card(theme, PANEL, 8)),
-        );
-    }
-    for (index, id) in draft.jump_ids.iter().enumerate() {
-        let (address, account) = match library.host(*id) {
-            Some(host) => {
-                let endpoint = &host.endpoint;
-                let account = if endpoint.user.is_empty() {
-                    format!("{}:{}", endpoint.address, endpoint.port)
+fn jump_chain<'a>(
+    library: &'a Library,
+    editor: &'a Editor,
+    layout: EditorLayout,
+    enabled: bool,
+) -> View<'a> {
+    let draft = &editor.draft;
+    let hops = &draft.route.jumps;
+    let mut list = column![route_path(library, editor, true)]
+        .spacing(8)
+        .width(Fill);
+    for (index, jump) in hops.iter().enumerate() {
+        let result = editor.hop_results.get(index).copied().flatten();
+        let color = result.map(|success| if success { SUCCESS } else { RED });
+        let label = crate::i18n::localize(&format!("第 {} 跳", index + 1));
+        let mut header = row![raw_text(label), Space::new().width(Fill)]
+            .spacing(4)
+            .align_y(iced::Center);
+        if let Some(success) = result {
+            header = header.push(
+                caption(if success {
+                    "连接成功"
                 } else {
-                    format!("{}@{}:{}", endpoint.user, endpoint.address, endpoint.port)
-                };
-                (endpoint.address.clone(), account)
+                    "连接失败"
+                })
+                .style(if success { SUCCESS } else { RED }.text_style()),
+            );
+        }
+        header = header
+            .push(hop_action(Icon::ChevronUp).on_press_maybe(
+                (enabled && index > 0).then_some(Message(Event::MoveHop(index, false))),
+            ))
+            .push(hop_action(Icon::ChevronDown).on_press_maybe(
+                (enabled && index + 1 < hops.len()).then_some(Message(Event::MoveHop(index, true))),
+            ))
+            .push(
+                hop_action(Icon::Close)
+                    .on_press_maybe(enabled.then_some(Message(Event::RemoveHop(index)))),
+            );
+        let fields = match jump {
+            Jump::Inline(hop) => hop_fields(hop, layout, enabled),
+            Jump::Saved(id) => {
+                let account = library.host(*id).map_or_else(
+                    || crate::i18n::localize("不可用的跳板"),
+                    |host| format!("{} · {}", host.name, super::super::host_address(host, true)),
+                );
+                raw_text(account)
+                    .wrapping(text::Wrapping::WordOrGlyph)
+                    .into()
             }
-            None => (crate::i18n::localize("不可用的跳板"), String::new()),
-        };
-        let hop_label = crate::i18n::localize(&format!("第 {} 跳", index + 1));
-        let label = if account.is_empty() {
-            format!("{hop_label} · {address}")
-        } else {
-            format!("{hop_label} · {address} · {account}")
         };
         list = list.push(
-            container(
-                row![
-                    raw_text(label)
-                        .width(Fill)
-                        .wrapping(text::Wrapping::WordOrGlyph),
-                    hop_action(Icon::ChevronUp).on_press_maybe(
-                        (active && index > 0).then_some(Message(Event::MoveHop(index, false)))
-                    ),
-                    hop_action(Icon::ChevronDown).on_press_maybe(
-                        (active && index + 1 < hops)
-                            .then_some(Message(Event::MoveHop(index, true)))
-                    ),
-                    hop_action(Icon::Close)
-                        .on_press_maybe(active.then_some(Message(Event::RemoveHop(index)))),
-                ]
-                .spacing(4)
-                .align_y(iced::Center),
-            )
-            .padding([8, 10])
-            .width(Fill)
-            .style(|theme| card(theme, PANEL, 8)),
+            container(column![header, fields].spacing(8))
+                .padding([8, 12])
+                .width(Fill)
+                .style(move |theme| {
+                    let mut style = card(theme, PANEL, 8);
+                    if let Some(color) = color {
+                        style.border.color = color.resolve(theme);
+                        style.border.width = 1.0;
+                    }
+                    style
+                }),
         );
     }
+
+    if hops.len() >= MAX_HOPS {
+        return list.push(caption("最多支持六台跳板。")).into();
+    }
+    let add = button(ui_text("添加 SSH 跳板"))
+        .style(secondary)
+        .padding([6, 10])
+        .on_press_maybe(enabled.then_some(Message(Event::AddInlineHop)));
     let choices: Vec<_> = library
         .inventory
         .hosts
         .iter()
-        .filter(|h| {
-            Some(h.id) != draft.id
-                && !draft.jump_ids.contains(&h.id)
-                && h.jump_ids.is_empty()
-                && crate::system::ssh::validate_hop(&h.endpoint)
+        .filter(|host| {
+            Some(host.id) != draft.id
+                && !hops
+                    .iter()
+                    .any(|jump| matches!(jump, Jump::Saved(id) if *id == host.id))
+                && !host.has_route()
+                && host.endpoint.auth != Auth::Password
+                && crate::system::ssh::validate_hop(&host.endpoint)
         })
-        .map(|h| HopChoice {
-            id: h.id,
-            label: format!("{} · {}:{}", h.name, h.endpoint.address, h.endpoint.port),
+        .map(|host| HopChoice {
+            id: host.id,
+            label: format!(
+                "{} · {}:{}",
+                host.name, host.endpoint.address, host.endpoint.port
+            ),
         })
         .collect();
-    let selected_choice = editor
-        .pending_hop
-        .and_then(|id| choices.iter().find(|choice| choice.id == id).cloned());
-    let add_press = selected_choice
-        .as_ref()
-        .map(|choice| choice.id)
-        .filter(|_| active && hops < MAX_HOPS)
-        .map(|id| Message(Event::AddHop(id)));
-    if active && hops < MAX_HOPS && !choices.is_empty() {
-        list = list.push(
+    let mut actions = row![add].spacing(8).align_y(iced::Center);
+    if !choices.is_empty() && enabled {
+        let selected = editor
+            .pending_hop
+            .and_then(|id| choices.iter().find(|choice| choice.id == id).cloned());
+        let add_saved = selected
+            .as_ref()
+            .map(|choice| Message(Event::AddHop(choice.id)));
+        actions = actions
+            .push(Space::new().width(Fill))
+            .push(
+                ui_pick_list(choices, selected, |choice: HopChoice| {
+                    Message(Event::SelectHop(choice.id))
+                })
+                .placeholder(crate::i18n::localize("选择跳板主机")),
+            )
+            .push(
+                button(ui_text("添加"))
+                    .style(secondary)
+                    .padding([6, 10])
+                    .on_press_maybe(add_saved),
+            );
+    }
+    list.push(actions).into()
+}
+
+fn hop_fields<'a>(hop: &'a HopDraft, layout: EditorLayout, enabled: bool) -> View<'a> {
+    let id = hop.id;
+    let entry = |field, placeholder, value: &'a str| {
+        route_input(layout, placeholder, value, enabled, move |value| {
+            Event::EditHop(id, field, value)
+        })
+    };
+    let auth = ui_pick_list(
+        [Auth::Password, Auth::IdentityFile],
+        Some(hop.auth),
+        move |auth| Message(Event::SelectHopAuth(id, auth)),
+    )
+    .padding(layout.input_padding());
+    let credential = if hop.auth == Auth::IdentityFile {
+        column![
+            caption("私钥"),
             row![
-                ui_pick_list(choices, selected_choice, |choice: HopChoice| Message(
-                    Event::SelectHop(choice.id)
-                ))
-                .placeholder(crate::i18n::localize("选择跳板主机"))
+                caption(if hop.private_key.is_some() || !hop.key_path.is_empty() {
+                    "已选私钥"
+                } else {
+                    "尚未选择私钥"
+                })
                 .width(Fill),
-                button(
-                    row![icon(Icon::Plus, MUTED, 14), ui_text("添加")]
-                        .spacing(4)
-                        .align_y(iced::Center)
-                )
-                .style(secondary)
-                .padding([6, 10])
-                .on_press_maybe(add_press),
+                button(ui_text("选择私钥文件"))
+                    .style(secondary)
+                    .padding(layout.input_padding())
+                    .on_press_maybe(enabled.then_some(Message(Event::ChooseHopPrivateKey(id)))),
             ]
             .spacing(8)
-            .align_y(iced::Center)
-            .width(Fill),
-        );
-    } else if hops < MAX_HOPS && choices.is_empty() {
-        list = list.push(caption(
-            "没有其他可选跳板。先在主机库添加使用密钥认证的直连主机。",
-        ));
-    } else if hops >= MAX_HOPS {
-        list = list.push(caption("最多支持六台跳板。"));
-    }
-
-    let panel = container(
-        column![
-            header,
-            column![caption("连接方式"), mode].spacing(6),
-            summary,
-            column![caption("跳板链（按连接顺序）"), list].spacing(6),
+            .align_y(iced::Center),
         ]
-        .spacing(layout.vertical(8, 12))
-        .width(Fill),
-    )
-    .padding(if layout.narrow { 14 } else { 18 })
-    .width(Fill)
-    .style(|theme| card(theme, LARGE_PANEL, 12));
-
+        .spacing(4)
+        .width(Fill)
+        .into()
+    } else {
+        route_field(
+            "密码",
+            route_input(
+                layout,
+                if hop.secret_id.is_some() {
+                    "已保存"
+                } else {
+                    "SSH 密码"
+                },
+                hop.password.expose(),
+                enabled,
+                move |value| Event::EditRoutePassword(Some(id), Secret::new(value)),
+            )
+            .secure(true),
+        )
+    };
     column![
-        panel,
-        caption("跳板须预先验证主机指纹（可先直连核对），只用已配置的密钥；失败不会改为直连。"),
+        row![
+            route_field(
+                "主机地址",
+                entry(RouteField::Address, "192.0.2.10", &hop.address)
+            ),
+            container(route_field(
+                "端口",
+                entry(RouteField::Port, "22", &hop.port)
+            ))
+            .width(86),
+            route_field("用户", entry(RouteField::User, "SSH 用户名", &hop.user)),
+        ]
+        .spacing(10),
+        row![
+            container(route_field("认证方式", auth)).width(142),
+            credential
+        ]
+        .spacing(10),
     ]
-    .spacing(10)
+    .spacing(8)
+    .into()
+}
+
+fn proxy_fields(editor: &Editor, layout: EditorLayout, enabled: bool) -> View<'_> {
+    let proxy = &editor.draft.route.proxy;
+    let entry = |field, placeholder, value| {
+        route_input(layout, placeholder, value, enabled, move |value| {
+            Event::EditProxy(field, value)
+        })
+    };
+    let picker = ui_pick_list(
+        [ProxyKind::Socks5, ProxyKind::Http],
+        Some(proxy.kind),
+        |kind| Message(Event::SelectProxyKind(kind)),
+    )
+    .padding(layout.input_padding());
+    let password = route_input(
+        layout,
+        if proxy.secret_id.is_some() {
+            "已保存"
+        } else {
+            "可留空"
+        },
+        proxy.password.expose(),
+        enabled,
+        |value| Event::EditRoutePassword(None, Secret::new(value)),
+    )
+    .secure(true);
+    let mut password = row![password].align_y(iced::Center).spacing(4);
+    if proxy.secret_id.is_some() {
+        password = password.push(
+            hop_action(Icon::Close)
+                .on_press_maybe(enabled.then_some(Message(Event::ClearProxyPassword))),
+        );
+    }
+    column![
+        row![
+            container(route_field("代理类型", picker)).width(122),
+            route_field(
+                "代理地址",
+                entry(RouteField::Address, "proxy.example.com", &proxy.address)
+            ),
+            container(route_field(
+                "代理端口",
+                entry(RouteField::Port, "1080", &proxy.port)
+            ))
+            .width(96),
+        ]
+        .spacing(10),
+        row![
+            route_field("代理用户", entry(RouteField::User, "可留空", &proxy.user)),
+            route_field("代理密码", password),
+        ]
+        .spacing(10),
+    ]
+    .spacing(12)
     .width(Fill)
     .into()
 }
 
+fn route_field<'a>(label: &'static str, content: impl Into<View<'a>>) -> View<'a> {
+    column![caption(label), content.into()]
+        .spacing(4)
+        .width(Fill)
+        .into()
+}
+
+fn route_input<'a>(
+    layout: EditorLayout,
+    placeholder: &str,
+    value: &'a str,
+    enabled: bool,
+    on_input: impl Fn(String) -> Event + 'a,
+) -> text_input::TextInput<'a, Message> {
+    ui_input(placeholder, value)
+        .style(input)
+        .padding(layout.input_padding())
+        .on_input_maybe(enabled.then_some(move |value| Message(on_input(value))))
+}
+
 fn tab(label: &'static str, tab: EditorTab, current: EditorTab) -> View<'static> {
-    let active = tab == current;
+    tab_button(label, tab == current, true, Event::SelectEditorTab(tab))
+}
+
+fn tab_button(label: &'static str, active: bool, enabled: bool, event: Event) -> View<'static> {
     column![
         button(ui_text(label).style(if active { TEXT } else { MUTED }.text_style()))
             .style(quiet)
             .padding([6, 0])
-            .on_press(Message(Event::SelectEditorTab(tab))),
+            .on_press_maybe(enabled.then_some(Message(event))),
         container(Space::new().height(2))
             .width(Fill)
             .style(move |theme| {

@@ -1,12 +1,6 @@
 //! Authorized MCP operations. Never run a local shell or retry authentication.
-use super::server;
-use crate::system::{terminal::metrics::Target, transfer::sftp};
-use std::{
-    io::{Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
-    process::Stdio,
-    time::Duration,
-};
+use crate::system::terminal::metrics::Target;
+use std::{process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
@@ -112,71 +106,6 @@ pub(crate) async fn execute(target: Target, command: String) -> Result<String, S
     }
 }
 
-fn open_source(path: &Path) -> Result<std::fs::File, String> {
-    let raw = path.to_str().ok_or("无效本机路径")?;
-    if server::source_path(raw).ok().as_deref() != Some(path) {
-        return Err("本机源路径已变化，禁止上传".into());
-    }
-    let expected = std::fs::symlink_metadata(path).map_err(|_| "无法读取本机源文件")?;
-    #[cfg(unix)]
-    let mut file = {
-        use rustix::fs::{Mode, OFlags, open};
-        let fd = open(
-            path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-            Mode::empty(),
-        )
-        .map_err(|_| "无法打开本机普通文件")?;
-        std::fs::File::from(fd)
-    };
-    #[cfg(not(unix))]
-    let mut file = std::fs::File::open(path).map_err(|_| "无法打开本机普通文件")?;
-    let opened = file.metadata().map_err(|_| "无法读取本机文件属性")?;
-    if !opened.is_file() || !expected.is_file() {
-        return Err("仅支持普通文件".into());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if opened.dev() != expected.dev() || opened.ino() != expected.ino() {
-            return Err("本机文件已变化，禁止上传".into());
-        }
-    }
-    // The path rules are the primary protection. Also reject private key
-    // formats whose filenames may not carry a known extension.
-    let mut header = [0; 4096];
-    let n = file.read(&mut header).map_err(|_| "无法校验本机文件")?;
-    let text = String::from_utf8_lossy(&header[..n]);
-    if text.contains("-----BEGIN OPENSSH PRIVATE KEY-----")
-        || text.contains("PRIVATE KEY-----")
-        || text.starts_with("PuTTY-User-Key-File-")
-    {
-        return Err("禁止通过 MCP 上传私钥文件".into());
-    }
-    file.seek(SeekFrom::Start(0))
-        .map_err(|_| "无法读取本机文件")?;
-    Ok(file)
-}
-
-pub(crate) async fn upload(
-    target: sftp::Target,
-    source: PathBuf,
-    destination: String,
-) -> Result<String, String> {
-    if target.independent() {
-        return Err("仅支持已认证的 SSH 共享通道".into());
-    }
-    let file = tokio::task::spawn_blocking(move || open_source(&source))
-        .await
-        .map_err(|_| "源文件校验任务失败")??;
-    let bytes = sftp::upload_opened(target, tokio::fs::File::from_std(file), destination.clone())
-        .await
-        .map_err(|error| format!("上传失败：{error}"))?;
-    Ok(format!(
-        "已上传 {bytes} 字节到 {destination}（未覆盖现有文件）"
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,16 +141,5 @@ mod tests {
         assert!(args.iter().any(|v| v == "ControlMaster=no"));
         assert_eq!(args.last().unwrap(), command);
         assert!(!args.iter().any(|v| v == "not-read"));
-    }
-
-    #[test]
-    fn rejects_disguised_private_keys_before_upload() {
-        let dir = tempfile::tempdir().unwrap();
-        let normal = dir.path().join("image.tar");
-        std::fs::write(&normal, b"image fixture").unwrap();
-        assert!(open_source(&normal).is_ok());
-        let secret = dir.path().join("data.bin");
-        std::fs::write(&secret, b"-----BEGIN OPENSSH PRIVATE KEY-----\nfixture").unwrap();
-        assert!(open_source(&secret).is_err());
     }
 }

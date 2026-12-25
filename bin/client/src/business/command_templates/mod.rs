@@ -328,17 +328,6 @@ impl Commands {
         }
     }
 
-    pub(crate) fn mcp_templates(&self) -> Vec<super::mcp::Template> {
-        self.snippets
-            .iter()
-            .take(256)
-            .map(|entry| super::mcp::Template {
-                name: entry.name.chars().take(128).collect(),
-                command: entry.builtin.then(|| entry.command.clone()),
-            })
-            .collect()
-    }
-
     pub(crate) fn completions<'a>(&'a self, prefix: &str) -> Vec<(&'a str, &'a str)> {
         let mut seen = std::collections::HashSet::new();
         self.snippets
