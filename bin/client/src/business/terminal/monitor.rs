@@ -393,9 +393,9 @@ impl Monitor {
                         .spacing(8),
                     )
                     .push(storage_card(data, collecting && error.is_none()))
-                    .push(self.process_list(data));
+                    .push(self.process_list(id, data));
             }
-            Tab::Processes => content = content.push(self.process_list(data)),
+            Tab::Processes => content = content.push(self.process_list(id, data)),
             Tab::Network => {
                 let rx_peak = peak(&rx);
                 let tx_peak = peak(&tx);
@@ -468,7 +468,7 @@ impl Monitor {
         .into()
     }
 
-    fn process_list(&self, data: Option<&Sample>) -> Element<'static, Message> {
+    fn process_list(&self, id: u64, data: Option<&Sample>) -> Element<'static, Message> {
         let overview = self.tab == Tab::Overview;
         let title = if overview { "活跃进程" } else { "进程" };
         let mut block = column![
@@ -551,11 +551,15 @@ impl Monitor {
             ]
             .align_y(iced::Center)
             .spacing(6);
-            rows = rows.push(if overview {
+            let item = if overview {
                 item.height(row_height)
             } else {
                 item
-            });
+            };
+            let input = iced::widget::mouse_area(item).on_right_press(Message::ProcessMenu(
+                super::process_menu::EventMessage::Open(id, (*process).clone(), pct),
+            ));
+            rows = rows.push(input);
         }
         block = if overview {
             block.push(
@@ -1134,7 +1138,7 @@ fn metric_header(
     .into()
 }
 
-fn percent_label(percent: Option<f32>) -> String {
+pub(super) fn percent_label(percent: Option<f32>) -> String {
     percent.map_or_else(|| "—".into(), |v| format!("{v:.1}%"))
 }
 
@@ -1519,7 +1523,7 @@ impl canvas::Program<Message> for Trend {
     }
 }
 
-fn size(bytes: f64) -> String {
+pub(super) fn size(bytes: f64) -> String {
     if bytes >= 1024.0 * 1024.0 * 1024.0 {
         format!("{:.1} GiB", bytes / 1073741824.0)
     } else if bytes >= 1048576.0 {

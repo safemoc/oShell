@@ -251,11 +251,33 @@ impl Files {
         Task::none()
     }
 
+    pub(crate) fn bind_terminal(&mut self, host: Option<i64>) {
+        self.cancel_independent();
+        self.sftp.reset();
+        self.remote = host;
+        self.terminal_dir = None;
+        self.pending_dir = None;
+        if self.loading {
+            self.request = self.request.wrapping_add(1);
+            self.loading = false;
+        }
+        self.listing = None;
+        self.path.clone_from(&self.home);
+        self.path_input = self.path.to_string_lossy().into_owned();
+        self.back.clear();
+        self.forward.clear();
+        self.selected = None;
+        self.search.clear();
+        self.local_action = None;
+        self.error = None;
+    }
+
     pub(super) fn remote_pane(
         &self,
         hosts: Vec<HostChoice>,
         wide: bool,
         narrow: bool,
+        terminal: bool,
     ) -> Element<'_, Message> {
         let has_host = hosts.iter().any(|h| Some(h.id) == self.remote);
         let connected = self.sftp.target.is_some();
@@ -263,7 +285,7 @@ impl Files {
             || self.sftp.editing
             || self.sftp.pending.is_some()
             || self.independent.is_some();
-        let choice = if busy {
+        let choice = if busy || terminal {
             let label = hosts
                 .iter()
                 .find(|h| Some(h.id) == self.remote)
@@ -302,23 +324,27 @@ impl Files {
             (has_host && cfg!(any(unix, windows)) && !busy && !self.sftp.testing)
                 .then_some(Message::Test),
         );
-        let header_wide = self.width >= 900.0;
+        let header_wide = !terminal && self.width >= 900.0;
         let controls = if header_wide {
             row![Space::new().width(Fill)]
         } else {
             row![]
         };
-        let controls = controls
-            .push(container(choice).width(if header_wide {
-                iced::Length::Fixed(244.0)
+        let controls = controls.push(container(choice).width(if header_wide {
+            iced::Length::Fixed(244.0)
+        } else {
+            Fill
+        }));
+        let controls = if terminal {
+            if connected {
+                controls
             } else {
-                Fill
-            }))
-            .push(test)
-            .push(connect)
-            .width(Fill)
-            .align_y(iced::Center)
-            .spacing(4);
+                controls.push(connect)
+            }
+        } else {
+            controls.push(test).push(connect)
+        };
+        let controls = controls.width(Fill).align_y(iced::Center).spacing(4);
         let title = row![icon(Icon::Server, ACCENT, 15), heading("远程")]
             .align_y(iced::Center)
             .spacing(6);
@@ -345,7 +371,7 @@ impl Files {
                 "下载",
                 (self.sftp.selected_entry().is_some()
                     && self.sftp.can_transfer()
-                    && self.listing.is_some()
+                    && (terminal || self.listing.is_some())
                     && !self.loading
                     && !self.editing_local)
                     .then_some(Message::Download),
@@ -373,6 +399,9 @@ impl Files {
         }
         if let Some(notice) = &self.sftp.notice {
             pane = pane.push(caption(notice));
+            if terminal {
+                pane = pane.push(raw_caption(self.path.display().to_string()));
+            }
         }
         if let Some(dir) = &self.sftp.directory {
             let mut entries = column![].width(Fill);
@@ -401,7 +430,11 @@ impl Files {
                 .push(scrollable(entries).height(Fill).width(Fill))
                 .push(test_footer(count, self.sftp.test_notice.as_ref()));
         } else {
-            let hint = if connected {
+            let hint = if terminal && !connected && cfg!(windows) {
+                "点击连接，浏览当前主机的远程文件。"
+            } else if terminal && !connected {
+                "当前 SSH 会话没有可用的共享通道"
+            } else if connected {
                 "读取远程目录中；失败可点击刷新。"
             } else {
                 "选择主机后连接。认证与主机指纹验证与终端共享。"
@@ -498,7 +531,7 @@ impl Pane {
         };
     }
 
-    fn can_browse(&self) -> bool {
+    pub(super) fn can_browse(&self) -> bool {
         self.target.is_some() && !self.transferring && !self.loading && !self.editing
     }
     pub(super) fn can_transfer(&self) -> bool {
@@ -841,6 +874,23 @@ mod tests {
         pane.loaded(0, Move::Forward, directory("/home/tester/folders", vec![]));
         assert_eq!(pane.back, ["/home/tester"]);
         assert!(pane.forward.is_empty());
+    }
+
+    #[test]
+    fn terminal_switch_discards_old_remote_state_without_loading_local_files() {
+        let mut files = Files::default();
+        files.bind_terminal(Some(7));
+        files.sftp.path_input = "/private/old-host".into();
+        files.sftp.selected = Some("/private/old-host/file".into());
+        let old_request = files.sftp.nonce;
+        files.bind_terminal(Some(8));
+        assert_eq!(files.remote_host(), Some(8));
+        assert_ne!(files.sftp.nonce, old_request);
+        assert!(files.sftp.selected.is_none());
+        assert!(!files.sftp.path_input.contains("old-host"));
+        assert_eq!(files.request, 0);
+        files.bind_terminal(None);
+        assert!(files.remote_host().is_none());
     }
 
     #[test]

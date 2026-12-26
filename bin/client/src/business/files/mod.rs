@@ -110,6 +110,8 @@ pub(crate) struct Files {
     selected: Option<PathBuf>,
     local_action: Option<LocalAction>,
     editing_local: bool,
+    terminal_dir: Option<String>,
+    pending_dir: Option<String>,
     remote: Option<i64>,
     sftp: remote::Pane,
     independent: Option<remote::Authentication>,
@@ -134,6 +136,8 @@ impl Default for Files {
             selected: None,
             local_action: None,
             editing_local: false,
+            terminal_dir: None,
+            pending_dir: None,
             remote: None,
             sftp: remote::Pane::default(),
             independent: None,
@@ -148,6 +152,32 @@ impl Default for Files {
 }
 
 impl Files {
+    // Remember the last shell report independently from manual file navigation.
+    // A transfer or initial SFTP home lookup can delay a change; only keep the latest.
+    pub(crate) fn follow_directory(&mut self, cwd: Option<&str>, reopen: bool) -> Task<Message> {
+        if reopen || self.terminal_dir.as_deref() != cwd {
+            self.terminal_dir = cwd.map(str::to_owned);
+            self.pending_dir = self.terminal_dir.clone();
+        }
+        let Some(path) = self.pending_dir.as_ref() else {
+            return Task::none();
+        };
+        if self.remote.is_some() {
+            if !self.sftp.can_browse() {
+                return Task::none();
+            }
+            let path = path.clone();
+            self.pending_dir = None;
+            return self.sftp.load(path, Move::New);
+        }
+        if self.editing_local {
+            return Task::none();
+        }
+        let path = PathBuf::from(path);
+        self.pending_dir = None;
+        self.load(path, Move::New)
+    }
+
     pub(crate) fn enter(&mut self) -> Task<Message> {
         if self.listing.is_none() && !self.loading {
             self.load(self.path.clone(), Move::Refresh)
@@ -301,7 +331,10 @@ impl Files {
                         remote::Direction::Upload => {
                             self.sftp.load(self.sftp.current(), Move::Refresh)
                         }
-                        remote::Direction::Download => self.load(self.path.clone(), Move::Refresh),
+                        remote::Direction::Download if self.listing.is_some() || self.loading => {
+                            self.load(self.path.clone(), Move::Refresh)
+                        }
+                        remote::Direction::Download => Task::none(),
                     };
                 }
             }
@@ -375,9 +408,9 @@ impl Files {
             .center_y(Fill)
             .width(if narrow { 12 } else { 22 });
         let content = row![
-            self.local_pane(wide, narrow),
+            self.local_pane(wide, narrow, false),
             middle,
-            self.remote_pane(hosts, wide, narrow)
+            self.remote_pane(hosts, wide, narrow, false)
         ]
         .padding(style::panel::page_padding())
         .width(Fill)
@@ -393,7 +426,20 @@ impl Files {
         }
     }
 
-    fn local_pane(&self, wide: bool, narrow: bool) -> Element<'_, Message> {
+    pub(crate) fn terminal_view(&self, host: HostChoice, width: f32) -> Element<'_, Message> {
+        let base = self.remote_pane(vec![host], width >= 560.0, width < 560.0, true);
+        if let Some(prompt) = self.independent_overlay() {
+            iced::widget::stack![base, prompt].into()
+        } else {
+            base
+        }
+    }
+
+    pub(crate) fn terminal_local_view(&self, width: f32) -> Element<'_, Message> {
+        self.local_pane(width >= 560.0, width < 560.0, true)
+    }
+
+    fn local_pane(&self, wide: bool, narrow: bool, terminal: bool) -> Element<'_, Message> {
         let title = row![icon(Icon::Folder, ACCENT, 15), heading("本机")]
             .align_y(iced::Center)
             .spacing(6);
@@ -418,13 +464,15 @@ impl Files {
             (!self.loading).then_some(Message::Refresh),
         );
         let editable = self.editable_local_entry().is_some();
-        let actions = action_row([
+        let upload = (!terminal).then(|| {
             (
                 "上传",
                 self.local_upload()
                     .filter(|_| !self.editing_local && self.sftp.can_transfer())
                     .map(|_| Message::Upload),
-            ),
+            )
+        });
+        let actions = action_row(upload.into_iter().chain([
             ("主目录", Some(Message::Home)),
             ("重命名", editable.then_some(Message::OpenRename)),
             ("删除", editable.then_some(Message::OpenDelete)),
@@ -432,7 +480,7 @@ impl Files {
                 "取消选择",
                 self.selected.is_some().then_some(Message::Clear),
             ),
-        ]);
+        ]));
         let needle = self.search.trim().to_lowercase();
         let matches: Vec<_> = self
             .listing
@@ -732,7 +780,9 @@ fn navigation_row<'a>(
     .into()
 }
 
-fn action_row(items: [(&'static str, Option<Message>); 5]) -> Element<'static, Message> {
+fn action_row(
+    items: impl IntoIterator<Item = (&'static str, Option<Message>)>,
+) -> Element<'static, Message> {
     row(items
         .into_iter()
         .map(|(label, message)| compact_action(label, message)))
@@ -836,6 +886,58 @@ mod tests {
             "02-29 00:00"
         );
         assert_eq!(readable_size(1024), "1.0 KiB");
+    }
+
+    #[test]
+    fn terminal_directory_changes_supersede_stale_results_and_preserve_manual_navigation() {
+        let mut files = Files::default();
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("a ; b");
+        let second = root.path().join("中文");
+        let listing = || {
+            Ok(Listing {
+                entries: Vec::new(),
+                skipped: 0,
+                limited: false,
+            })
+        };
+        let _ = files.follow_directory(first.to_str(), true);
+        let before = files.request;
+        let _ = files.follow_directory(second.to_str(), false);
+        let current = files.request;
+        assert_ne!(current, before);
+        let _ = files.update(Message::Loaded(before, first.clone(), Move::New, listing()));
+        assert!(files.listing.is_none());
+        let _ = files.update(Message::Loaded(
+            current,
+            second.clone(),
+            Move::New,
+            listing(),
+        ));
+        assert_eq!(files.path, second);
+        let _ = files.update(Message::Go(first.clone()));
+        let _ = files.update(Message::Loaded(
+            files.request,
+            first.clone(),
+            Move::New,
+            listing(),
+        ));
+        let manual = files.request;
+        let _ = files.follow_directory(second.to_str(), false);
+        assert_eq!(manual, files.request);
+        assert_eq!(files.path, first);
+        let _ = files.follow_directory(second.to_str(), true);
+        assert_ne!(manual, files.request);
+        let stale = files.request;
+        files.bind_terminal(Some(1));
+        let _ = files.update(Message::Loaded(stale, second, Move::New, listing()));
+        assert!(files.listing.is_none());
+        let _ = files.follow_directory(Some("/srv/one"), true);
+        let _ = files.follow_directory(Some("/srv/two"), false);
+        assert_eq!(files.pending_dir.as_deref(), Some("/srv/two"));
+        files.bind_terminal(Some(2));
+        assert!(files.pending_dir.is_none());
+        assert!(files.terminal_dir.is_none());
     }
 
     #[test]

@@ -44,6 +44,23 @@ pub(super) fn render(notes: &Notes) -> Element<'_, Message> {
         .into()
 }
 
+pub(super) fn terminal(notes: &Notes) -> Element<'_, Message> {
+    let mut pane = column![].spacing(4).width(Fill).height(Fill);
+    if let Some(message) = notes.storage_message {
+        pane = pane.push(caption(message));
+    }
+    if notes.draft.is_some() {
+        pane = pane.push(detail(notes));
+    } else if notes.reading && notes.current().is_some() {
+        pane = pane
+            .push(control("返回列表", Message::BackToList))
+            .push(detail(notes));
+    } else {
+        pane = pane.push(list(notes, &notes.visible(), 380.0));
+    }
+    style::panel::pane(container(pane).padding(6))
+}
+
 fn column_space(width: f32) -> f32 {
     width - style::panel::page_padding().x() - 2.0 * style::panel::PAGE_GAP as f32
 }
@@ -72,6 +89,9 @@ fn nav(notes: &Notes, compact: bool) -> Element<'_, Message> {
     .spacing(2)
     .width(Fill);
     for filter in Filter::ALL {
+        if notes.scope.is_some() && filter == Filter::Standalone {
+            continue;
+        }
         let symbol = match filter {
             Filter::All => icon(Icon::Notebook, TEXT, 13),
             Filter::Pinned => pin_icon(false, 13),
@@ -81,14 +101,17 @@ fn nav(notes: &Notes, compact: bool) -> Element<'_, Message> {
             button(
                 row![
                     symbol,
-                    heading(filter.label())
-                        .size(style::type_size(style::Type::Body))
-                        .wrapping(Wrapping::None)
-                        .width(Fill),
+                    heading(if notes.scope.is_some() && filter == Filter::All {
+                        "主机笔记"
+                    } else {
+                        filter.label()
+                    })
+                    .size(style::type_size(style::Type::Body))
+                    .wrapping(Wrapping::None)
+                    .width(Fill),
                     heading(
                         notes
-                            .notes
-                            .iter()
+                            .scoped()
                             .filter(|note| filter.allows(note))
                             .count()
                             .to_string()
@@ -145,7 +168,14 @@ fn list<'a>(notes: &'a Notes, visible: &[&'a Note], width: f32) -> Element<'a, M
     let compact = width < 220.0;
     let count = caption(format!("{} 篇", visible.len())).size(style::type_size(style::Type::Small));
     let title = column![
-        heading(notes.filter.label()).size(style::type_size(if compact {
+        heading(if notes.scope.as_deref() == Some(super::LOCAL_HOST) {
+            "本机笔记"
+        } else if notes.scope.is_some() && notes.filter == Filter::All {
+            "主机笔记"
+        } else {
+            notes.filter.label()
+        })
+        .size(style::type_size(if compact {
             style::Type::Section
         } else {
             style::Type::Title
@@ -231,7 +261,7 @@ fn list<'a>(notes: &'a Notes, visible: &[&'a Note], width: f32) -> Element<'a, M
     let mut entries = column![].spacing(2).width(Fill);
     if visible.is_empty() {
         let filtering = !notes.query.trim().is_empty()
-            || notes.filter != Filter::All && !notes.notes.is_empty();
+            || notes.filter != Filter::All && notes.scoped().next().is_some();
         let mut empty = column![
             heading(if filtering {
                 "没有匹配的笔记"
@@ -321,14 +351,14 @@ fn detail(notes: &Notes) -> Element<'_, Message> {
     let Some(note) = notes.current() else {
         let empty = column![
             icon(Icon::Pencil, MUTED, 37),
-            heading(if notes.notes.is_empty() {
+            heading(if notes.scoped().next().is_none() {
                 "还没有笔记"
             } else {
                 "没有匹配的笔记"
             })
             .size(style::type_size(style::Type::Body)),
             container(
-                caption(if notes.notes.is_empty() {
+                caption(if notes.scoped().next().is_none() {
                     HELP
                 } else {
                     "试试其他关键词或切换分类。"

@@ -9,7 +9,7 @@ enum Os {
 }
 
 impl Target {
-    fn call(&self, program: &str, args: &[&str], partial: bool) -> Option<String> {
+    pub(super) fn call(&self, program: &str, args: &[&str], partial: bool) -> Option<String> {
         let mut command = match self {
             Self::Local => {
                 let mut c = Command::new(program);
@@ -40,7 +40,14 @@ impl Target {
                 }
                 // Only fixed probes below become command arguments. No input from the terminal is
                 // used. The only glob is the fixed process-stat path on Linux.
-                let invocation = if program == "powershell.exe" {
+                let invocation = if program == "sh" {
+                    // The script is fixed. Only validated numeric IDs and a fixed action follow it.
+                    format!(
+                        "env LC_ALL=C sh -c '{}' {}",
+                        args[1].replace('\'', "'\\''"),
+                        args[2..].join(" ")
+                    )
+                } else if program == "powershell.exe" {
                     format!(
                         "powershell.exe -NoProfile -NonInteractive -Command \"{}\"",
                         args[3]

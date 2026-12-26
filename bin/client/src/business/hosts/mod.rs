@@ -2510,6 +2510,10 @@ impl Library {
         Some((host.endpoint.clone(), route, credential, host.name.clone()))
     }
 
+    pub(crate) fn note_host_id(&self, id: i64) -> Option<&str> {
+        self.host(id).map(|host| host.stable_id.as_str())
+    }
+
     pub(crate) fn note_hosts(&self) -> impl Iterator<Item = (&str, &str)> {
         self.inventory
             .hosts

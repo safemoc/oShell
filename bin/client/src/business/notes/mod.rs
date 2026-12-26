@@ -10,6 +10,7 @@ use crate::system::storage::workspace_state::{Result as StoreResult, Store};
 use serde::{Deserialize, Serialize};
 
 const STORAGE_KEY: &str = "notes.v1";
+pub(crate) const LOCAL_HOST: &str = "oshell:local";
 const SEARCH_ID: &str = "notes-search";
 const TITLE_ID: &str = "notes-title";
 
@@ -47,6 +48,7 @@ pub(crate) enum Message {
     Filter(Filter),
     Search(String),
     Select(usize),
+    BackToList,
     ToggleMenu,
     ToggleSort,
     New,
@@ -169,6 +171,8 @@ impl Saved {
 
 pub(crate) struct Notes {
     store: Option<Store>,
+    scope: Option<String>,
+    reading: bool,
     host_options: Vec<HostChoice>,
     storage_message: Option<&'static str>,
     notes: Vec<Note>,
@@ -187,6 +191,8 @@ impl Default for Notes {
     fn default() -> Self {
         Self {
             store: None,
+            scope: None,
+            reading: false,
             host_options: vec![],
             storage_message: None,
             notes: vec![],
@@ -280,6 +286,10 @@ impl Notes {
                 name: name.into(),
             })
             .collect();
+        self.host_options.push(HostChoice {
+            id: Some(LOCAL_HOST.into()),
+            name: crate::i18n::localize("本机"),
+        });
         self.host_options
             .sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
         for note in &mut self.notes {
@@ -311,6 +321,9 @@ impl Notes {
         } else {
             none
         };
+        if self.scope.is_some() {
+            choices = vec![value.clone()];
+        }
         (choices, value)
     }
 
@@ -344,11 +357,29 @@ impl Notes {
         }
     }
 
+    pub(crate) fn set_scope(&mut self, host: Option<&str>) {
+        if self.scope.as_deref() != host {
+            self.scope = host.map(str::to_owned);
+            self.reading = false;
+            self.filter = Filter::All;
+            self.query.clear();
+            self.draft = None;
+            self.show_menu = false;
+            self.confirm_delete = false;
+            self.reconcile();
+        }
+    }
+
+    fn scoped(&self) -> impl Iterator<Item = &Note> {
+        self.notes
+            .iter()
+            .filter(|note| self.scope.is_none() || note.host_id == self.scope)
+    }
+
     fn visible(&self) -> Vec<&Note> {
         let query = self.query.trim().to_lowercase();
         let mut notes: Vec<_> = self
-            .notes
-            .iter()
+            .scoped()
             .filter(|note| self.filter.allows(note))
             .filter(|note| {
                 query.is_empty()
@@ -366,9 +397,7 @@ impl Notes {
     }
 
     fn current(&self) -> Option<&Note> {
-        self.notes
-            .iter()
-            .find(|note| Some(note.id) == self.selected)
+        self.scoped().find(|note| Some(note.id) == self.selected)
     }
 
     fn reconcile(&mut self) {
@@ -441,7 +470,12 @@ impl Notes {
                 self.confirm_delete = false;
                 self.reconcile();
             }
+            Message::BackToList => {
+                self.reading = false;
+                self.confirm_delete = false;
+            }
             Message::Select(id) => {
+                self.reading = true;
                 self.selected = Some(id);
                 self.show_menu = false;
                 self.confirm_delete = false;
@@ -454,7 +488,14 @@ impl Notes {
             Message::New => {
                 self.show_menu = false;
                 self.confirm_delete = false;
-                self.draft = Some(Draft::from_note(None));
+                let mut draft = Draft::from_note(None);
+                if let Some(id) = &self.scope {
+                    draft.host_id = Some(id.clone());
+                    if let Some(host) = self.host_options.iter().find(|h| h.id == self.scope) {
+                        draft.host.clone_from(&host.name);
+                    }
+                }
+                self.draft = Some(draft);
                 return operation::focus(TITLE_ID);
             }
             Message::Edit => {
@@ -489,7 +530,10 @@ impl Notes {
                     draft.body.perform(action)
                 }
             }
-            Message::Save => self.save(),
+            Message::Save => {
+                self.save();
+                self.reading = self.draft.is_none() && self.current().is_some();
+            }
             Message::Cancel => {
                 self.draft = None;
                 self.confirm_delete = false;
@@ -509,6 +553,7 @@ impl Notes {
             Message::Delete => self.confirm_delete = self.selected.is_some(),
             Message::ConfirmDelete => {
                 if self.confirm_delete {
+                    self.reading = false;
                     self.notes.retain(|note| Some(note.id) != self.selected);
                     self.persist();
                     self.confirm_delete = false;
@@ -517,6 +562,10 @@ impl Notes {
             }
         }
         Task::none()
+    }
+
+    pub(crate) fn terminal_view(&self) -> Element<'_, Message> {
+        view::terminal(self)
     }
 
     pub(crate) fn view(&self) -> Element<'_, Message> {
@@ -569,6 +618,47 @@ mod tests {
             );
         }
         send(notes, Message::Save);
+    }
+
+    #[test]
+    fn local_terminal_notes_are_distinct_from_unassigned_and_ssh_notes() {
+        let mut notes = Notes::default();
+        create(&mut notes, "独立", "");
+        create(&mut notes, "远程", "db");
+        notes.set_hosts([("fixture-host", "db")].into_iter());
+        notes.set_scope(Some(LOCAL_HOST));
+        assert!(notes.visible().is_empty());
+        create(&mut notes, "本机记录", "");
+        let note = notes.current().unwrap();
+        assert_eq!(note.host_id.as_deref(), Some(LOCAL_HOST));
+        assert_eq!(notes.visible().len(), 1);
+        send(&mut notes, Message::BackToList);
+        assert!(!notes.reading);
+        notes.set_scope(Some("fixture-host"));
+        assert_eq!(notes.visible()[0].title, "远程");
+        notes.set_scope(None);
+        assert_eq!(notes.visible().len(), 3);
+    }
+
+    #[test]
+    fn terminal_scope_limits_list_detail_and_new_notes_to_the_host_id() {
+        let mut notes = Notes::default();
+        create(&mut notes, "本机", "");
+        create(&mut notes, "第一台", "db");
+        notes.set_hosts([("fixture-host", "db"), ("other", "db")].into_iter());
+        notes.set_scope(Some("other"));
+        assert!(notes.visible().is_empty());
+        assert!(notes.current().is_none());
+        create(&mut notes, "第二台", "");
+        assert_eq!(notes.current().unwrap().host_id.as_deref(), Some("other"));
+        notes.set_scope(Some("fixture-host"));
+        assert_eq!(notes.visible().len(), 1);
+        assert_eq!(notes.current().unwrap().title, "第一台");
+        send(&mut notes, Message::Search("第二台".into()));
+        assert!(notes.visible().is_empty());
+        assert!(notes.current().is_none());
+        notes.set_scope(None);
+        assert_eq!(notes.visible().len(), 3);
     }
 
     #[test]

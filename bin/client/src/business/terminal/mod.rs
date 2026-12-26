@@ -3,6 +3,7 @@ mod completion;
 mod completion_catalog;
 mod monitor;
 mod paste_prompt;
+mod process_menu;
 mod tab_strip;
 
 use std::{
@@ -35,7 +36,7 @@ use crate::{
         credentials::Secret,
         ssh::{ConnectionResult, SshSession},
         terminal::{
-            BashPrompt, color_palette,
+            ShellHook, color_palette,
             metrics::{Sample, Target},
             open_local,
         },
@@ -56,7 +57,9 @@ impl Drawer {
         let preferred = match self {
             Self::Monitor => monitor::PANEL_WIDTH,
             Self::Ai => 620.0,
-            _ => 720.0,
+            Self::Notes => 380.0,
+            Self::Commands => 420.0,
+            Self::Files => 520.0,
         };
         // Keep a usable terminal even with a narrow window; retain the fixed
         // content width during animation and only reveal the viewport.
@@ -193,11 +196,14 @@ pub(crate) struct Terminals {
     next_id: u64,
     last_selected: Option<u64>,
     monitor_visibility: Animation<bool>,
+    outgoing: Option<Drawer>,
+    transition: Animation<bool>,
     drawer: Drawer,
     workspace_width: f32,
     monitor_frame: Instant,
     catalog: completion_catalog::Catalog,
     path_scan_started: bool,
+    process_menu: process_menu::Menu,
     monitor: monitor::Monitor,
     terminal_error: Option<String>,
     ssh_prompt: Option<SessionPrompt>,
@@ -214,10 +220,31 @@ struct Session {
     terminal: Terminal,
     title: String,
     surface_seen: bool,
-    prompt_hook: Option<BashPrompt>,
+    prompt_hook: Option<ShellHook>,
+    cwd: Option<String>,
     line: completion::Line,
     completion_refresh_queued: bool,
     ssh: Option<(Box<Request>, SshSession)>,
+}
+
+impl Session {
+    fn at_empty_prompt(&self) -> bool {
+        self.line.entered() == Some("") && self.terminal.completion_anchor("").is_some()
+    }
+
+    fn write_template(&mut self, value: &Secret, execute: bool) -> bool {
+        let mut input = self.terminal.clipboard_input(value.expose());
+        if input.is_empty() {
+            return false;
+        }
+        if execute {
+            input.push(b'\r');
+        }
+        self.line.reset();
+        self.terminal
+            .handle(Command::ProxyToBackend(BackendCommand::Write(input)));
+        true
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -263,6 +290,7 @@ pub(crate) enum Message {
     ToggleMonitorCollection,
     SelectMonitorTab(monitor::Tab),
     SelectMonitorCpuRange(monitor::CpuRange),
+    ProcessMenu(process_menu::EventMessage),
     SortMonitorProcesses(monitor::ProcessSort),
     MonitorSample {
         id: u64,
@@ -300,11 +328,14 @@ impl Terminals {
             next_id: 1,
             last_selected: None,
             monitor_visibility: style::sidebar_animation(),
+            outgoing: None,
+            transition: style::sidebar_animation(),
             drawer: Drawer::Monitor,
             workspace_width: 1100.0,
             monitor_frame: Instant::now(),
             catalog: completion_catalog::Catalog::default(),
             path_scan_started: false,
+            process_menu: process_menu::Menu::default(),
             monitor: monitor::Monitor::default(),
             terminal_error: None,
             ssh_prompt: None,
@@ -363,6 +394,44 @@ impl Terminals {
         self.open_local(light)
     }
 
+    pub(crate) fn send_picker_command(&mut self, id: u64, value: Secret, execute: bool) -> bool {
+        if self.ssh_prompt.is_some()
+            || self.pending_paste.is_some()
+            || self.last_selected != Some(id)
+        {
+            return false;
+        }
+        let Some(session) = self.sessions.iter_mut().find(|s| s.terminal.id == id) else {
+            return false;
+        };
+        if session.ssh.as_ref().is_some_and(|(_, ssh)| ssh.pending) {
+            return false;
+        }
+        if !execute {
+            match paste_prompt::decision(value.expose(), self.paste_policy) {
+                MultilinePaste::Allow => self.paste_text(id, value),
+                MultilinePaste::Ask => {
+                    self.pending_paste = Some(paste_prompt::Pending {
+                        id,
+                        text: value,
+                        remember: false,
+                    });
+                }
+                MultilinePaste::Deny => return false,
+            }
+            return true;
+        }
+        if session
+            .prompt_hook
+            .as_ref()
+            .is_some_and(|hook| hook.tracks_input)
+            && !session.at_empty_prompt()
+        {
+            return false;
+        }
+        session.write_template(&value, true)
+    }
+
     pub(crate) fn send_template(&mut self, id: u64, value: &Secret, execute: bool) -> bool {
         if self.ssh_prompt.is_some() || self.pending_paste.is_some() {
             return false;
@@ -370,24 +439,9 @@ impl Terminals {
         let Some(session) = self.sessions.iter_mut().find(|s| s.terminal.id == id) else {
             return false;
         };
-        if session.prompt_hook.is_none()
-            || session.line.entered() != Some("")
-            || session.terminal.completion_anchor("").is_none()
-        {
-            return false;
-        }
-        let mut input = session.terminal.clipboard_input(value.expose());
-        if input.is_empty() {
-            return false;
-        }
-        if execute {
-            input.push(b'\r');
-        }
-        session.line.reset();
-        session
-            .terminal
-            .handle(Command::ProxyToBackend(BackendCommand::Write(input)));
-        true
+        session.prompt_hook.is_some()
+            && session.at_empty_prompt()
+            && session.write_template(value, execute)
     }
 
     pub(crate) fn template_unavailable(&mut self) {
@@ -936,13 +990,27 @@ impl Terminals {
                     .iter_mut()
                     .find(|session| session.terminal.id == id)
                     .is_some_and(|session| {
-                        if let Some(hook) = &session.prompt_hook {
+                        if let Some(hook) = &mut session.prompt_hook {
                             match &command {
                                 BackendCommand::ProcessAlacrittyEvent(AlacrittyEvent::Title(
                                     title,
                                 )) => {
-                                    match title.strip_prefix(&hook.marker) {
+                                    let event = title.strip_prefix(&hook.marker);
+                                    if let Some(data) = event.and_then(|s| s.strip_prefix(":cwd:"))
+                                    {
+                                        if let Some(path) =
+                                            crate::system::terminal::directory::parse(
+                                                data,
+                                                session.ssh.is_some(),
+                                            )
+                                        {
+                                            session.cwd = Some(path);
+                                        }
+                                        return false;
+                                    }
+                                    match event {
                                         Some(":ready") => {
+                                            hook.tracks_input = true;
                                             session.line.prompt();
                                             // Sync the cursor without changing the user's shell title.
                                             session.terminal.handle(Command::ProxyToBackend(
@@ -1013,7 +1081,11 @@ impl Terminals {
                 Some(prompt) => self.close_terminal(prompt.session, true, active, hosts),
                 None => Navigation::Stay,
             },
+            Message::ProcessMenu(event) => {
+                return (Navigation::Stay, self.process_event(event, active));
+            }
             Message::ToggleDrawer(drawer) => {
+                self.dismiss_process_menu();
                 return (Navigation::Stay, self.toggle_drawer(drawer, active));
             }
             Message::ResizeWorkspace(width) => {
@@ -1278,7 +1350,7 @@ impl Terminals {
                 Ok((terminal, ssh)) => {
                     let hook = ssh
                         .prompt_marker()
-                        .map(|marker| crate::system::terminal::remote_prompt(marker.to_owned()));
+                        .map(|marker| crate::system::terminal::session_hook(marker.to_owned()));
                     let id = self.add_terminal(
                         terminal,
                         source_title.clone(),
@@ -1376,7 +1448,7 @@ impl Terminals {
             Ok((terminal, ssh)) => {
                 let hook = ssh
                     .prompt_marker()
-                    .map(|marker| crate::system::terminal::remote_prompt(marker.to_owned()));
+                    .map(|marker| crate::system::terminal::session_hook(marker.to_owned()));
                 let id =
                     self.add_terminal(terminal, request.title.clone(), Some((request, ssh)), light);
                 if let Some(hook) = hook
@@ -1402,6 +1474,9 @@ impl Terminals {
             .iter()
             .find(|session| session.terminal.id == id)?;
         let widget = session.terminal.widget_id().clone();
+        if self.last_selected != Some(id) {
+            self.dismiss_process_menu();
+        }
         self.last_selected = Some(id);
         self.set_pane_active(id);
         Some(TerminalView::focus(widget))
@@ -1455,6 +1530,7 @@ impl Terminals {
             title,
             surface_seen: false,
             prompt_hook: None,
+            cwd: None,
             line: completion::Line::default(),
             completion_refresh_queued: false,
             ssh,
@@ -1606,8 +1682,12 @@ impl Terminals {
 
     fn toggle_drawer(&mut self, drawer: Drawer, active: Option<u64>) -> Task<Message> {
         let open = !self.monitor_visibility.value() || self.drawer != drawer;
-        self.drawer = drawer;
         self.monitor_frame = Instant::now();
+        if self.drawer != drawer && self.drawer_rendering() {
+            self.outgoing = Some(self.drawer);
+            self.transition = style::sidebar_animation().go(true, self.monitor_frame);
+        }
+        self.drawer = drawer;
         self.monitor_visibility.go_mut(open, self.monitor_frame);
         if self.monitor_open() {
             self.refresh_monitor(active)
@@ -1617,8 +1697,40 @@ impl Terminals {
         }
     }
 
-    pub(crate) fn drawer(&self) -> Drawer {
-        self.drawer
+    pub(crate) fn session_directory(&self, id: u64) -> Option<&str> {
+        self.sessions
+            .iter()
+            .find(|s| s.terminal.id == id)?
+            .cwd
+            .as_deref()
+    }
+
+    pub(crate) fn session_host(&self, active: u64) -> Option<i64> {
+        let session = self.sessions.iter().find(|s| s.terminal.id == active)?;
+        session
+            .ssh
+            .as_ref()
+            .map(|(request, _)| request.saved_host())
+    }
+
+    pub(crate) fn session_files(
+        &self,
+        active: u64,
+    ) -> Option<crate::system::transfer::sftp::Target> {
+        let session = self.sessions.iter().find(|s| s.terminal.id == active)?;
+        let (request, ssh) = session.ssh.as_ref()?;
+        if ssh.pending {
+            return None;
+        }
+        let socket = ssh.monitor_socket().filter(|path| path.exists())?;
+        Some(crate::system::transfer::sftp::Target::multiplexed(
+            socket,
+            request.endpoint.clone(),
+        ))
+    }
+
+    pub(crate) fn outgoing_drawer(&self) -> Option<Drawer> {
+        self.outgoing
     }
 
     pub(crate) fn open_drawer(&self) -> Option<Drawer> {
@@ -1633,16 +1745,24 @@ impl Terminals {
         self.monitor_visibility.value() || self.monitor_animating()
     }
 
-    pub(crate) fn drawer_width(&self) -> f32 {
-        self.drawer.width(self.workspace_width)
+    pub(crate) fn drawer(&self) -> Drawer {
+        self.drawer
+    }
+
+    pub(crate) fn width_for(&self, drawer: Drawer) -> f32 {
+        drawer.width(self.workspace_width)
     }
 
     pub(crate) fn monitor_animating(&self) -> bool {
         self.monitor_visibility.is_animating(self.monitor_frame)
+            || self.transition.is_animating(self.monitor_frame)
     }
 
     pub(crate) fn advance_monitor_animation(&mut self, at: Instant) {
         self.monitor_frame = self.monitor_frame.max(at);
+        if !self.transition.is_animating(self.monitor_frame) {
+            self.outgoing = None;
+        }
     }
 
     pub(crate) fn refresh_monitor_if_changed(&mut self, active: Option<u64>) -> Task<Message> {
@@ -1658,6 +1778,9 @@ impl Terminals {
             return Task::none();
         }
         let target_id = self.monitor_target(active);
+        if self.monitor.target() != target_id {
+            self.dismiss_process_menu();
+        }
         self.monitor.sync(target_id);
         if !self.monitor.collecting() {
             return Task::none();
@@ -1772,7 +1895,7 @@ impl Terminals {
         commands: &Commands,
         shortcuts: iced_term::TerminalShortcuts,
         map: fn(Message) -> M,
-        shortcut_content: Option<Element<'a, M>>,
+        shortcut_content: [Option<Element<'a, M>>; 2],
     ) -> Option<Element<'a, M>> {
         self.sessions
             .iter()
@@ -1796,8 +1919,27 @@ impl Terminals {
             .interpolate(0.0_f32, 1.0, self.monitor_frame)
             .clamp(0.0, 1.0);
         let mut workspace = row![panes.map(map)].height(Fill);
-        if progress > 0.0 {
-            let content = match self.drawer {
+        let incoming = self
+            .transition
+            .interpolate(0.0_f32, 1.0, self.monitor_frame);
+        let layers = [
+            (self.outgoing, 1.0 - incoming),
+            (
+                Some(self.drawer),
+                if self.outgoing.is_some() {
+                    incoming
+                } else {
+                    1.0
+                },
+            ),
+        ];
+        for ((drawer, share), shortcut) in layers.into_iter().zip(shortcut_content) {
+            let Some(drawer) = drawer else { continue };
+            let reveal = progress * share;
+            if reveal <= 0.0 {
+                continue;
+            }
+            let content = match drawer {
                 Drawer::Monitor => self.monitor_target(Some(id)).and_then(|target| {
                     let session = self.sessions.iter().find(|s| s.terminal.id == target)?;
                     let label = if single && session.ssh.is_none() {
@@ -1807,11 +1949,11 @@ impl Terminals {
                     };
                     Some(self.monitor.view(target, label).map(map))
                 }),
-                _ => shortcut_content,
+                _ => shortcut,
             };
             if let Some(content) = content {
-                let width = self.drawer_width();
-                let content_width = if self.drawer == Drawer::Monitor {
+                let width = drawer.width(self.workspace_width);
+                let content_width = if drawer == Drawer::Monitor {
                     monitor::PANEL_WIDTH
                 } else {
                     width
@@ -1820,9 +1962,11 @@ impl Terminals {
                     .direction(scrollable::Direction::Horizontal(
                         scrollable::Scrollbar::hidden(),
                     ))
-                    .width(width * progress)
+                    .width(width * reveal)
                     .height(Fill);
-                workspace = workspace.spacing(8.0 * progress).push(drawer);
+                workspace = workspace
+                    .push(Space::new().width(8.0 * reveal))
+                    .push(drawer);
             }
         }
         let tabs: Element<'_, Message> = if single {
@@ -1866,9 +2010,12 @@ impl Terminals {
         let toolbar: Element<'_, Message> = toolbar.into();
         Some(
             sensor(
-                column![container(toolbar.map(map)).padding([2, 12]), workspace]
-                    .width(Fill)
-                    .height(Fill),
+                column![
+                    container(toolbar.map(map)).padding([2, 12]),
+                    self.process_layer(workspace.into(), id, map)
+                ]
+                .width(Fill)
+                .height(Fill),
             )
             .on_show(move |size| map(Message::ResizeWorkspace(size.width)))
             .on_resize(move |size| map(Message::ResizeWorkspace(size.width)))
@@ -2188,8 +2335,17 @@ fn shortcut_drawers_are_exclusive_and_stop_monitor_when_switched() {
     assert_eq!(terminals.open_drawer(), Some(Drawer::Monitor));
     assert!(terminals.monitor.collecting());
     for drawer in [Drawer::Notes, Drawer::Commands, Drawer::Files, Drawer::Ai] {
+        terminals.advance_monitor_animation(terminals.monitor_frame + Duration::from_secs(1));
+        assert_eq!(terminals.outgoing_drawer(), None);
+        let previous = terminals.open_drawer();
         let _ = terminals.toggle_drawer(drawer, Some(1));
         assert_eq!(terminals.open_drawer(), Some(drawer));
+        assert_eq!(terminals.outgoing_drawer(), previous);
+        terminals.advance_monitor_animation(terminals.monitor_frame + Duration::from_millis(100));
+        let share = terminals
+            .transition
+            .interpolate(0.0_f32, 1.0, terminals.monitor_frame);
+        assert!(share > 0.0 && share < 1.0);
         assert!(!terminals.monitor_open());
     }
     let _ = terminals.toggle_drawer(Drawer::Ai, Some(1));

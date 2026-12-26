@@ -340,6 +340,8 @@ impl SshSession {
             let command = options.startup_command.trim();
             if !command.is_empty() {
                 args.push(command.to_owned());
+            } else if let Some(marker) = &prompt_marker {
+                args.push(terminal::directory::login_command(marker));
             }
         }
         logging::record_ssh(

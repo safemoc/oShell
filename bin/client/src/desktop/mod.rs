@@ -56,6 +56,8 @@ struct Desktop {
     theme: Theme,
     hosts: Library,
     files: files::Files,
+    drawer_files: files::Files,
+    file_session: Option<u64>,
     commands: command_templates::Commands,
     notes: notes::Notes,
     tools: plugins::Tools,
@@ -109,7 +111,9 @@ enum Message {
     CancelClose,
     Hosts(hosts::Message),
     Files(files::Message),
+    DrawerFiles(files::Message),
     Commands(command_templates::Message),
+    DrawerCommand(u64, command_templates::Message),
     SendTemplate(u64, crate::system::credentials::Secret, bool, u8),
     Notes(notes::Message),
     Tools(plugins::Message),
@@ -148,6 +152,8 @@ impl Desktop {
             theme: style::theme_with_panel_opacity(settings.appearance(), settings.panel_opacity()),
             hosts: Library::new(),
             files: files::Files::default(),
+            drawer_files: files::Files::default(),
+            file_session: None,
             commands: command_templates::Commands::new(),
             notes: notes::Notes::new(),
             tools: plugins::Tools::default(),
@@ -348,6 +354,7 @@ impl Desktop {
                 self.page = page;
                 self.mcp_panel = false;
                 if page == Page::Notes {
+                    self.notes.set_scope(None);
                     self.notes.set_hosts(self.hosts.note_hosts());
                 }
                 if page == Page::CommandTemplates {
@@ -363,6 +370,11 @@ impl Desktop {
                         self.refresh_file_connection(),
                     ]);
                 }
+            }
+            Message::DrawerFiles(files::Message::Connect) => return self.sync_drawer_files(true),
+            Message::DrawerFiles(message) => {
+                let task = self.drawer_files.update(message).map(Message::DrawerFiles);
+                return Task::batch([task, self.sync_drawer_files(false)]);
             }
             Message::Files(files::Message::Connect) => return self.connect_files(),
             Message::Files(files::Message::Test) => {
@@ -396,6 +408,34 @@ impl Desktop {
                     return Task::batch([refresh, self.files.update(message).map(Message::Files)]);
                 }
                 return self.files.update(message).map(Message::Files);
+            }
+            Message::DrawerCommand(id, message) => {
+                if self.page.terminal() != Some(id)
+                    || self.terminals.open_drawer() != Some(terminal::Drawer::Commands)
+                {
+                    return Task::none();
+                }
+                if let command_templates::Message::TerminalAction(execute) = message {
+                    if let Some(command) = self.commands.picker_value(execute) {
+                        if self.terminals.send_picker_command(
+                            id,
+                            crate::system::credentials::Secret::new(command),
+                            execute,
+                        ) {
+                            return self
+                                .terminals
+                                .focus(id)
+                                .unwrap_or_else(Task::none)
+                                .map(Message::Terminal);
+                        }
+                        self.commands.picker_unavailable();
+                    }
+                    return Task::none();
+                }
+                return self
+                    .commands
+                    .update(message)
+                    .map(move |msg| Message::DrawerCommand(id, msg));
             }
             Message::Commands(message) => {
                 if let Some((target, value, execute)) = self.commands.terminal_request(&message) {
@@ -464,7 +504,11 @@ impl Desktop {
                 self.hosts.reload();
                 self.commands.reload();
                 self.notes.reload();
-                self.notes.set_hosts(self.hosts.note_hosts());
+                if self.page.terminal().is_some() {
+                    self.scope_terminal_notes();
+                } else {
+                    self.notes.set_hosts(self.hosts.note_hosts());
+                }
                 crate::config::reload();
                 self.settings.reload_from_config();
                 if let Some(policy) = self.settings.take_imported_paste() {
@@ -536,25 +580,19 @@ impl Desktop {
                     &mut self.hosts,
                     &self.commands,
                 );
-                let drawer_task = match self.terminals.open_drawer().filter(|_| opening_drawer) {
+                match self.terminals.open_drawer().filter(|_| opening_drawer) {
                     Some(terminal::Drawer::Notes) => {
-                        self.notes.set_hosts(self.hosts.note_hosts());
-                        Task::none()
+                        self.scope_terminal_notes();
                     }
-                    Some(terminal::Drawer::Commands) => {
-                        self.commands
-                            .set_terminal_target(self.terminals.command_target());
-                        Task::none()
-                    }
-                    Some(terminal::Drawer::Files) if self.page.terminal().is_some() => {
-                        self.files.enter().map(Message::Files)
-                    }
-                    _ => Task::none(),
-                };
+                    Some(terminal::Drawer::Commands) => self.commands.open_picker(),
+                    _ => {}
+                }
                 return Task::batch([
                     task.map(Message::Terminal),
-                    drawer_task,
-                    self.navigate_terminal(navigation),
+                    match navigation {
+                        Navigation::Stay => self.sync_drawer_files(opening_drawer),
+                        _ => self.navigate_terminal(navigation),
+                    },
                     self.refresh_file_connection(),
                 ]);
             }
@@ -568,6 +606,8 @@ impl Desktop {
             }
             Message::Search(message) => return self.search_update(message),
             Message::Escape if self.search.is_open() => self.search.close(),
+            Message::Escape
+                if self.page.terminal().is_some() && self.terminals.dismiss_process_menu() => {}
             Message::Escape if self.terminals.renaming() => {
                 return self.update(Message::Terminal(terminal::Message::TabRenameCancel));
             }
@@ -575,6 +615,13 @@ impl Desktop {
             Message::Escape if self.terminals.has_paste_prompt() => self.terminals.discard_paste(),
             Message::Escape if self.terminals.has_prompt() => {
                 return self.update(Message::Terminal(terminal::Message::CancelSshPrompt));
+            }
+            Message::Escape
+                if self.page.terminal().is_some()
+                    && self.terminals.open_drawer() == Some(terminal::Drawer::Files)
+                    && self.drawer_files.has_independent() =>
+            {
+                self.drawer_files.cancel_independent()
             }
             Message::Escape if self.page == Page::Files && self.files.has_independent() => {
                 self.files.cancel_independent()
@@ -685,6 +732,68 @@ impl Desktop {
                 self.terminals.set_theme(next.light);
             }
         }
+    }
+
+    fn sync_drawer_files(&mut self, reconnect: bool) -> Task<Message> {
+        if self.terminals.open_drawer() != Some(terminal::Drawer::Files) {
+            return Task::none();
+        }
+        let Some(id) = self.page.terminal() else {
+            return Task::none();
+        };
+        let host = self.terminals.session_host(id);
+        let changed = self.file_session != Some(id) || self.drawer_files.remote_host() != host;
+        if changed {
+            self.file_session = Some(id);
+            self.drawer_files.bind_terminal(host);
+        }
+        let cwd = self.terminals.session_directory(id);
+        let follow = self
+            .drawer_files
+            .follow_directory(cwd, changed || reconnect)
+            .map(Message::DrawerFiles);
+        let Some(host) = host else {
+            if cwd.is_none() && (changed || reconnect) {
+                return self
+                    .drawer_files
+                    .update(files::Message::Refresh)
+                    .map(Message::DrawerFiles);
+            }
+            return follow;
+        };
+        Task::batch([
+            follow,
+            self.sync_drawer_remote(id, host, changed || reconnect),
+        ])
+    }
+
+    fn sync_drawer_remote(&mut self, id: u64, host: i64, reconnect: bool) -> Task<Message> {
+        if cfg!(windows) {
+            if reconnect
+                && !self.drawer_files.remote_progress()
+                && let Some((endpoint, route, credential, title)) = self.hosts.sftp_details(host)
+            {
+                return self
+                    .drawer_files
+                    .connect_independent(endpoint, route, credential, title)
+                    .map(Message::DrawerFiles);
+            }
+            return Task::none();
+        }
+        let target = self.terminals.session_files(id);
+        if self.drawer_files.remote_progress() {
+            return self
+                .drawer_files
+                .check_remote(target, true)
+                .map(Message::DrawerFiles);
+        }
+        if let Some(target) = target {
+            return self
+                .drawer_files
+                .attach_remote(target)
+                .map(Message::DrawerFiles);
+        }
+        Task::none()
     }
 
     fn file_target(&self, host: i64) -> Option<crate::system::transfer::sftp::Target> {
@@ -865,12 +974,12 @@ impl Desktop {
             Navigation::Select(id) => {
                 if let Some(focus) = self.terminals.focus(id) {
                     self.page = Page::Terminal(id);
-                    if self.terminals.open_drawer() == Some(terminal::Drawer::Commands) {
-                        self.commands
-                            .set_terminal_target(self.terminals.command_target());
+                    if self.terminals.open_drawer() == Some(terminal::Drawer::Notes) {
+                        self.scope_terminal_notes();
                     }
                     return Task::batch([
                         focus.map(Message::Terminal),
+                        self.sync_drawer_files(false),
                         self.terminals
                             .refresh_monitor_if_changed(Some(id))
                             .map(Message::Terminal),
@@ -991,28 +1100,59 @@ impl Desktop {
             .into()
     }
 
-    fn terminal_drawer(&self) -> Option<Element<'_, Message>> {
+    fn note_host(&self) -> Option<&str> {
+        self.terminals
+            .session_host(self.page.terminal()?)
+            .and_then(|id| self.hosts.note_host_id(id))
+    }
+
+    fn scope_terminal_notes(&mut self) {
+        self.notes.set_hosts(self.hosts.note_hosts());
+        let host = self.note_host().unwrap_or(notes::LOCAL_HOST).to_owned();
+        self.notes.set_scope(Some(&host));
+    }
+
+    fn terminal_drawer(&self, drawer: Option<terminal::Drawer>) -> Option<Element<'_, Message>> {
         if !self.terminals.drawer_rendering() {
             return None;
         }
-        Some(match self.terminals.drawer() {
+        Some(match drawer? {
             terminal::Drawer::Monitor => return None,
-            terminal::Drawer::Notes => self.notes.view().map(Message::Notes),
-            terminal::Drawer::Commands => self.commands.view().map(Message::Commands),
-            terminal::Drawer::Files => self
-                .files
-                .view(
-                    self.hosts
-                        .file_hosts()
-                        .map(|(id, name)| files::HostChoice {
-                            id,
-                            name: name.to_owned(),
-                        })
-                        .collect(),
-                )
-                .map(Message::Files),
+            terminal::Drawer::Notes => self.notes.terminal_view().map(Message::Notes),
+            terminal::Drawer::Commands => {
+                let id = self.page.terminal()?;
+                self.commands
+                    .picker_view()
+                    .map(move |message| Message::DrawerCommand(id, message))
+            }
+            terminal::Drawer::Files => {
+                let host = self
+                    .page
+                    .terminal()
+                    .and_then(|id| self.terminals.session_host(id));
+                match host {
+                    Some(id) if self.file_session == self.page.terminal() => self
+                        .drawer_files
+                        .terminal_view(
+                            files::HostChoice {
+                                id,
+                                name: self
+                                    .hosts
+                                    .host_name(id)
+                                    .unwrap_or_else(|| crate::i18n::localize("SSH 主机")),
+                            },
+                            self.terminals.width_for(terminal::Drawer::Files),
+                        )
+                        .map(Message::DrawerFiles),
+                    None if self.file_session == self.page.terminal() => self
+                        .drawer_files
+                        .terminal_local_view(self.terminals.width_for(terminal::Drawer::Files))
+                        .map(Message::DrawerFiles),
+                    _ => iced::widget::Space::new().into(),
+                }
+            }
             terminal::Drawer::Ai => self.assistant.view(
-                self.terminals.drawer_width() >= 600.0,
+                self.terminals.width_for(terminal::Drawer::Ai) >= 600.0,
                 Message::Assistant,
                 iced::widget::Space::new().into(),
             ),
@@ -1053,7 +1193,10 @@ impl Desktop {
                     &self.commands,
                     self.settings.shortcuts().terminal(),
                     Message::Terminal,
-                    self.terminal_drawer(),
+                    [
+                        self.terminal_drawer(self.terminals.outgoing_drawer()),
+                        self.terminal_drawer(Some(self.terminals.drawer())),
+                    ],
                 )
                 .unwrap_or_else(|| self.hosts.view(status_elapsed).map(Message::Hosts)),
             Page::Files => self

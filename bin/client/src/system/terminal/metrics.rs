@@ -102,3 +102,114 @@ fn run(mut command: Command, allow_partial: bool) -> Result<String, String> {
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProcessAction {
+    Details,
+    Terminate,
+    Stop,
+    Resume,
+    Kill,
+}
+
+impl Target {
+    pub(crate) fn process_action(
+        &self,
+        pid: u32,
+        start: u64,
+        action: ProcessAction,
+    ) -> Result<String, String> {
+        if pid == 0 || (pid == 1 && action != ProcessAction::Details) {
+            return Err("无法操作系统初始进程".into());
+        }
+        let operation = match action {
+            ProcessAction::Details => "DETAILS",
+            ProcessAction::Terminate => "TERM",
+            ProcessAction::Stop => "STOP",
+            ProcessAction::Resume => "CONT",
+            ProcessAction::Kill => "KILL",
+        };
+        // Strip through the final ')' since comm can contain spaces and parentheses.
+        // Field 22 is the start time, the same identity used by the CPU sampler.
+        let script = r#"
+pid=$1
+expected=$2
+op=$3
+stat=$(cat /proc/$pid/stat 2>/dev/null) || { echo gone; exit; }
+set -f
+set -- ${stat##*) }
+[ "${20}" = "$expected" ] || { echo gone; exit; }
+if [ "$op" = DETAILS ]; then
+    echo details
+    ps -ww -p "$pid" -o user=,ppid=,stat=,etime=,args= | head -c 4096
+elif kill -"$op" "$pid" 2>/dev/null; then
+    echo sent
+else
+    echo denied
+fi"#;
+        let output = self
+            .call(
+                "sh",
+                &[
+                    "-c",
+                    script,
+                    "oshell",
+                    &pid.to_string(),
+                    &start.to_string(),
+                    operation,
+                ],
+                false,
+            )
+            .ok_or("进程操作失败，请检查连接和系统支持。")?;
+        match output.trim() {
+            "sent" => Ok("信号已发送".into()),
+            "gone" => Err("进程已退出或 PID 已被复用。".into()),
+            "denied" => Err("进程已退出或当前用户没有操作权限。".into()),
+            value => value
+                .strip_prefix("details\n")
+                .map(|s| s.chars().filter(|c| !c.is_control()).collect())
+                .ok_or_else(|| "无法读取进程详情。".into()),
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn process_actions_check_identity_and_control_a_disposable_child() {
+    use ProcessAction::*;
+    use std::os::unix::process::ExitStatusExt;
+    for (action, signal) in [(Terminate, 15), (Kill, 9)] {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        let result = std::panic::catch_unwind(|| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+            let start = stat
+                .split_whitespace()
+                .nth(21)
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+            let send = |action| Target::Local.process_action(pid, start, action).unwrap();
+            assert!(
+                Target::Local
+                    .process_action(pid, start + 1, Terminate)
+                    .is_err()
+            );
+            assert!(send(Details).contains("sleep"));
+            send(Stop);
+            assert!(
+                std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .unwrap()
+                    .contains(") T ")
+            );
+            send(Resume);
+            send(action);
+        });
+        if result.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait().unwrap();
+        result.unwrap();
+        assert_eq!(status.signal(), Some(signal));
+    }
+}

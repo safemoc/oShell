@@ -30,6 +30,76 @@ pub(super) fn render(state: &Commands) -> Element<'_, Message> {
         .into()
 }
 
+pub(super) fn picker(state: &Commands) -> Element<'_, Message> {
+    let mut list = column![].spacing(3).width(Fill);
+    let visible = state.visible();
+    for snippet in &visible {
+        list = list.push(snippet_card(state, snippet, false));
+    }
+    if visible.is_empty() {
+        list = list.push(caption("没有匹配的命令"));
+    }
+    let mut body = column![
+        row![
+            heading("命令库").width(Fill),
+            plain("收藏", Message::Filter(Filter::Favorites)),
+            plain("最近使用", Message::Filter(Filter::Recent)),
+            plain("全部命令", Message::Filter(Filter::Library))
+        ]
+        .align_y(Center)
+        .spacing(3),
+        field("搜索命令", &state.query, Message::Search),
+        scrollable(list).height(Fill),
+    ]
+    .spacing(9)
+    .width(Fill)
+    .height(Fill);
+    if let Some(s) = state.current() {
+        let mut preview = column![raw_heading(&s.name)].spacing(7);
+        for (i, (name, value)) in state.variables.iter().enumerate() {
+            preview = preview.push(
+                row![
+                    raw_heading(name).width(88),
+                    field(name, value, move |value| Message::Variable(i, value))
+                ]
+                .align_y(Center)
+                .spacing(6),
+            );
+        }
+        preview = preview.push(
+            container(raw_text(state.preview(&s.command)).wrapping(Wrapping::WordOrGlyph))
+                .padding(10)
+                .width(Fill)
+                .style(|t| surface(t, PREVIEW, 7)),
+        );
+        body = body.push(container(scrollable(preview).height(iced::Shrink)).max_height(224));
+        if let Some(notice) = state.notice {
+            body = body.push(caption(notice));
+        }
+        body = body.push(
+            row![
+                action("复制", Message::Copy, state.ready(), false),
+                Space::new().width(Fill),
+                action(
+                    "粘贴到终端",
+                    Message::TerminalAction(false),
+                    state.ready(),
+                    false
+                ),
+                action(
+                    "直接执行",
+                    Message::TerminalAction(true),
+                    state.ready(),
+                    true
+                ),
+            ]
+            .spacing(6)
+            .align_y(Center),
+        );
+    }
+    style::panel::pane(container(body).padding(12))
+}
+
 fn sidebar(state: &Commands, narrow: bool) -> Element<'_, Message> {
     let nav = |label: String, symbol, filter| {
         let count = state
@@ -113,6 +183,7 @@ fn sidebar(state: &Commands, narrow: bool) -> Element<'_, Message> {
 
 fn title(state: &Commands) -> String {
     match state.filter {
+        Filter::Library => crate::i18n::localize("命令库"),
         Filter::All => crate::i18n::localize("全部片段"),
         Filter::Favorites => crate::i18n::localize("收藏"),
         Filter::Recent => crate::i18n::localize("最近使用"),

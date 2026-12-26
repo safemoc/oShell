@@ -33,6 +33,7 @@ pub(crate) struct Snippet {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Filter {
+    Library,
     All,
     Favorites,
     Recent,
@@ -319,6 +320,7 @@ impl Commands {
 
     fn scope(&self, item: &Snippet, filter: Filter) -> bool {
         match filter {
+            Filter::Library => true,
             Filter::All => !item.builtin,
             Filter::Favorites => item.favorite,
             Filter::Recent => self.recent.contains(&item.id),
@@ -446,7 +448,43 @@ impl Commands {
             && self.variables.iter().all(|(_, v)| !v.trim().is_empty())
     }
 
+    pub(crate) fn open_picker(&mut self) {
+        self.query.clear();
+        self.filter = Filter::Library;
+        self.notice = None;
+        self.armed = false;
+        self.menu = None;
+        self.select(None);
+    }
+
+    pub(crate) fn picker_view(&self) -> Element<'_, Message> {
+        view::picker(self)
+    }
+
+    pub(crate) fn picker_value(&mut self, execute: bool) -> Option<String> {
+        if !self.ready() {
+            return None;
+        }
+        let value = self.preview(&self.current()?.command);
+        if execute && !is_single_line(&value) {
+            self.notice = Some("请复制多行或包含控制字符的命令，再到终端确认");
+            return None;
+        }
+        self.notice = None;
+        self.mark_recent();
+        Some(value)
+    }
+
+    pub(crate) fn picker_unavailable(&mut self) {
+        self.notice = Some("当前终端不可用");
+    }
+
     pub(crate) fn set_terminal_target(&mut self, target: Option<(u64, String)>) {
+        if self.filter == Filter::Library {
+            self.filter = Filter::Templates;
+            self.query.clear();
+            self.refresh_selection();
+        }
         self.current_terminal = target;
         if self.current_terminal.is_none() {
             self.use_new_local = true;
@@ -773,6 +811,33 @@ mod tests {
     fn apply(state: &mut Commands, msg: Message) {
         drop(state.update(msg));
     }
+    #[test]
+    fn picker_uses_the_selected_preview_and_never_opens_a_new_terminal() {
+        let mut state = Commands::default();
+        state.open_picker();
+        assert!(state.picker_value(false).is_none());
+        let id = state.snippets.len();
+        state.snippets.push(Snippet {
+            id,
+            name: "测试片段".into(),
+            command: "echo {{value}}".into(),
+            description: String::new(),
+            category: 0,
+            favorite: false,
+            builtin: false,
+        });
+        apply(&mut state, Message::Search("测试片段".into()));
+        assert_eq!(state.visible().len(), 1);
+        apply(&mut state, Message::Select(id));
+        assert!(state.picker_value(true).is_none());
+        apply(&mut state, Message::Variable(0, "hello".into()));
+        assert_eq!(state.picker_value(false).as_deref(), Some("echo hello"));
+        assert_eq!(state.picker_value(true).as_deref(), Some("echo hello"));
+        apply(&mut state, Message::Variable(0, "a\nb".into()));
+        assert!(state.picker_value(true).is_none());
+        assert_eq!(state.picker_value(false).as_deref(), Some("echo a\nb"));
+    }
+
     #[test]
     fn category_search_and_empty_selection() {
         let mut state = Commands::default();

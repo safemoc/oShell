@@ -1333,6 +1333,10 @@ pub(super) static STRINGS: &[(&str, &str)] = &[
         "当前系统：{} / {} · {}版",
         "Current system: {} / {} · {} edition",
     ),
+    (
+        "当前终端未关联已保存的主机。",
+        "This terminal is not linked to a saved host.",
+    ),
     ("当前终端不可用", "Current terminal unavailable"),
     (
         "当前结果没有可导出的列。",
@@ -1942,6 +1946,52 @@ pub(super) static STRINGS: &[(&str, &str)] = &[
     ("暂无规则", "No rules yet"),
     ("暖灰", "Warm Gray"),
     ("更多操作", "More actions"),
+    ("更多操作  ›", "More actions  ›"),
+    ("父进程 PID", "Parent PID"),
+    ("进程状态", "Process state"),
+    ("运行时长", "Elapsed time"),
+    (
+        "点击连接，浏览当前主机的远程文件。",
+        "Connect to browse files on this host.",
+    ),
+    ("直接执行", "Run now"),
+    ("本机笔记", "Local notes"),
+    ("返回列表", "Back to list"),
+    ("全部命令", "All commands"),
+    ("复制 PID", "Copy PID"),
+    ("结束进程", "End process"),
+    ("暂停", "Pause"),
+    ("强制结束", "Force kill"),
+    ("强制结束进程？", "Force kill process?"),
+    ("结束进程？", "End process?"),
+    ("进程详情", "Process details"),
+    ("进程操作", "Process action"),
+    (
+        "将发送 SIGKILL，进程无法保存未写入的数据。",
+        "SIGKILL stops the process immediately. Unsaved data will be lost.",
+    ),
+    (
+        "将发送 SIGTERM，请求进程清理资源后退出。",
+        "SIGTERM asks the process to clean up and exit.",
+    ),
+    ("处理中…", "Working…"),
+    (
+        "进程操作失败，请检查连接和系统支持。",
+        "Process action failed. Check the connection and system support.",
+    ),
+    (
+        "进程已退出或 PID 已被复用。",
+        "The process exited or the PID was reused.",
+    ),
+    (
+        "进程已退出或当前用户没有操作权限。",
+        "The process exited or permission was denied.",
+    ),
+    ("无法读取进程详情。", "Could not read process details."),
+    (
+        "无法操作系统初始进程",
+        "Cannot signal the system init process",
+    ),
     ("更改未应用", "Changes not applied"),
     (
         "最多保存 {MAX_RULES} 条规则",

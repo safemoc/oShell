@@ -1,3 +1,4 @@
+pub(crate) mod directory;
 pub(crate) mod metrics;
 
 use std::{
@@ -14,42 +15,41 @@ use iced_term::{
 
 use crate::config;
 
-pub(crate) struct BashPrompt {
+pub(crate) struct ShellHook {
     _startup: Option<tempfile::NamedTempFile>,
     pub(crate) marker: String,
+    pub(crate) tracks_input: bool,
 }
 
-pub(crate) fn remote_prompt(marker: String) -> BashPrompt {
-    BashPrompt {
+pub(crate) fn session_hook(marker: String) -> ShellHook {
+    ShellHook {
         _startup: None,
+        tracks_input: false,
         marker,
     }
 }
 
-fn bash_prompt() -> io::Result<BashPrompt> {
+fn bash_prompt() -> io::Result<(Vec<String>, ShellHook)> {
     let mut startup = tempfile::NamedTempFile::new_in(super::temporary_directory())?;
     let marker = format!("oshell-prompt-{}", uuid::Uuid::new_v4());
     writeln!(startup, "[[ ! -r ~/.bashrc ]] || source ~/.bashrc")?;
-    writeln!(startup, "if (( BASH_VERSINFO[0] >= 5 )); then")?;
-    writeln!(
-        startup,
-        r"  __oshell_prompt_suffix='\[\e]2;{marker}:ready\a\]'"
-    )?;
-    writeln!(
-        startup,
-        "  __oshell_prompt() {{ [[ $PS1 == *\"$__oshell_prompt_suffix\" ]] || PS1+=\"$__oshell_prompt_suffix\"; }}"
-    )?;
-    writeln!(startup, "  PROMPT_COMMAND+=(__oshell_prompt)")?;
-    writeln!(startup, r#"  PS0=$'\e]2;{marker}:busy\a'"${{PS0-}}""#)?;
-    writeln!(startup, "fi")?;
+    startup.write_all(directory::bash(&marker).as_bytes())?;
     startup.flush()?;
-    Ok(BashPrompt {
-        _startup: Some(startup),
-        marker,
-    })
+    let args = vec![
+        "--rcfile".into(),
+        startup.path().to_string_lossy().into_owned(),
+    ];
+    Ok((
+        args,
+        ShellHook {
+            _startup: Some(startup),
+            marker,
+            tracks_input: true,
+        },
+    ))
 }
 
-pub(crate) fn open_local(id: u64) -> io::Result<(Terminal, Option<BashPrompt>)> {
+pub(crate) fn open_local(id: u64) -> io::Result<(Terminal, Option<ShellHook>)> {
     let (shell_variable, fallback_shell) = if cfg!(windows) {
         ("ComSpec", "cmd.exe")
     } else {
@@ -64,23 +64,31 @@ pub(crate) fn open_local(id: u64) -> io::Result<(Terminal, Option<BashPrompt>)> 
     if env::var_os("CLICOLOR").is_none() && env::var_os("NO_COLOR").is_none() {
         environment.insert("CLICOLOR".into(), "1".into());
     }
-    let hook = (!cfg!(windows)
-        && Path::new(&program)
-            .file_name()
-            .is_some_and(|name| name == "bash"))
-    .then(|| bash_prompt().ok())
-    .flatten();
-    let args = hook.as_ref().map_or_else(Vec::new, |hook| {
-        vec![
-            "--rcfile".into(),
-            hook._startup
-                .as_ref()
-                .expect("local prompt hook has a startup file")
-                .path()
-                .to_string_lossy()
-                .into_owned(),
-        ]
-    });
+    let shell = Path::new(&program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if !cfg!(windows) {
+        environment.insert("SHELL".into(), program.clone());
+    }
+    let (args, hook) = if shell == "bash" && !cfg!(windows) {
+        let (args, hook) = bash_prompt()?;
+        (args, Some(hook))
+    } else {
+        let marker = format!("oshell-prompt-{}", uuid::Uuid::new_v4());
+        if cfg!(windows) && shell.eq_ignore_ascii_case("cmd.exe") {
+            let prompt = env::var("PROMPT").unwrap_or_else(|_| "$P$G".into());
+            environment.insert(
+                "PROMPT".into(),
+                format!("$E]2;{marker}:cwd:win:$P:end$E\\{prompt}"),
+            );
+            (Vec::new(), Some(session_hook(marker)))
+        } else if let Some(args) = directory::local_args(shell, &marker) {
+            (args, Some(session_hook(marker)))
+        } else {
+            (Vec::new(), None)
+        }
+    };
     open(id, program, args, environment).map(|terminal| (terminal, hook))
 }
 
