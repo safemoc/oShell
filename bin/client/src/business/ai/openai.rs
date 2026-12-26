@@ -1,6 +1,6 @@
 use crate::system::credentials::Secret;
-use reqwest::{Client, StatusCode, header::HeaderValue};
 use futures_util::{Sink, SinkExt};
+use reqwest::{Client, StatusCode, header::HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -84,8 +84,8 @@ impl SseDecoder {
                     self.done = true;
                     break;
                 }
-                let response: StreamResponse = serde_json::from_slice(&data)
-                    .map_err(|_| "无法解析模型流式响应。")?;
+                let response: StreamResponse =
+                    serde_json::from_slice(&data).map_err(|_| "无法解析模型流式响应。")?;
                 for choice in response.choices.into_iter().take(1) {
                     if let Some(delta) = choice.delta.content {
                         self.response_bytes = self.response_bytes.saturating_add(delta.len());
@@ -270,7 +270,10 @@ where
     let mut decoder = SseDecoder::default();
     while let Some(chunk) = response.chunk().await.map_err(network_error)? {
         for delta in decoder.push(&chunk)? {
-            updates.send(Event::Delta(delta)).await.map_err(|_| "回复已停止。")?;
+            updates
+                .send(Event::Delta(delta))
+                .await
+                .map_err(|_| "回复已停止。")?;
         }
         if decoder.done {
             break;
@@ -483,14 +486,18 @@ mod tests {
                 HeaderValue::from_static("Bearer test-only-not-a-key"),
                 request,
                 &mut tx,
-            ).await;
+            )
+            .await;
             drop(tx);
             use futures_util::StreamExt;
             let events: Vec<_> = rx.by_ref().collect().await;
             (result, events)
         });
         server.join().unwrap();
-        assert_eq!(result, (Ok(false), vec![Event::Delta("mock model reply".into())]));
+        assert_eq!(
+            result,
+            (Ok(false), vec![Event::Delta("mock model reply".into())])
+        );
     }
 
     #[test]

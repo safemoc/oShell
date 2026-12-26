@@ -46,7 +46,10 @@ pub(crate) fn ai_visibility() -> ExecutionVisibility {
 
 pub(crate) fn save_ai_visibility(value: ExecutionVisibility) -> Result<(), Box<dyn Error>> {
     save("ai", |values| {
-        values.insert("execution_visibility".into(), toml::Value::try_from(value).expect("AI visibility serializes"));
+        values.insert(
+            "execution_visibility".into(),
+            toml::Value::try_from(value).expect("AI visibility serializes"),
+        );
     })?;
     reload();
     Ok(())
@@ -567,7 +570,15 @@ fn replace_preferences_inner(
         current.remove("shortcuts");
     }
     let incoming: toml::Table = toml::to_string(&config)?.parse()?;
-    for section in ["appearance", "font", "terminal", "window", "renderer", "ui", "ai"] {
+    for section in [
+        "appearance",
+        "font",
+        "terminal",
+        "window",
+        "renderer",
+        "ui",
+        "ai",
+    ] {
         let target = current
             .entry(section.to_owned())
             .or_insert_with(|| toml::Value::Table(toml::Table::new()))
@@ -698,11 +709,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         fs::write(&path, "[external]\nkeep = true\n").unwrap();
-        assert_eq!(read_or_create(&path).unwrap().ai.execution_visibility, ExecutionVisibility::Implicit);
+        assert_eq!(
+            read_or_create(&path).unwrap().ai.execution_visibility,
+            ExecutionVisibility::Implicit
+        );
         save_at(&path, "ai", |values| {
-            values.insert("execution_visibility".into(), toml::Value::try_from(ExecutionVisibility::Explicit).unwrap());
-        }).unwrap();
-        assert_eq!(read_or_create(&path).unwrap().ai.execution_visibility, ExecutionVisibility::Explicit);
+            values.insert(
+                "execution_visibility".into(),
+                toml::Value::try_from(ExecutionVisibility::Explicit).unwrap(),
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            read_or_create(&path).unwrap().ai.execution_visibility,
+            ExecutionVisibility::Explicit
+        );
         let table: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
         assert_eq!(table["external"]["keep"].as_bool(), Some(true));
     }

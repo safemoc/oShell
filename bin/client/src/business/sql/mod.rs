@@ -250,6 +250,28 @@ impl Workspace {
                 }
                 out.extend(c.chars().filter(|c| !c.is_control()).take(128));
             }
+            // Keep a bounded preview of actual returned values, for local review;
+            // the user must explicitly attach and send the editable evidence.
+            out.push_str("\n返回值预览（可能含业务信息，发送前请核对）：\n");
+            for (i, row) in result.rows.iter().take(12).enumerate() {
+                out.push_str(&format!("{}: ", i + 1));
+                for (j, value) in row.iter().take(12).enumerate() {
+                    if j > 0 {
+                        out.push_str(" | ");
+                    }
+                    let clean: String =
+                        value.chars().filter(|c| !c.is_control()).take(96).collect();
+                    if out.len() + clean.len() > 8 * 1024 {
+                        out.push_str("\n[预览已截断]");
+                        return Ok(out);
+                    }
+                    out.push_str(&clean);
+                }
+                out.push('\n');
+            }
+            if result.rows.len() > 12 || result.columns.len() > 12 {
+                out.push_str("[仅显示前 12 行、12 列]");
+            }
             return Ok(out);
         }
         Err(self

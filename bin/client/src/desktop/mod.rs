@@ -484,7 +484,10 @@ impl Desktop {
             Message::Tools(message) => return self.tools.update(message).map(Message::Tools),
             Message::Assistant(ai::Message::AttachContext) => {
                 let context = self.ai_terminal_context();
-                return self.assistant.attach_context(context).map(Message::Assistant);
+                return self
+                    .assistant
+                    .attach_context(context)
+                    .map(Message::Assistant);
             }
             Message::Assistant(ai::Message::AttachTerminalSelection) => {
                 if let Some(context) = self.ai_terminal_context()
@@ -495,7 +498,7 @@ impl Desktop {
                         context.label, context.session, text
                     )).map(Message::Assistant);
                 }
-                self.assistant.local_tools.notice = Some("请先在当前终端中选中要分析的错误或输出。".into());
+                self.assistant.notify_missing_selection();
             }
             Message::Assistant(ai::Message::PrepareCommand) => {
                 let context = self.ai_terminal_context();
@@ -503,15 +506,25 @@ impl Desktop {
             }
             Message::Assistant(ai::Message::ConfirmCommand) => {
                 let context = self.ai_terminal_context();
-                let target = context.as_ref().and_then(|context| self.terminals.session_command_target(context.session));
+                let target = context
+                    .as_ref()
+                    .and_then(|context| self.terminals.session_command_target(context.session));
                 let terminals = &mut self.terminals;
-                return self.assistant.confirm_command(context, target, |id, command| terminals.assistant_start_visible(id, command)).map(Message::Assistant);
+                return self
+                    .assistant
+                    .confirm_command(context, target, |id, command| {
+                        terminals.assistant_start_visible(id, command)
+                    })
+                    .map(Message::Assistant);
             }
             Message::Assistant(ai::Message::PollVisible) => {
                 if let Some(token) = self.assistant.visible_token()
                     && let Some(result) = self.terminals.assistant_poll_visible(token)
                 {
-                    return self.assistant.finish_visible(token, result).map(Message::Assistant);
+                    return self
+                        .assistant
+                        .finish_visible(token, result)
+                        .map(Message::Assistant);
                 }
             }
             Message::Assistant(ai::Message::CancelCommand) => {
@@ -519,7 +532,10 @@ impl Desktop {
                     let result = self.terminals.assistant_cancel_visible(token);
                     self.assistant.cancelling_visible(token, result);
                 } else {
-                    return self.assistant.update(ai::Message::CancelCommand).map(Message::Assistant);
+                    return self
+                        .assistant
+                        .update(ai::Message::CancelCommand)
+                        .map(Message::Assistant);
                 }
             }
             Message::Assistant(ai::Message::Local(action)) => {
@@ -535,7 +551,8 @@ impl Desktop {
                 if done && self.assistant.local_tools.sql_running {
                     self.assistant.local_tools.sql_running = false;
                     if let Some(last) = &self.assistant.local_tools.sql_last {
-                        self.assistant.local_tools.sql_result = Some(self.sql.assistant_result(&last.target.id));
+                        self.assistant.local_tools.sql_result =
+                            Some(self.sql.assistant_result(&last.target.id));
                     }
                 }
                 return task;
@@ -1067,7 +1084,10 @@ impl Desktop {
             subscriptions.push(window::open_events().map(Message::MinimizeOnStartup));
         }
         if self.assistant.visible_token().is_some() {
-            subscriptions.push(iced::time::every(Duration::from_millis(150)).map(|_| Message::Assistant(ai::Message::PollVisible)));
+            subscriptions.push(
+                iced::time::every(Duration::from_millis(150))
+                    .map(|_| Message::Assistant(ai::Message::PollVisible)),
+            );
         }
         if self.mcp.running() {
             subscriptions.push(
@@ -1224,40 +1244,68 @@ impl Desktop {
     }
 
     fn ai_sql_target(&self) -> Option<ai::tools::SqlTarget> {
-        self.sql.assistant_target().filter(|(_, _, read_only)| self.assistant.agent_enabled() || *read_only).map(|(id, name, read_only)| ai::tools::SqlTarget { id, name, read_only })
+        self.sql
+            .assistant_target()
+            .filter(|(_, _, read_only)| self.assistant.agent_enabled() || *read_only)
+            .map(|(id, name, read_only)| ai::tools::SqlTarget {
+                id,
+                name,
+                read_only,
+            })
     }
 
     fn update_ai_tools(&mut self, action: ai::tools::Action) -> Task<Message> {
         use ai::tools::Action;
-        if !self.assistant.allows_local_action(&action) { return Task::none(); }
+        if !self.assistant.allows_local_action(&action) {
+            return Task::none();
+        }
         match action {
             Action::SaveNote => {
                 let (title, body, tags, scope) = {
                     let tools = &self.assistant.local_tools;
-                    (tools.title.clone(), tools.body.text(), tools.tags.clone(), tools.scope)
+                    (
+                        tools.title.clone(),
+                        tools.body.text(),
+                        tools.tags.clone(),
+                        tools.scope,
+                    )
                 };
                 let host = if scope {
                     if let Some(host) = self.note_host().map(str::to_owned) {
                         Some(host)
                     } else {
-                        self.assistant.local_tools.notice = Some("当前没有可关联的 SSH 主机。".into());
+                        self.assistant.local_tools.notice =
+                            Some("当前没有可关联的 SSH 主机。".into());
                         return Task::none();
                     }
-                } else { None };
+                } else {
+                    None
+                };
                 self.notes.set_hosts(self.hosts.note_hosts());
-                let result = self.notes.assistant_create(&title, &body, &tags, host.as_deref());
+                let result = self
+                    .notes
+                    .assistant_create(&title, &body, &tags, host.as_deref());
                 self.assistant.local_tools.saved(result, "笔记");
             }
             Action::SaveCommand => {
                 let tools = &self.assistant.local_tools;
-                let result = self.commands.assistant_record(&tools.title, &tools.body.text(), &tools.tags);
+                let result =
+                    self.commands
+                        .assistant_record(&tools.title, &tools.body.text(), &tools.tags);
                 self.assistant.local_tools.saved(result, "命令");
             }
             Action::AttachMonitor => {
-                let result = self.ai_terminal_context().ok_or("请在目标终端中打开 AI 助手。".to_owned())
+                let result = self
+                    .ai_terminal_context()
+                    .ok_or("请在目标终端中打开 AI 助手。".to_owned())
                     .and_then(|context| self.terminals.assistant_monitor_summary(context.session));
                 match result {
-                    Ok(summary) => return self.assistant.append_evidence(&format!("[当前终端监控快照]\n{summary}")).map(Message::Assistant),
+                    Ok(summary) => {
+                        return self
+                            .assistant
+                            .append_evidence(&format!("[当前终端监控快照]\n{summary}"))
+                            .map(Message::Assistant);
+                    }
                     Err(error) => self.assistant.local_tools.notice = Some(error),
                 }
             }
@@ -1275,7 +1323,9 @@ impl Desktop {
                             self.assistant.local_tools.sql_last = Some(review);
                             self.assistant.local_tools.sql_running = true;
                             self.assistant.local_tools.sql_result = None;
-                            self.assistant.local_tools.notice = Some("SQL 已提交至当前数据库工作台。完成后可查看并带入真实结果。".into());
+                            self.assistant.local_tools.notice = Some(
+                                "SQL 已提交至当前数据库工作台。完成后可查看并带入真实结果。".into(),
+                            );
                             return task.map(Message::Sql);
                         }
                         Err(error) => self.assistant.local_tools.notice = Some(error),
@@ -1284,15 +1334,39 @@ impl Desktop {
             }
             Action::AttachSqlResult => {
                 if let Some(last) = &self.assistant.local_tools.sql_last {
-                    if self.assistant.local_tools.sql_running { return Task::none(); }
-                    let result = self.assistant.local_tools.sql_result.clone().unwrap_or_else(|| self.sql.assistant_result(&last.target.id));
-                    let outcome = if result.is_ok() { "已成功返回" } else { "未确认成功" };
-                    let result = match result { Ok(text) | Err(text) => text };
-                    let evidence = format!("[实际 SQL 执行记录]\n数据库：{}\n语句：\n{}\n状态：{}\n{result}", last.target.name, last.query, outcome);
-                    return self.assistant.append_evidence(&evidence).map(Message::Assistant);
+                    if self.assistant.local_tools.sql_running {
+                        return Task::none();
+                    }
+                    let result = self
+                        .assistant
+                        .local_tools
+                        .sql_result
+                        .clone()
+                        .unwrap_or_else(|| self.sql.assistant_result(&last.target.id));
+                    let outcome = if result.is_ok() {
+                        "已成功返回"
+                    } else {
+                        "未确认成功"
+                    };
+                    let result = match result {
+                        Ok(text) | Err(text) => text,
+                    };
+                    let evidence = format!(
+                        "[实际 SQL 执行记录]\n数据库：{}\n语句：\n{}\n状态：{}\n{result}",
+                        last.target.name, last.query, outcome
+                    );
+                    return self
+                        .assistant
+                        .append_evidence(&evidence)
+                        .map(Message::Assistant);
                 }
             }
-            _ => return self.assistant.update(ai::Message::Local(action)).map(Message::Assistant),
+            _ => {
+                return self
+                    .assistant
+                    .update(ai::Message::Local(action))
+                    .map(Message::Assistant);
+            }
         }
         Task::none()
     }
@@ -1308,10 +1382,18 @@ impl Desktop {
         let target = self.terminals.session_command_target(id);
         let label = match (self.terminals.session_host(id), &target) {
             (host, Some(crate::system::terminal::metrics::Target::Remote { endpoint, .. })) => {
-                let name = host.and_then(|host| self.hosts.host_name(host)).unwrap_or_else(|| crate::i18n::localize("SSH 主机"));
-                format!("{name} · {}@{}:{}", endpoint.user, endpoint.address, endpoint.port)
+                let name = host
+                    .and_then(|host| self.hosts.host_name(host))
+                    .unwrap_or_else(|| crate::i18n::localize("SSH 主机"));
+                format!(
+                    "{name} · {}@{}:{}",
+                    endpoint.user, endpoint.address, endpoint.port
+                )
             }
-            (Some(host), _) => self.hosts.host_name(host).unwrap_or_else(|| crate::i18n::localize("SSH 主机")),
+            (Some(host), _) => self
+                .hosts
+                .host_name(host)
+                .unwrap_or_else(|| crate::i18n::localize("SSH 主机")),
             _ => crate::i18n::localize("本机终端"),
         };
         Some(ai::TerminalContext {
