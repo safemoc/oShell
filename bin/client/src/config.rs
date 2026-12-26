@@ -23,6 +23,33 @@ struct Config {
     hosts: HostPreferences,
     renderer: RendererPreferences,
     ui: UiPreferences,
+    ai: AiPreferences,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExecutionVisibility {
+    #[default]
+    Explicit,
+    Implicit,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(default)]
+struct AiPreferences {
+    execution_visibility: ExecutionVisibility,
+}
+
+pub(crate) fn ai_visibility() -> ExecutionVisibility {
+    startup().ai.execution_visibility
+}
+
+pub(crate) fn save_ai_visibility(value: ExecutionVisibility) -> Result<(), Box<dyn Error>> {
+    save("ai", |values| {
+        values.insert("execution_visibility".into(), toml::Value::try_from(value).expect("AI visibility serializes"));
+    })?;
+    reload();
+    Ok(())
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -509,12 +536,16 @@ pub(crate) fn import_preferences(path: &Path) -> Result<(), Box<dyn Error>> {
         return Err(io::Error::other("配置文件超过 64 KiB").into());
     }
     let active = config_path().ok_or_else(|| io::Error::other("找不到配置目录"))?;
-    replace_preferences(&active, parse(&input)?)
+    replace_preferences(&active, parse(&input)?)?;
+    reload();
+    Ok(())
 }
 
 pub(crate) fn reset_preferences() -> Result<(), Box<dyn Error>> {
     let active = config_path().ok_or_else(|| io::Error::other("找不到配置目录"))?;
-    replace_preferences_inner(&active, Config::default(), true)
+    replace_preferences_inner(&active, Config::default(), true)?;
+    reload();
+    Ok(())
 }
 
 fn replace_preferences(path: &Path, config: Config) -> Result<(), Box<dyn Error>> {
@@ -536,7 +567,7 @@ fn replace_preferences_inner(
         current.remove("shortcuts");
     }
     let incoming: toml::Table = toml::to_string(&config)?.parse()?;
-    for section in ["appearance", "font", "terminal", "window", "renderer", "ui"] {
+    for section in ["appearance", "font", "terminal", "window", "renderer", "ui", "ai"] {
         let target = current
             .entry(section.to_owned())
             .or_insert_with(|| toml::Value::Table(toml::Table::new()))
@@ -661,6 +692,20 @@ fn validate_font(font: &Typography) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ai_visibility_is_explicit_by_default_and_persists_without_overwriting_other_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[external]\nkeep = true\n").unwrap();
+        assert_eq!(read_or_create(&path).unwrap().ai.execution_visibility, ExecutionVisibility::Explicit);
+        save_at(&path, "ai", |values| {
+            values.insert("execution_visibility".into(), toml::Value::try_from(ExecutionVisibility::Implicit).unwrap());
+        }).unwrap();
+        assert_eq!(read_or_create(&path).unwrap().ai.execution_visibility, ExecutionVisibility::Implicit);
+        let table: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert_eq!(table["external"]["keep"].as_bool(), Some(true));
+    }
 
     #[test]
     fn highlight_rule_toml_roundtrip_does_not_replace_other_preferences() {

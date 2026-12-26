@@ -78,6 +78,7 @@ impl Section {
 
 const BASIC_GROUPS: &[(&str, &[&str])] = &[
     ("终端", &["多行粘贴", "高亮设置"]),
+    ("AI 助手", &["执行过程显示"]),
     ("主题与语言", &["应用主题", "界面强调色", "界面语言"]),
     ("启动与功能入口", &["开机启动", "直接退出", "GPU 硬件加速"]),
     (
@@ -111,6 +112,7 @@ pub(crate) enum Message {
     Startup(Startup),
     Gpu(crate::config::GpuMode),
     Language(Language),
+    AiVisibility(crate::config::ExecutionVisibility),
     CloseBehavior(CloseBehavior),
     ConfigPath(String),
     ShortcutEdited(ShortcutAction, String),
@@ -288,6 +290,12 @@ impl Settings {
                         crate::i18n::set_language(value);
                         "已保存，立即生效。".into()
                     }
+                    Err(error) => format!("未保存：{error}"),
+                };
+            }
+            Message::AiVisibility(value) => {
+                self.config_notice = match crate::config::save_ai_visibility(value) {
+                    Ok(()) => "已保存，立即生效。".into(),
                     Err(error) => format!("未保存：{error}"),
                 };
             }
@@ -697,6 +705,20 @@ impl Settings {
                     self.background.view(entry).map(Message::Background)
                 }
                 "多行粘贴" => paste_view(paste),
+                "执行过程显示" => {
+                    use crate::config::{ExecutionVisibility, ai_visibility};
+                    column![
+                        heading("AI 助手 · 执行过程显示"),
+                        caption("显式模式展示命令、状态和结果；隐式模式默认折叠命令与原始输出，可查看执行日志。两种模式都保留操作确认。"),
+                        row![
+                            button(ui_text("显式模式")).style(if ai_visibility() == ExecutionVisibility::Explicit { selected } else { secondary })
+                                .padding([7,10]).on_press(Message::AiVisibility(ExecutionVisibility::Explicit)),
+                            button(ui_text("隐式模式")).style(if ai_visibility() == ExecutionVisibility::Implicit { selected } else { secondary })
+                                .padding([7,10]).on_press(Message::AiVisibility(ExecutionVisibility::Implicit)),
+                        ].spacing(8),
+                        caption(&self.config_notice),
+                    ].spacing(12).into()
+                }
                 "开机启动" => self.startup_view(),
                 "直接退出" => self.close_behavior_view(),
                 "GPU 硬件加速" => column![

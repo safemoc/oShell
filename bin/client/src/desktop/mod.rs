@@ -482,6 +482,19 @@ impl Desktop {
             }
             Message::Notes(message) => return self.notes.update(message).map(Message::Notes),
             Message::Tools(message) => return self.tools.update(message).map(Message::Tools),
+            Message::Assistant(ai::Message::AttachContext) => {
+                let context = self.ai_terminal_context();
+                return self.assistant.attach_context(context).map(Message::Assistant);
+            }
+            Message::Assistant(ai::Message::PrepareCommand) => {
+                let context = self.ai_terminal_context();
+                self.assistant.prepare_command(context);
+            }
+            Message::Assistant(ai::Message::ConfirmCommand) => {
+                let context = self.ai_terminal_context();
+                let target = context.as_ref().and_then(|context| self.terminals.session_command_target(context.session));
+                return self.assistant.confirm_command(context, target).map(Message::Assistant);
+            }
             Message::Assistant(message) => {
                 return self.assistant.update(message).map(Message::Assistant);
             }
@@ -1085,6 +1098,7 @@ impl Desktop {
             !self.mcp_panel || !compact,
             Message::Assistant,
             self.mcp.badge(self.mcp_panel).map(Message::Mcp),
+            None,
         );
         let mut content = row![chat];
         if self.mcp_panel {
@@ -1155,7 +1169,28 @@ impl Desktop {
                 self.terminals.width_for(terminal::Drawer::Ai) >= 600.0,
                 Message::Assistant,
                 iced::widget::Space::new().into(),
+                self.ai_terminal_context(),
             ),
+        })
+    }
+
+    fn ai_terminal_context(&self) -> Option<ai::TerminalContext> {
+        if self.terminals.open_drawer() != Some(terminal::Drawer::Ai) {
+            return None;
+        }
+        let id = self.page.terminal()?;
+        if !self.terminals.has_session(id) {
+            return None;
+        }
+        let label = match self.terminals.session_host(id) {
+            Some(host) => self.hosts.host_name(host).unwrap_or_else(|| crate::i18n::localize("SSH 主机")),
+            None => crate::i18n::localize("本机终端"),
+        };
+        Some(ai::TerminalContext {
+            session: id,
+            label,
+            directory: self.terminals.session_directory(id).map(str::to_owned),
+            remote_ready: self.terminals.session_command_target(id).is_some(),
         })
     }
 

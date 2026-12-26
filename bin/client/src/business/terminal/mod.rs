@@ -1713,6 +1713,18 @@ impl Terminals {
             .map(|(request, _)| request.saved_host())
     }
 
+    /// Only the exact currently selected, already authenticated SSH session is
+    /// eligible for commands approved in the local AI assistant.
+    pub(crate) fn session_command_target(&self, active: u64) -> Option<Target> {
+        let session = self.sessions.iter().find(|s| s.terminal.id == active)?;
+        let (request, ssh) = session.ssh.as_ref()?;
+        if ssh.pending {
+            return None;
+        }
+        let socket = ssh.monitor_socket().filter(|path| path.exists())?;
+        Some(Target::Remote { socket, endpoint: request.endpoint.clone() })
+    }
+
     pub(crate) fn session_files(
         &self,
         active: u64,
