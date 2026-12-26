@@ -5,6 +5,7 @@ mod monitor;
 mod paste_prompt;
 mod process_menu;
 mod tab_strip;
+mod visible_command;
 
 use std::{
     sync::{Arc, atomic::AtomicBool},
@@ -191,6 +192,7 @@ struct TabRename {
 
 pub(crate) struct Terminals {
     sessions: Vec<Session>,
+    visible_commands: visible_command::VisibleCommands,
     panes: pane_grid::State<PaneState>,
     highlights: std::sync::Arc<super::terminal_highlights::Plan>,
     next_id: u64,
@@ -221,6 +223,7 @@ struct Session {
     title: String,
     surface_seen: bool,
     prompt_hook: Option<ShellHook>,
+    prompt_status_seen: bool,
     cwd: Option<String>,
     line: completion::Line,
     completion_refresh_queued: bool,
@@ -281,6 +284,8 @@ pub(crate) enum Message {
     SurfaceReady(u64, Size),
     Latest(u64),
     CheckConnections,
+    VisibleCommandTick,
+    CancelVisibleCommand(u64),
     EditSshInput(Secret),
     ConfirmSshPrompt,
     CancelSshPrompt,
@@ -320,6 +325,7 @@ impl Terminals {
         });
         Self {
             sessions: Vec::new(),
+            visible_commands: visible_command::VisibleCommands::default(),
             panes,
             highlights: std::sync::Arc::new(
                 super::terminal_highlights::Plan::compile(&config::terminal_highlights())
@@ -395,6 +401,9 @@ impl Terminals {
     }
 
     pub(crate) fn send_picker_command(&mut self, id: u64, value: Secret, execute: bool) -> bool {
+        if self.visible_commands.block_input(id) {
+            return false;
+        }
         if self.ssh_prompt.is_some()
             || self.pending_paste.is_some()
             || self.last_selected != Some(id)
@@ -433,6 +442,9 @@ impl Terminals {
     }
 
     pub(crate) fn send_template(&mut self, id: u64, value: &Secret, execute: bool) -> bool {
+        if self.visible_commands.block_input(id) {
+            return false;
+        }
         if self.ssh_prompt.is_some() || self.pending_paste.is_some() {
             return false;
         }
@@ -450,6 +462,9 @@ impl Terminals {
     }
 
     fn paste_text(&mut self, id: u64, text: Secret) {
+        if self.visible_commands.block_input(id) {
+            return;
+        }
         if let Some(session) = self.sessions.iter_mut().find(|s| s.terminal.id == id) {
             let input = session.terminal.clipboard_input(text.expose());
             if !input.is_empty() {
@@ -459,6 +474,100 @@ impl Terminals {
                     .handle(Command::ProxyToBackend(BackendCommand::Write(input)));
             }
         }
+    }
+
+    /// Begin a confirmed command in the exact selected remote interactive Bash session.
+    /// We refuse unknown/nonempty prompts and unsupported shells, rather than injecting
+    /// a command into a running program or a different host.
+    pub(crate) fn assistant_start_visible(
+        &mut self,
+        id: u64,
+        command: &str,
+    ) -> Result<u64, String> {
+        self.visible_commands.expire(std::time::Instant::now());
+        if command.trim().is_empty()
+            || command.len() > 16384
+            || command.chars().any(char::is_control)
+        {
+            return Err(
+                "显式执行只支持单行非空命令（最多 16 KiB），请使用隐式执行或拆分命令。".into(),
+            );
+        }
+        if self.last_selected != Some(id)
+            || self.ssh_prompt.is_some()
+            || self.pending_paste.is_some()
+        {
+            return Err("请选择并确认当前 SSH 终端，关闭输入提示后重试。".into());
+        }
+        let session = self
+            .sessions
+            .iter()
+            .find(|s| s.terminal.id == id)
+            .ok_or("终端已关闭")?;
+        if !session.ssh.as_ref().is_some_and(|(_, ssh)| {
+            !ssh.pending && ssh.monitor_socket().is_some_and(|p| p.exists())
+        }) {
+            return Err("显式执行需要当前已连接的远程 SSH 会话。".into());
+        }
+        if !session.prompt_status_seen
+            || !session.prompt_hook.as_ref().is_some_and(|h| h.tracks_input)
+            || !session.at_empty_prompt()
+        {
+            return Err("无法验证当前空白 Bash 提示符和退出码支持；请使用 Bash 5+ 重新连接，或选择隐式执行。".into());
+        }
+        let token = self.visible_commands.begin(id, std::time::Instant::now())?;
+        self.discard_paste();
+        self.context_menu = None;
+        let session = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.terminal.id == id)
+            .expect("validated session");
+        let succeeded = session.write_template(&Secret::new(command.to_owned()), true);
+        if !succeeded {
+            self.visible_commands
+                .fail(token, "无法写入已选终端，命令未发送。".into());
+            return Err("无法写入已选终端，命令未发送。".into());
+        }
+        Ok(token)
+    }
+
+    pub(crate) fn assistant_poll_visible(&mut self, token: u64) -> Option<Result<String, String>> {
+        self.visible_commands.expire(std::time::Instant::now());
+        self.visible_commands.poll(token)
+    }
+
+    pub(crate) fn assistant_cancel_visible(&mut self, token: u64) -> Result<(), String> {
+        let id = self
+            .visible_commands
+            .cancel(token, std::time::Instant::now())?;
+        if let Some(id) = id {
+            if let Some(session) = self.sessions.iter_mut().find(|s| s.terminal.id == id) {
+                // Reserved interruption route. User-originated PTY writes remain locked.
+                session
+                    .terminal
+                    .handle(Command::ProxyToBackend(BackendCommand::Write(vec![3])));
+            } else {
+                self.visible_commands.closed(id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Only user-selected text, never hidden history or the complete terminal buffer.
+    pub(crate) fn assistant_selected_evidence(&self, id: u64) -> Option<String> {
+        if self.last_selected != Some(id) {
+            return None;
+        }
+        let s = self.sessions.iter().find(|s| s.terminal.id == id)?;
+        let value: String = s
+            .terminal
+            .selected_text()
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+            .take(8192)
+            .collect();
+        (!value.trim().is_empty()).then_some(value)
     }
 
     pub(crate) fn has_prompt(&self) -> bool {
@@ -481,6 +590,29 @@ impl Terminals {
         hosts: &mut Library,
         commands: &Commands,
     ) -> (Navigation, Task<Message>) {
+        // Several input paths bypass normal key events. Reject them all while
+        // this exact PTY is AI-owned, without blocking display/protocol updates.
+        let input_session = match &message {
+            Message::TerminalEvent(Event::BackendCall(
+                id,
+                BackendCommand::Write(_)
+                | BackendCommand::MouseReport(..)
+                | BackendCommand::Scroll(_),
+            )) => Some(*id),
+            Message::ContextPaste(id)
+            | Message::ContextPasteRead(id, ..)
+            | Message::TerminalEvent(
+                Event::RequestClipboardPaste(id)
+                | Event::Complete(id)
+                | Event::NavigateCompletion(id, _),
+            )
+            | Message::InsertCompletion(id, _) => Some(*id),
+            Message::ResolvePaste(_) => self.pending_paste.as_ref().map(|p| p.id),
+            _ => None,
+        };
+        if input_session.is_some_and(|id| self.visible_commands.block_input(id)) {
+            return (Navigation::Stay, Task::none());
+        }
         let path_scan = if matches!(
             message,
             Message::Open | Message::OpenWorkspace | Message::OpenInPane(_) | Message::Split(_)
@@ -1008,7 +1140,19 @@ impl Terminals {
                                         }
                                         return false;
                                     }
+                                    if let Some(event) = event {
+                                        self.visible_commands.event(id, event);
+                                    }
                                     match event {
+                                        Some(event)
+                                            if event
+                                                .strip_prefix(":status:")
+                                                .and_then(|v| v.parse::<u8>().ok())
+                                                .is_some() =>
+                                        {
+                                            session.prompt_status_seen = true;
+                                            return false;
+                                        }
                                         Some(":ready") => {
                                             hook.tracks_input = true;
                                             session.line.prompt();
@@ -1066,6 +1210,16 @@ impl Terminals {
                 } else {
                     Navigation::Stay
                 }
+            }
+            Message::VisibleCommandTick => {
+                self.visible_commands.expire(std::time::Instant::now());
+                Navigation::Stay
+            }
+            Message::CancelVisibleCommand(token) => {
+                if let Err(error) = self.assistant_cancel_visible(token) {
+                    self.terminal_error = Some(error);
+                }
+                Navigation::Stay
             }
             Message::CheckConnections => {
                 return (Navigation::Stay, self.check_connections(hosts));
@@ -1530,6 +1684,7 @@ impl Terminals {
             title,
             surface_seen: false,
             prompt_hook: None,
+            prompt_status_seen: false,
             cwd: None,
             line: completion::Line::default(),
             completion_refresh_queued: false,
@@ -1581,6 +1736,7 @@ impl Terminals {
                     .copied()
             }
         });
+        self.visible_commands.closed(id);
         let Session {
             terminal, mut ssh, ..
         } = self.sessions.remove(index);
@@ -1841,6 +1997,11 @@ impl Terminals {
                 iced::time::every(Duration::from_millis(200)).map(|_| Message::CheckConnections),
             );
         }
+        if self.visible_commands.active() {
+            subscriptions.push(
+                iced::time::every(Duration::from_millis(250)).map(|_| Message::VisibleCommandTick),
+            );
+        }
         if self.monitor.collecting()
             && self.monitor_open()
             && active.is_some()
@@ -2049,12 +2210,40 @@ impl Terminals {
         commands: &Commands,
         shortcuts: iced_term::TerminalShortcuts,
     ) -> Element<'a, Message> {
+        let lock = self.visible_commands.lock_for(session.terminal.id);
         let terminal = if self.ssh_prompt.is_some() {
             Space::new().width(Fill).height(Fill).into()
+        } else if lock.is_some() {
+            self.terminal_view(&session.terminal, false, false, false, shortcuts)
         } else if active {
             self.terminal_with_completion(session, commands, shortcuts)
         } else {
             self.terminal_view(&session.terminal, false, false, false, shortcuts)
+        };
+        let terminal = if let Some((token, cancelling, blocked)) = lock {
+            let text = if cancelling {
+                "正在停止 AI 命令，等待终端返回提示符…"
+            } else if blocked {
+                "输入已拦截：AI 正在操作此终端，请等待或停止。"
+            } else {
+                "AI 正在操作此终端，输入暂时锁定。"
+            };
+            column![
+                row![
+                    style::caption(text).width(Fill),
+                    button(style::caption("停止")).style(quiet).on_press_maybe(
+                        (!cancelling).then_some(Message::CancelVisibleCommand(token))
+                    )
+                ]
+                .align_y(iced::Center)
+                .spacing(6),
+                terminal
+            ]
+            .height(Fill)
+            .spacing(4)
+            .into()
+        } else {
+            terminal
         };
         style::panel::continuous(
             container(terminal)
