@@ -1,7 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
-    fs::OpenOptions,
-    io::{self, IsTerminal, Write},
+    io::{self, IsTerminal},
     net::IpAddr,
     path::Path,
     time::{Duration, Instant},
@@ -375,8 +374,17 @@ fn derive_verifier(phrase: &str, salt: &[u8; wire::AUTH_SALT_LEN]) -> Startup<Ze
 }
 
 pub fn provision(path: &Path) -> Startup<()> {
+    provision_with_settings(path, "")
+}
+
+pub(super) fn provision_with_settings(path: &Path, settings: &str) -> Startup<()> {
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         return Err("Run provisioning in an interactive terminal");
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => return Err("Sync configuration already exists; will not overwrite"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(_) => return Err("Could not access sync ENV configuration"),
     }
     let passphrase = Zeroizing::new(
         rpassword::prompt_password("Sync passphrase: ")
@@ -398,19 +406,8 @@ pub fn provision(path: &Path) -> Startup<()> {
     rng.try_fill_bytes(&mut instance)
         .map_err(|_| "Could not generate random values")?;
     let verifier = derive_verifier(passphrase.as_str(), &auth_salt)?;
-    let mut options = OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(path)
-        .map_err(|_| "Could not create new ENV file (will not overwrite)")?;
-    writeln!(
-        file,
-        "OSHELL_SYNC_PROTOCOL_VERSION={}\nOSHELL_SYNC_KDF=argon2id,m={},t={},p={}\nOSHELL_SYNC_AUTH_SALT={}\nOSHELL_SYNC_VERIFIER={}\nOSHELL_SYNC_SYNC_INSTANCE_ID={}",
+    let content = Zeroizing::new(format!(
+        "OSHELL_SYNC_PROTOCOL_VERSION={}\nOSHELL_SYNC_KDF=argon2id,m={},t={},p={}\nOSHELL_SYNC_AUTH_SALT={}\nOSHELL_SYNC_VERIFIER={}\nOSHELL_SYNC_SYNC_INSTANCE_ID={}\n{settings}",
         wire::PROTOCOL_VERSION,
         wire::KDF_M_COST,
         wire::KDF_T_COST,
@@ -418,9 +415,8 @@ pub fn provision(path: &Path) -> Startup<()> {
         B64.encode(auth_salt),
         B64.encode(verifier.as_ref()),
         B64.encode(instance)
-    )
-    .and_then(|_| file.sync_all())
-    .map_err(|_| "Could not write the ENV file; remove the incomplete file before retrying")?;
+    ));
+    super::setup::write_new(path, content.as_bytes())?;
     eprintln!("Created sync ENV file. Keep it private and outside source control.");
     Ok(())
 }

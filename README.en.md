@@ -103,16 +103,18 @@ A complete uninstallation preserves debug data and any external private keys you
 
 The following example uses a Linux server with systemd enabled. Download the source code to the server, build it from the project root, and initialize the service using the regular user account that will run it.
 
+Start the matching release executable directly. If `sync.env` exists in the current directory, it is loaded; on the first interactive run, the service asks for the listen IP (default `127.0.0.1`), port (default `9797`), data directory and hidden passphrase with confirmation, saves the configuration, and starts listening. Subsequent starts reuse the configuration. Existing deployments that pass authentication through environment variables still take precedence. Use `oshell-server --config /path/to/sync.env` to specify the configuration path, or `oshell-server setup /path/to/sync.env` to configure without starting. Missing configuration in an unattended terminal fails immediately. Preserve the original configuration with an existing database.
+
 ```sh
 cargo build --release --locked -p oshell-server
 srv="$HOME/.local/share/oShell-server"
 install -d -m 700 "$srv"
 install -m 755 target/release/oshell-server "$srv/oshell-server"
-"$srv/oshell-server" provision "$srv/sync.env"
+"$srv/oshell-server" setup "$srv/sync.env"
 mkdir -p "$HOME/.config/systemd/user"
 ```
 
-The `provision` command asks you to enter a passphrase of your choice twice. There is no minimum length or strength requirement, but the passphrase must not be empty, must not contain control characters, and must be at most 512 UTF-8 bytes. The command generates an Argon2id authentication configuration with a random salt and a sync instance ID, without storing the plaintext passphrase or overwriting an existing file. Keep the configuration and passphrase private, and never commit `sync.env` to Git.
+The `setup` command asks you to configure networking, the data directory and a passphrase of your choice twice. The legacy authentication-only `provision` command remains available. There is no minimum length or strength requirement, but the passphrase must not be empty, must not contain control characters, and must be at most 512 UTF-8 bytes. The command generates an Argon2id authentication configuration with a random salt and a sync instance ID, without storing the plaintext passphrase or overwriting an existing file. Keep the configuration and passphrase private, and never commit `sync.env` to Git.
 
 Save the following content as `~/.config/systemd/user/oshell-sync.service`. Create the directory first if necessary.
 
@@ -122,8 +124,7 @@ Description=oShell Sync
 
 [Service]
 WorkingDirectory=%h/.local/share/oShell-server
-EnvironmentFile=%h/.local/share/oShell-server/sync.env
-ExecStart=%h/.local/share/oShell-server/oshell-server
+ExecStart=%h/.local/share/oShell-server/oshell-server --config %h/.local/share/oShell-server/sync.env
 Restart=on-failure
 
 [Install]
