@@ -1,4 +1,5 @@
 mod auth;
+mod setup;
 mod store;
 mod wire {
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../sync_wire.rs"));
@@ -7,9 +8,8 @@ use axum::body::{Bytes, to_bytes};
 use hmac::Mac;
 
 use std::{
-    env,
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -38,14 +38,17 @@ struct Config {
 type Startup<T> = Result<T, &'static str>;
 
 impl Config {
-    fn from_env() -> Startup<Self> {
-        let addr = value("OSHELL_SYNC_BIND", "127.0.0.1:9797")
+    fn from_values(values: &setup::Values) -> Startup<Self> {
+        let addr = values
+            .get("OSHELL_SYNC_BIND")?
+            .unwrap_or("127.0.0.1:9797")
             .parse::<SocketAddr>()
             .map_err(|_| "OSHELL_SYNC_BIND must be an IP and port")?;
         if addr.port() == 0 {
             return Err("OSHELL_SYNC_BIND requires a port from 1 to 65535");
         }
-        let trusted_proxy = env::var_os("OSHELL_SYNC_TRUST_PROXY")
+        let trusted_proxy = values
+            .get_os("OSHELL_SYNC_TRUST_PROXY")
             .map(|addr| {
                 addr.to_str()
                     .and_then(|s| s.parse::<IpAddr>().ok())
@@ -57,20 +60,35 @@ impl Config {
         Ok(Self {
             addr,
             trusted_proxy,
-            db: env::var_os("OSHELL_SYNC_DB")
-                .unwrap_or_else(|| "oshell-sync.sqlite3".into())
+            db: values
+                .get_os("OSHELL_SYNC_DB")
+                .unwrap_or_else(|| std::ffi::OsStr::new("oshell-sync.sqlite3"))
                 .into(),
             auth: auth::Policy {
                 window: Duration::from_secs(number(
+                    values,
                     "OSHELL_SYNC_ATTEMPT_WINDOW_SECS",
                     180,
                     10,
                     3600,
                 )?),
-                attempts: number("OSHELL_SYNC_ATTEMPT_LIMIT", 10, 1, 100)? as usize,
-                ban: Duration::from_secs(number("OSHELL_SYNC_IP_BAN_SECS", 1800, 1, 86400)?),
-                proof_ttl: Duration::from_secs(number("OSHELL_SYNC_PROOF_TTL_SECS", 60, 5, 300)?),
+                attempts: number(values, "OSHELL_SYNC_ATTEMPT_LIMIT", 10, 1, 100)? as usize,
+                ban: Duration::from_secs(number(
+                    values,
+                    "OSHELL_SYNC_IP_BAN_SECS",
+                    1800,
+                    1,
+                    86400,
+                )?),
+                proof_ttl: Duration::from_secs(number(
+                    values,
+                    "OSHELL_SYNC_PROOF_TTL_SECS",
+                    60,
+                    5,
+                    300,
+                )?),
                 session_ttl: Duration::from_secs(number(
+                    values,
                     "OSHELL_SYNC_SESSION_TTL_SECS",
                     60,
                     5,
@@ -78,6 +96,7 @@ impl Config {
                 )?),
             },
             max_ciphertext: number(
+                values,
                 "OSHELL_SYNC_MAX_CIPHERTEXT",
                 wire::MAX_CIPHERTEXT as u64,
                 wire::MIN_CIPHERTEXT as u64,
@@ -87,20 +106,34 @@ impl Config {
     }
 }
 
-fn value(name: &str, default: &str) -> String {
-    env::var(name).unwrap_or_else(|_| default.to_owned())
-}
-
-fn number(name: &'static str, default: u64, min: u64, max: u64) -> Startup<u64> {
-    match env::var(name) {
-        Err(env::VarError::NotPresent) => Ok(default),
-        Ok(raw) => raw
+fn number(
+    values: &setup::Values,
+    name: &'static str,
+    default: u64,
+    min: u64,
+    max: u64,
+) -> Startup<u64> {
+    match values.get(name)? {
+        None => Ok(default),
+        Some(raw) => raw
             .parse::<u64>()
             .ok()
             .filter(|n| (min..=max).contains(n))
             .ok_or(name),
-        Err(_) => Err(name),
     }
+}
+
+pub async fn start_service(path: Option<&Path>) -> Startup<()> {
+    let values = setup::startup_values(path)?;
+    run(&values).await
+}
+
+pub fn setup_default() -> Startup<()> {
+    setup(Path::new(setup::DEFAULT_CONFIG))
+}
+
+pub fn setup(path: &Path) -> Startup<()> {
+    setup::setup(path)
 }
 
 #[derive(Clone)]
@@ -112,25 +145,24 @@ struct App {
     max_ciphertext: usize,
 }
 
-pub async fn run() -> Startup<()> {
-    let config = Config::from_env()?;
-    let instance_text = env::var("OSHELL_SYNC_SYNC_INSTANCE_ID")
-        .map_err(|_| "Missing OSHELL_SYNC_SYNC_INSTANCE_ID")?;
+async fn run(values: &setup::Values) -> Startup<()> {
+    let config = Config::from_values(values)?;
+    let instance_text = values.required("OSHELL_SYNC_SYNC_INSTANCE_ID")?;
     let instance: [u8; wire::INSTANCE_ID_LEN] = B64
-        .decode(&instance_text)
+        .decode(instance_text)
         .map_err(|_| "Invalid OSHELL_SYNC_SYNC_INSTANCE_ID")?
         .try_into()
         .map_err(|_| "Invalid OSHELL_SYNC_SYNC_INSTANCE_ID")?;
     let auth = auth::Auth::new(
         config.auth,
-        &env::var("OSHELL_SYNC_AUTH_SALT").map_err(|_| "Missing OSHELL_SYNC_AUTH_SALT")?,
-        &env::var("OSHELL_SYNC_VERIFIER").map_err(|_| "Missing OSHELL_SYNC_VERIFIER")?,
-        &instance_text,
-        &env::var("OSHELL_SYNC_KDF").map_err(|_| "Missing OSHELL_SYNC_KDF")?,
+        values.required("OSHELL_SYNC_AUTH_SALT")?,
+        values.required("OSHELL_SYNC_VERIFIER")?,
+        instance_text,
+        values.required("OSHELL_SYNC_KDF")?,
         config.max_ciphertext,
     )?;
-    if env::var("OSHELL_SYNC_PROTOCOL_VERSION")
-        .ok()
+    if values
+        .get("OSHELL_SYNC_PROTOCOL_VERSION")?
         .and_then(|value| value.parse::<u32>().ok())
         != Some(wire::PROTOCOL_VERSION)
     {

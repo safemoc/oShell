@@ -1,4 +1,7 @@
-use super::{Assistant, Message, Mode, PROMPT_ID, Pane, SEARCH_ID};
+use super::{
+    Assistant, Message, Mode, PROMPT_ID, Pane, SEARCH_ID, TerminalContext, harness, proposed_shell,
+    proposed_sql, tools,
+};
 use crate::style::control::button;
 use crate::style::{
     self, ACCENT, BORDER, FIELD, Icon, MUTED, SUCCESS, TEXT, caption, heading, icon, quiet,
@@ -37,6 +40,8 @@ impl Assistant {
         space_for_history: bool,
         map: fn(Message) -> M,
         badge: Element<'a, M>,
+        terminal: Option<TerminalContext>,
+        sql_target: Option<tools::SqlTarget>,
     ) -> Element<'a, M> {
         let compact = self.width < 940.0;
         let mut layout = row![]
@@ -54,9 +59,12 @@ impl Assistant {
             .spacing(if tight { 4 } else { 8 })
             .padding([8, if tight { 8 } else { 16 }])
             .align_y(Center);
-        let chat = column![header, conversation(self, compact).map(map)]
-            .width(Fill)
-            .height(Fill);
+        let chat = column![
+            header,
+            conversation(self, compact, terminal.as_ref(), sql_target.as_ref()).map(map)
+        ]
+        .width(Fill)
+        .height(Fill);
         sensor(layout.push(style::panel::pane(chat)))
             .key("ai-assistant")
             .anticipate(2)
@@ -77,7 +85,8 @@ fn sidebar(ai: &Assistant, compact: bool, width: u32) -> Element<'_, Message> {
         action_icon(
             Icon::Trash,
             "清空对话历史",
-            (!ai.chats.is_empty() && ai.pending.is_none()).then_some(Message::RequestClearHistory)
+            (!ai.chats.is_empty() && ai.pending.is_none() && !ai.operation_running())
+                .then_some(Message::RequestClearHistory)
         ),
     ]
     .align_y(Center)
@@ -96,14 +105,7 @@ fn sidebar(ai: &Assistant, compact: bool, width: u32) -> Element<'_, Message> {
     .width(Fill)
     .padding([7, 6])
     .style(|t, s| bordered(t, s, true))
-    .on_press(Message::New);
-    let segmented = row![
-        mode_button(ai, Mode::Ops, "运维模式"),
-        mode_button(ai, Mode::General, "通用模式"),
-        mode_button(ai, Mode::Agent, "Agent"),
-    ]
-    .spacing(3)
-    .padding(2);
+    .on_press_maybe((!ai.operation_running()).then_some(Message::New));
     let field = ui_input("搜索会话", &ai.query)
         .id(SEARCH_ID)
         .width(Fill)
@@ -148,7 +150,7 @@ fn sidebar(ai: &Assistant, compact: bool, width: u32) -> Element<'_, Message> {
             } else {
                 quiet
             })
-            .on_press(Message::Select(index)),
+            .on_press_maybe((!ai.operation_running()).then_some(Message::Select(index))),
         );
     }
     if !ai.query.trim().is_empty() && ai.matching_chats().next().is_none() {
@@ -160,9 +162,6 @@ fn sidebar(ai: &Assistant, compact: bool, width: u32) -> Element<'_, Message> {
     let content = column![
         heading_row,
         container(create).width(Fill),
-        container(segmented)
-            .width(Fill)
-            .style(|t| surface(t, dim(t), 7)),
         search,
         scrollable(items).height(Fill),
     ]
@@ -195,7 +194,11 @@ fn toolbar(ai: &Assistant, tight: bool) -> Element<'_, Message> {
         },
         Some(Message::ToggleHistory),
     );
-    let new = action_icon(Icon::Plus, "新对话", Some(Message::New));
+    let new = action_icon(
+        Icon::Plus,
+        "新对话",
+        (!ai.operation_running()).then_some(Message::New),
+    );
     if tight {
         return row![
             history,
@@ -220,23 +223,86 @@ fn toolbar(ai: &Assistant, tight: bool) -> Element<'_, Message> {
     .into()
 }
 
-fn conversation(ai: &Assistant, compact: bool) -> Element<'_, Message> {
+fn conversation<'a>(
+    ai: &'a Assistant,
+    compact: bool,
+    terminal: Option<&TerminalContext>,
+    sql_target: Option<&tools::SqlTarget>,
+) -> Element<'a, Message> {
     let thread = match ai.active.and_then(|index| ai.chats.get(index)) {
         Some(chat) => transcript(
             chat,
             ai.pending
                 .as_ref()
                 .filter(|pending| Some(pending.index) == ai.active),
+            ai.agent_enabled(),
         ),
         None => prompts(ai.mode),
     };
-    let middle = scrollable(centered(thread, 848, [7, 16]))
+    let mut thread = column![thread].spacing(10);
+    if let Some(run) = &ai.harness {
+        if Some(run.index()) == ai.active {
+            thread = thread.push(harness_progress(ai, run));
+        }
+    } else if let Some(record) = ai
+        .active
+        .and_then(|i| ai.chats.get(i))
+        .and_then(|chat| chat.harness_record.as_ref())
+    {
+        let mut trace = column![
+            row![
+                heading("Harness 执行记录").width(Fill),
+                command_button(
+                    if ai.harness_show_trace {
+                        "收起记录"
+                    } else {
+                        "查看记录"
+                    },
+                    Message::Harness(harness::HarnessMessage::ToggleTrace),
+                    true,
+                    false
+                )
+            ]
+            .align_y(Center),
+            raw_caption(format!("{} · {} 步", record.status, record.trace.len()))
+        ]
+        .spacing(6);
+        if ai.harness_show_trace {
+            trace = trace.push(raw_caption(format!("任务：{}", record.prompt)));
+            for (i, step) in record.trace.iter().enumerate() {
+                trace = trace
+                    .push(raw_heading(format!("步骤 {} · {}", i + 1, step.title)))
+                    .push(raw_text(&step.feedback).wrapping(Wrapping::WordOrGlyph));
+            }
+        }
+        thread = thread.push(container(trace).padding(8).style(|t| surface(t, dim(t), 6)));
+    }
+    let middle = scrollable(centered(thread.into(), 848, [7, 16]))
         .height(Fill)
         .id("ai-preview-thread");
     column![
+        centered(
+            row![
+                mode_button(ai, Mode::Qa, "问答模式"),
+                mode_button(ai, Mode::Agent, "Agent 模式"),
+            ]
+            .spacing(5)
+            .into(),
+            848,
+            [0, 16]
+        ),
         centered(dialog(ai), 848, [0, 16]),
         middle,
-        centered(composer(ai, compact), 848, [0, 16])
+        centered(
+            if ai.harness_active() {
+                Space::new().height(0).into()
+            } else {
+                remote_operations(ai, terminal, sql_target)
+            },
+            848,
+            [0, 16]
+        ),
+        centered(composer(ai, compact, terminal, sql_target), 848, [0, 16])
     ]
     .height(Fill)
     .width(Fill)
@@ -297,6 +363,7 @@ fn options(ai: &Assistant) -> Element<'_, Message> {
         .padding([5, 8])
         .on_input(Message::EditModel);
     let keys_available = !ai.key_busy && ai.pending.is_none();
+    use crate::config::{ExecutionVisibility, ai_visibility};
     let mut controls = column![
         row![
             heading("OpenAI 对话设置").width(Fill),
@@ -327,6 +394,23 @@ fn options(ai: &Assistant) -> Element<'_, Message> {
         ]
         .spacing(6)
         .align_y(Center),
+        caption("执行显示模式 · 两种模式均须人工确认"),
+        row![
+            command_button(
+                "显式模式",
+                Message::ExecutionVisibility(ExecutionVisibility::Explicit),
+                true,
+                ai_visibility() == ExecutionVisibility::Explicit
+            ),
+            command_button(
+                "隐式模式",
+                Message::ExecutionVisibility(ExecutionVisibility::Implicit),
+                true,
+                ai_visibility() == ExecutionVisibility::Implicit
+            ),
+        ]
+        .spacing(6)
+        .wrap(),
     ]
     .spacing(5);
     if let Some(note) = ai.settings_notice {
@@ -342,28 +426,22 @@ fn options(ai: &Assistant) -> Element<'_, Message> {
 fn prompts(mode: Mode) -> Element<'static, Message> {
     let (title, explanation, samples) = match mode {
         Mode::Agent => (
-            "让 AI 帮你制定操作计划",
-            "发送后由 OpenAI 回复。这个对话不会查询主机库或执行命令。",
+            "AI 运维助手 · Agent",
+            "先排查服务、部署和连接异常。可以审核命令和 SQL、保存笔记及命令、带入已有的监控与实际结果。",
             [
                 ("规划服务器巡检", "帮我拟一份 Linux 服务器的日常巡检计划。"),
-                ("解释命令或报错", "帮我解释这条命令或报错。"),
-                ("整理说明或翻译", "帮我整理这段说明，并给出一版清晰的翻译。"),
-            ],
-        ),
-        Mode::Ops => (
-            "让 AI 协助运维",
-            "从排查问题或整理命令开始。此对话不会在终端运行命令。",
-            [
-                ("排查服务启动失败", "给我一份排查服务启动失败的检查清单。"),
-                ("解释命令参数", "帮我解释下面的命令及参数。"),
+                (
+                    "排查服务启动失败",
+                    "请先根据证据给出只读诊断，确定原因后给最小修复、回退和验证步骤。",
+                ),
                 ("整理部署步骤", "把这些部署步骤整理成检查清单。"),
             ],
         ),
-        Mode::General => (
-            "和 AI 聊一聊",
-            "试试从总结、解释或翻译开始。输入内容仅在你点发送后提交给 OpenAI。",
+        Mode::Qa => (
+            "AI 运维问答",
+            "问答模式提供真实、只读诊断及修复建议；独立通道不会影响交互终端，也不会执行任意命令或修复。",
             [
-                ("总结一段内容", "将这段内容提炼成三个要点。"),
+                ("解释终端报错", "帮我解释下面的错误和可能的原因。"),
                 ("解释一个概念", "用简单的话解释这个概念。"),
                 ("整理说明或翻译", "帮我整理这段说明，并给出一版清晰的翻译。"),
             ],
@@ -399,26 +477,63 @@ fn prompts(mode: Mode) -> Element<'static, Message> {
 fn transcript<'a>(
     chat: &'a super::Chat,
     pending: Option<&'a super::Pending>,
+    agent_enabled: bool,
 ) -> Element<'a, Message> {
     let mut content = column![heading("当前对话").size(style::type_size(style::Type::Section))]
         .spacing(10)
         .width(Fill);
-    for turn in &chat.turns {
+    for (index, turn) in chat.turns.iter().enumerate() {
         content = content.push(chat_bubble(
-            if turn.role == "user" { "你" } else { "Claude" },
+            if turn.role == "user" { "你" } else { "AI" },
             &turn.content,
         ));
+        if index + 1 == chat.turns.len()
+            && turn.role == "assistant"
+            && agent_enabled && chat.mode == Mode::Agent
+            && pending.is_none()
+        {
+            if let Some(command) = proposed_shell(&turn.content) {
+                content = content.push(command_button(
+                    "填入待执行命令",
+                    Message::UseCommand(command),
+                    true,
+                    false,
+                ));
+            }
+            if let Some(sql) = proposed_sql(&turn.content) {
+                content = content.push(command_button(
+                    "填入待审核 SQL",
+                    Message::Local(tools::Action::UseSql(sql)),
+                    true,
+                    false,
+                ));
+            }
+        }
     }
     if let Some(pending) = pending {
         content = content.push(chat_bubble("你", &pending.prompt));
-        content =
-            content.push(caption("Claude 正在回复…").size(style::type_size(style::Type::Small)));
-    }
-    if let Some((prompt, error)) = &chat.failed {
-        content = content.push(chat_bubble("你 · 未取得回复", prompt));
+        if !pending.partial.is_empty() {
+            content = content.push(chat_bubble("AI · 回复中", &pending.partial));
+        }
         content = content.push(
             row![
-                caption(*error)
+                raw_caption(format!("{} 正在回复…", pending.model))
+                    .size(style::type_size(style::Type::Small))
+                    .width(Fill),
+                command_button("停止回复", Message::Cancel, true, false),
+            ]
+            .align_y(Center)
+            .spacing(6),
+        );
+    }
+    if let Some(failed) = &chat.failed {
+        content = content.push(chat_bubble("你 · 未完成的请求", &failed.prompt));
+        if !failed.partial.is_empty() {
+            content = content.push(chat_bubble("AI · 未完成的回复", &failed.partial));
+        }
+        content = content.push(
+            row![
+                caption(failed.error)
                     .size(style::type_size(style::Type::Body))
                     .width(Fill),
                 command_button("填回草稿", Message::Retry, pending.is_none(), false),
@@ -448,15 +563,22 @@ fn chat_bubble<'a>(label: &'static str, value: &'a str) -> Element<'a, Message> 
     )
 }
 
-fn composer(ai: &Assistant, compact: bool) -> Element<'_, Message> {
+fn composer<'a>(
+    ai: &'a Assistant,
+    compact: bool,
+    terminal: Option<&TerminalContext>,
+    sql: Option<&tools::SqlTarget>,
+) -> Element<'a, Message> {
     let ready = !ai.draft.text().trim().is_empty();
-    let busy = ai.pending.is_some();
-    let note = if busy {
+    let busy = ai.pending.is_some() || ai.harness_active();
+    let note = if ai.harness_active() {
+        "Harness 正在规划、调用真实工具并验证结果…"
+    } else if busy {
         "正在等待回复…"
     } else if ai.key_exists == Some(false) {
         "请先在 AI 选项内保存 API Key。"
     } else {
-        "不会访问主机、命令库或终端。"
+        "勾选授权目标后，Harness 可自动读取诊断证据；修改必须核准。"
     };
     let state = row![
         ui_text("●").size(9).style(MUTED.text_style()),
@@ -479,26 +601,378 @@ fn composer(ai: &Assistant, compact: bool) -> Element<'_, Message> {
         caption("点击发送会把输入和当前对话的部分历史发送给 OpenAI。请勿发送密钥或密码。")
             .size(style::type_size(style::Type::Small)),
         state,
+        if !busy {
+            harness_scope(ai, terminal, sql)
+        } else {
+            Space::new().height(0).into()
+        },
         ai.request_notice
             .map(|note| caption(note).size(style::type_size(style::Type::Small)))
             .map(Element::from)
             .unwrap_or_else(|| Space::new().height(0).into()),
         editor,
         row![
-            button(ui_text("发送"))
-                .padding([style::SPACE_SM, style::SPACE_MD])
-                .style(style::primary)
-                .on_press_maybe((ready && !busy && !ai.key_busy).then_some(Message::Submit)),
-            labeled_icon("新对话", Icon::Plus, Message::New, true),
+            if busy {
+                button(ui_text("停止回复"))
+                    .padding([style::SPACE_SM, style::SPACE_MD])
+                    .style(style::secondary)
+                    .on_press(if ai.harness_active() {
+                        Message::Harness(harness::HarnessMessage::Cancel)
+                    } else {
+                        Message::Cancel
+                    })
+            } else {
+                button(ui_text("发送"))
+                    .padding([style::SPACE_SM, style::SPACE_MD])
+                    .style(style::primary)
+                    .on_press_maybe((ready && !ai.key_busy).then_some(Message::Submit))
+            },
+            labeled_icon("新对话", Icon::Plus, Message::New, !ai.operation_running()),
             labeled_icon("清空", Icon::Trash, Message::Clear, ready),
+            command_button(
+                "带入终端上下文",
+                Message::AttachContext,
+                terminal.is_some() && !busy,
+                false
+            ),
+            command_button(
+                "带入所选输出",
+                Message::AttachTerminalSelection,
+                terminal.is_some() && !busy,
+                false
+            ),
         ]
         .spacing(7)
-        .align_y(Center),
+        .align_y(Center)
+        .wrap(),
     ]
     .spacing(8)
     .padding([6, 0])
     .width(Fill)
     .into()
+}
+
+fn harness_scope<'a>(
+    ai: &'a Assistant,
+    terminal: Option<&TerminalContext>,
+    sql: Option<&tools::SqlTarget>,
+) -> Element<'a, Message> {
+    let mut controls = column![caption(
+        "本轮授权：读取的证据与确认操作的结果会发送给所选模型；修改、保存均需逐项确认。请勿授权读取凭据或敏感数据。"
+    )]
+    .spacing(4);
+    if let Some(terminal) = terminal {
+        let target = terminal.clone();
+        let selected = ai.harness_ssh.as_ref().is_some_and(|saved| {
+            saved.session == terminal.session && saved.label == terminal.label
+        });
+        controls = controls.push(
+            iced::widget::checkbox(selected)
+                .label(format!("授权当前终端：{}", terminal.label))
+                .on_toggle(move |selected| {
+                    Message::Harness(harness::HarnessMessage::ScopeSsh(
+                        selected.then(|| target.clone()),
+                    ))
+                }),
+        );
+    }
+    if let Some(sql) = sql {
+        let target = sql.clone();
+        let selected = ai.harness_db.as_ref() == Some(sql);
+        controls = controls.push(
+            iced::widget::checkbox(selected)
+                .label(format!("授权当前数据库：{}", sql.name))
+                .on_toggle(move |selected| {
+                    Message::Harness(harness::HarnessMessage::ScopeDb(
+                        selected.then(|| target.clone()),
+                    ))
+                }),
+        );
+    }
+    if terminal.is_none() && sql.is_none() {
+        controls = controls.push(caption("无当前可授权的 SSH / SQL 会话。"));
+    }
+    controls.into()
+}
+
+fn harness_progress<'a>(ai: &'a Assistant, run: &'a harness::Run) -> Element<'a, Message> {
+    let mut items = column![
+        chat_bubble("你", &run.prompt),
+        raw_heading(format!("Harness · {}", run.headline())),
+        row![
+            command_button(
+                if ai.harness_show_trace {
+                    "收起轨迹"
+                } else {
+                    "查看轨迹"
+                },
+                Message::Harness(harness::HarnessMessage::ToggleTrace),
+                true,
+                false
+            ),
+            command_button(
+                "停止 Harness",
+                Message::Harness(harness::HarnessMessage::Cancel),
+                !run.cancelling(),
+                false
+            )
+        ]
+        .spacing(6)
+        .wrap()
+    ]
+    .spacing(7);
+    if ai.harness_show_trace {
+        for (i, step) in run.trace.iter().enumerate() {
+            items = items
+                .push(raw_heading(format!("步骤 {} · {}", i + 1, step.title)))
+                .push(raw_text(&step.feedback).wrapping(Wrapping::WordOrGlyph));
+        }
+    } else if let Some(last) = run.trace.last() {
+        items = items.push(raw_caption(format!(
+            "最近步骤：{} · 已返回结果",
+            last.title.lines().next().unwrap_or("工具")
+        )));
+    }
+    if let Some(work) = run.review() {
+        items = items
+            .push(heading(
+                "需要确认：以下操作可能修改远程系统或本机资料，结果会发送给模型。",
+            ))
+            .push(raw_text(work.detail()).wrapping(Wrapping::WordOrGlyph))
+            .push(
+                row![
+                    command_button(
+                        "拒绝，继续分析",
+                        Message::Harness(harness::HarnessMessage::Reject(work.run, work.step)),
+                        true,
+                        false
+                    ),
+                    command_button(
+                        "确认执行该操作",
+                        Message::Harness(harness::HarnessMessage::Approve(work.run, work.step)),
+                        true,
+                        true
+                    )
+                ]
+                .spacing(6)
+                .wrap(),
+            );
+    }
+    if let Some(detail) = run.running_detail() {
+        items = items.push(raw_caption(detail).wrapping(Wrapping::WordOrGlyph));
+    }
+    container(items)
+        .padding(8)
+        .style(|t| surface(t, dim(t), 6))
+        .into()
+}
+
+fn remote_operations<'a>(
+    ai: &'a Assistant,
+    terminal: Option<&TerminalContext>,
+    sql_target: Option<&tools::SqlTarget>,
+) -> Element<'a, Message> {
+    let ready = terminal.is_some_and(|context| context.remote_ready);
+    let busy = ai.running_command.is_some();
+    let show_details = ai.execution_mode() == crate::config::ExecutionVisibility::Explicit
+        || ai.show_execution_log;
+    let status = if busy {
+        "执行中"
+    } else if !ai.command_log.is_empty() {
+        "有执行结果"
+    } else {
+        "待审核"
+    };
+    let header = row![
+        heading("运维操作").size(style::type_size(style::Type::Body)),
+        caption(status)
+            .size(style::type_size(style::Type::Small))
+            .width(Fill),
+        command_button(
+            if ai.operations { "收起" } else { "展开" },
+            Message::ToggleOperations,
+            true,
+            false
+        ),
+    ]
+    .spacing(6)
+    .align_y(Center);
+    if !ai.operations {
+        return header.into();
+    }
+    let mut content = column![header, tools::toolbar(&ai.local_tools, ai.agent_enabled())]
+        .spacing(5)
+        .width(Fill);
+    if ai.local_tools.kind != tools::Kind::Ssh {
+        content = content.push(tools::view(
+            &ai.local_tools,
+            terminal,
+            sql_target,
+            ai.agent_enabled(),
+        ));
+        return container(content)
+            .padding([6, 8])
+            .style(|t| surface(t, dim(t), 6))
+            .into();
+    }
+    content = content.push(
+        match terminal {
+            Some(context) => raw_caption(format!(
+                "当前会话：{} (#{}) · {}",
+                context.label,
+                context.session,
+                if context.remote_ready {
+                    "已认证"
+                } else {
+                    "无 SSH 共享通道"
+                }
+            )),
+            None => caption("请打开已连接 SSH 终端中的 AI 助手。"),
+        }
+        .size(style::type_size(style::Type::Small)),
+    );
+    if let Some(running) = &ai.running_command {
+        content = content.push(raw_caption(format!(
+            "正在执行：{} (#{})",
+            running.proposed.label, running.proposed.session
+        )));
+        if show_details {
+            content =
+                content.push(raw_text(&running.proposed.command).wrapping(Wrapping::WordOrGlyph));
+        }
+        content = content.push(command_button(
+            if running.cancel_requested {
+                "正在取消…"
+            } else {
+                "停止等待/执行"
+            },
+            Message::CancelCommand,
+            !running.cancel_requested,
+            false,
+        ));
+    } else if let Some(proposed) = &ai.proposed_command {
+        content = content.push(caption(match proposed.mode {
+            crate::config::ExecutionVisibility::Explicit => "显式：在当前终端真实执行并锁定手动输入，命令可能修改远程服务器。",
+            crate::config::ExecutionVisibility::Implicit => "隐式：使用独立 SSH 通道执行，不影响手动终端；不继承当前目录，命令可能修改远程服务器。",
+        }));
+        content = content.push(raw_heading(format!(
+            "{} (#{})",
+            proposed.label, proposed.session
+        )));
+        if proposed.mode == crate::config::ExecutionVisibility::Explicit {
+            content = content.push(raw_caption(format!(
+                "当前目录：{}",
+                proposed.directory.as_deref().unwrap_or("未知")
+            )));
+            content = content.push(caption(
+                "仅在可验证的空白 Bash 5+ 提示符执行单行命令；不支持时请切换隐式或拆分。",
+            ));
+        }
+        content = content.push(
+            scrollable(raw_text(&proposed.command).wrapping(Wrapping::WordOrGlyph)).height(72),
+        );
+        content = content.push(
+            row![
+                command_button("取消", Message::DismissCommand, true, false),
+                command_button("确认执行", Message::ConfirmCommand, ready, true),
+            ]
+            .spacing(6)
+            .wrap(),
+        );
+    } else {
+        if ai.agent_enabled() {
+            content = content.push(
+                style::ui_editor(&ai.command_draft)
+                    .height(58)
+                    .placeholder(crate::i18n::localize("粘贴命令，审核后执行"))
+                    .on_action(Message::EditCommand),
+            );
+        } else {
+            content = content.push(caption("只读诊断 · 始终使用独立 SSH 通道"));
+            if !ai.command_draft.text().trim().is_empty() {
+                content = content.push(raw_caption(ai.command_draft.text()));
+            }
+        }
+        content = content.push(
+            row(super::READ_ONLY_DIAGNOSTICS.iter().map(|(label, command)| {
+                command_button(label, Message::UseCommand((*command).into()), ready, false)
+            }))
+            .spacing(5)
+            .wrap(),
+        );
+        content = content.push(command_button(
+            "审核命令",
+            Message::PrepareCommand,
+            ready && ai.command_allowed(ai.command_draft.text().trim()),
+            true,
+        ));
+    }
+    if let Some(note) = ai.command_notice {
+        content = content.push(caption(note));
+    }
+    if let Some(result) = ai.command_log.get(ai.command_log_index) {
+        content = content.push(raw_heading(format!(
+            "{} · {} (#{}，{:.1}s)",
+            if result.result.is_ok() {
+                "成功返回"
+            } else {
+                "未确认成功"
+            },
+            result.proposed.label,
+            result.proposed.session,
+            result.elapsed.as_secs_f32()
+        )));
+        if show_details {
+            content = content.push(raw_caption(format!("命令：{}", result.proposed.command)));
+            let output = match &result.result {
+                Ok(text) | Err(text) => text,
+            };
+            content = content
+                .push(scrollable(raw_text(output).wrapping(Wrapping::WordOrGlyph)).height(105));
+            content = content.push(
+                row![
+                    command_button(
+                        "上一条",
+                        Message::SelectExecutionLog(ai.command_log_index.saturating_sub(1)),
+                        ai.command_log_index > 0,
+                        false
+                    ),
+                    raw_caption(format!(
+                        "{}/{}",
+                        ai.command_log_index + 1,
+                        ai.command_log.len()
+                    )),
+                    command_button(
+                        "下一条",
+                        Message::SelectExecutionLog(ai.command_log_index + 1),
+                        ai.command_log_index + 1 < ai.command_log.len(),
+                        false
+                    ),
+                    command_button("将结果带入草稿", Message::AttachResult, true, false),
+                ]
+                .spacing(6)
+                .wrap(),
+            );
+        }
+    }
+    if ai.execution_mode() == crate::config::ExecutionVisibility::Implicit
+        && (busy || !ai.command_log.is_empty())
+    {
+        content = content.push(command_button(
+            if ai.show_execution_log {
+                "隐藏执行日志"
+            } else {
+                "查看执行日志"
+            },
+            Message::ToggleExecutionLog,
+            true,
+            false,
+        ));
+    }
+    container(content)
+        .padding([6, 8])
+        .style(|t| surface(t, dim(t), 6))
+        .into()
 }
 
 fn mode_button(ai: &Assistant, mode: Mode, label: &'static str) -> Element<'static, Message> {
@@ -512,7 +986,7 @@ fn mode_button(ai: &Assistant, mode: Mode, label: &'static str) -> Element<'stat
         .width(Fill)
         .padding([5, 2])
         .style(if active { secondary } else { quiet })
-        .on_press(Message::SwitchMode(mode))
+        .on_press_maybe((!ai.mode_locked()).then_some(Message::SwitchMode(mode)))
         .into()
 }
 
@@ -567,7 +1041,7 @@ fn labeled_icon(
     .into()
 }
 
-fn command_button(
+pub(super) fn command_button(
     label: &'static str,
     msg: Message,
     enabled: bool,

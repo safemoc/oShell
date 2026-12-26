@@ -235,6 +235,54 @@ impl Notes {
         self.reconcile();
     }
 
+    /// Persist a confirmed new note without altering an open editor or executing content.
+    /// The host is taken from the live application catalog, never from model-supplied metadata.
+    pub(crate) fn assistant_create(
+        &mut self,
+        title: &str,
+        body: &str,
+        tags: &str,
+        host_id: Option<&str>,
+    ) -> Result<usize, String> {
+        let store = self.store.as_ref().ok_or("本机笔记库不可用")?;
+        let host = match host_id {
+            Some(id) => self
+                .host_options
+                .iter()
+                .find(|h| h.id.as_deref() == Some(id))
+                .map(|h| h.name.clone())
+                .ok_or("关联主机已不存在")?,
+            None => String::new(),
+        };
+        if body.trim().is_empty() {
+            return Err("笔记内容不能为空".into());
+        }
+        let id = self.next_id;
+        let next_id = id.checked_add(1).ok_or("笔记编号超过限制")?;
+        let note = Note {
+            id,
+            title: title.trim().to_owned(),
+            host,
+            host_id: host_id.map(str::to_owned),
+            tags: tags.trim().to_owned(),
+            body: body.to_owned(),
+            pinned: false,
+        };
+        let mut saved = Saved {
+            notes: self.notes.clone(),
+            next_id,
+        };
+        saved.notes.push(note.clone());
+        saved.validate()?;
+        store
+            .save(STORAGE_KEY, &saved)
+            .map_err(|_| "保存笔记失败")?;
+        self.notes.push(note);
+        self.next_id = next_id;
+        self.storage_message = None;
+        Ok(id)
+    }
+
     pub(crate) fn quick_open_items(&self) -> Vec<(usize, String, String)> {
         self.notes
             .iter()
@@ -575,6 +623,28 @@ impl Notes {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn assistant_note_is_persisted_and_validates_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.sqlite3");
+        let mut notes = Notes::with_store(Store::test_at(&path).unwrap()).unwrap();
+        notes.set_hosts([("fixture-host", "服务器")].into_iter());
+        assert!(notes.assistant_create("", "body", "", None).is_err());
+        assert!(
+            notes
+                .assistant_create("x", "body", "", Some("missing"))
+                .is_err()
+        );
+        let id = notes
+            .assistant_create("诊断", "检查记录", "运维", Some("fixture-host"))
+            .unwrap();
+        let persisted = Notes::with_store(Store::test_at(&path).unwrap()).unwrap();
+        assert_eq!(persisted.notes.len(), 1);
+        assert_eq!(persisted.notes[0].id, id);
+        assert_eq!(persisted.notes[0].host_id.as_deref(), Some("fixture-host"));
+        assert_eq!(persisted.notes[0].body, "检查记录");
+    }
+
     #[test]
     fn notes_reopen_and_keep_id_across_host_rename_or_removal() {
         let dir = tempfile::tempdir().unwrap();

@@ -297,7 +297,6 @@ fn output_highlights(
 pub struct TerminalView<'a> {
     term: &'a Terminal,
     completion: bool,
-    completion_selected: bool,
     context_menu: Option<bool>,
     shortcuts: Option<TerminalShortcuts>,
 }
@@ -339,11 +338,11 @@ impl<'a> TerminalView<'a> {
     pub fn show_with_shortcuts(
         term: &'a Terminal,
         completion: bool,
-        completion_selected: bool,
+        _completion_selected: bool,
         context_menu: Option<bool>,
         shortcuts: Option<TerminalShortcuts>,
     ) -> Element<'a, Event> {
-        container(Self { term, completion, completion_selected, context_menu, shortcuts })
+        container(Self { term, completion, context_menu, shortcuts })
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| term.theme.container_style())
@@ -1409,7 +1408,7 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
                         } else if modifiers.is_empty() {
                             match key {
                                 Key::Named(Named::Tab) => Some(Event::Complete(id)),
-                                Key::Named(Named::ArrowUp) if self.completion_selected => {
+                                Key::Named(Named::ArrowUp) => {
                                     Some(Event::NavigateCompletion(id, -1))
                                 },
                                 Key::Named(Named::ArrowDown) => {

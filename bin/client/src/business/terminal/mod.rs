@@ -5,6 +5,7 @@ mod monitor;
 mod paste_prompt;
 mod process_menu;
 mod tab_strip;
+mod visible_command;
 
 use std::{
     sync::{Arc, atomic::AtomicBool},
@@ -16,8 +17,8 @@ use iced::{
     animation::Animation,
     time::Instant,
     widget::{
-        Space, button, column, container, pane_grid, pin, row, scrollable, sensor, stack,
-        text::Wrapping, tooltip,
+        Space, button, column, container, mouse_area, pane_grid, pin, row, scrollable, sensor,
+        stack, text::Wrapping, tooltip,
     },
 };
 use iced_term::{
@@ -191,6 +192,7 @@ struct TabRename {
 
 pub(crate) struct Terminals {
     sessions: Vec<Session>,
+    visible_commands: visible_command::VisibleCommands,
     panes: pane_grid::State<PaneState>,
     highlights: std::sync::Arc<super::terminal_highlights::Plan>,
     next_id: u64,
@@ -221,6 +223,7 @@ struct Session {
     title: String,
     surface_seen: bool,
     prompt_hook: Option<ShellHook>,
+    prompt_status_seen: bool,
     cwd: Option<String>,
     line: completion::Line,
     completion_refresh_queued: bool,
@@ -276,11 +279,14 @@ pub(crate) enum Message {
     TabRenameCancel,
     TerminalEvent(Event),
     InsertCompletion(u64, Option<String>),
+    ScrollCompletion(u64, iced::mouse::ScrollDelta),
     LoadedExecutables(std::collections::BTreeSet<String>),
     SyncCompletion(u64),
     SurfaceReady(u64, Size),
     Latest(u64),
     CheckConnections,
+    VisibleCommandTick,
+    CancelVisibleCommand(u64),
     EditSshInput(Secret),
     ConfirmSshPrompt,
     CancelSshPrompt,
@@ -320,6 +326,7 @@ impl Terminals {
         });
         Self {
             sessions: Vec::new(),
+            visible_commands: visible_command::VisibleCommands::default(),
             panes,
             highlights: std::sync::Arc::new(
                 super::terminal_highlights::Plan::compile(&config::terminal_highlights())
@@ -395,6 +402,9 @@ impl Terminals {
     }
 
     pub(crate) fn send_picker_command(&mut self, id: u64, value: Secret, execute: bool) -> bool {
+        if self.visible_commands.block_input(id) {
+            return false;
+        }
         if self.ssh_prompt.is_some()
             || self.pending_paste.is_some()
             || self.last_selected != Some(id)
@@ -433,6 +443,9 @@ impl Terminals {
     }
 
     pub(crate) fn send_template(&mut self, id: u64, value: &Secret, execute: bool) -> bool {
+        if self.visible_commands.block_input(id) {
+            return false;
+        }
         if self.ssh_prompt.is_some() || self.pending_paste.is_some() {
             return false;
         }
@@ -450,6 +463,9 @@ impl Terminals {
     }
 
     fn paste_text(&mut self, id: u64, text: Secret) {
+        if self.visible_commands.block_input(id) {
+            return;
+        }
         if let Some(session) = self.sessions.iter_mut().find(|s| s.terminal.id == id) {
             let input = session.terminal.clipboard_input(text.expose());
             if !input.is_empty() {
@@ -459,6 +475,100 @@ impl Terminals {
                     .handle(Command::ProxyToBackend(BackendCommand::Write(input)));
             }
         }
+    }
+
+    /// Begin a confirmed command in the exact selected remote interactive Bash session.
+    /// We refuse unknown/nonempty prompts and unsupported shells, rather than injecting
+    /// a command into a running program or a different host.
+    pub(crate) fn assistant_start_visible(
+        &mut self,
+        id: u64,
+        command: &str,
+    ) -> Result<u64, String> {
+        self.visible_commands.expire(std::time::Instant::now());
+        if command.trim().is_empty()
+            || command.len() > 16384
+            || command.chars().any(char::is_control)
+        {
+            return Err(
+                "显式执行只支持单行非空命令（最多 16 KiB），请使用隐式执行或拆分命令。".into(),
+            );
+        }
+        if self.last_selected != Some(id)
+            || self.ssh_prompt.is_some()
+            || self.pending_paste.is_some()
+        {
+            return Err("请选择并确认当前 SSH 终端，关闭输入提示后重试。".into());
+        }
+        let session = self
+            .sessions
+            .iter()
+            .find(|s| s.terminal.id == id)
+            .ok_or("终端已关闭")?;
+        if !session.ssh.as_ref().is_some_and(|(_, ssh)| {
+            !ssh.pending && ssh.monitor_socket().is_some_and(|p| p.exists())
+        }) {
+            return Err("显式执行需要当前已连接的远程 SSH 会话。".into());
+        }
+        if !session.prompt_status_seen
+            || !session.prompt_hook.as_ref().is_some_and(|h| h.tracks_input)
+            || !session.at_empty_prompt()
+        {
+            return Err("无法验证当前空白 Bash 提示符和退出码支持；请使用 Bash 5+ 重新连接，或选择隐式执行。".into());
+        }
+        let token = self.visible_commands.begin(id, std::time::Instant::now())?;
+        self.discard_paste();
+        self.context_menu = None;
+        let session = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.terminal.id == id)
+            .expect("validated session");
+        let succeeded = session.write_template(&Secret::new(command.to_owned()), true);
+        if !succeeded {
+            self.visible_commands
+                .fail(token, "无法写入已选终端，命令未发送。".into());
+            return Err("无法写入已选终端，命令未发送。".into());
+        }
+        Ok(token)
+    }
+
+    pub(crate) fn assistant_poll_visible(&mut self, token: u64) -> Option<Result<String, String>> {
+        self.visible_commands.expire(std::time::Instant::now());
+        self.visible_commands.poll(token)
+    }
+
+    pub(crate) fn assistant_cancel_visible(&mut self, token: u64) -> Result<(), String> {
+        let id = self
+            .visible_commands
+            .cancel(token, std::time::Instant::now())?;
+        if let Some(id) = id {
+            if let Some(session) = self.sessions.iter_mut().find(|s| s.terminal.id == id) {
+                // Reserved interruption route. User-originated PTY writes remain locked.
+                session
+                    .terminal
+                    .handle(Command::ProxyToBackend(BackendCommand::Write(vec![3])));
+            } else {
+                self.visible_commands.closed(id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Only user-selected text, never hidden history or the complete terminal buffer.
+    pub(crate) fn assistant_selected_evidence(&self, id: u64) -> Option<String> {
+        if self.last_selected != Some(id) {
+            return None;
+        }
+        let s = self.sessions.iter().find(|s| s.terminal.id == id)?;
+        let value: String = s
+            .terminal
+            .selected_text()
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+            .take(8192)
+            .collect();
+        (!value.trim().is_empty()).then_some(value)
     }
 
     pub(crate) fn has_prompt(&self) -> bool {
@@ -481,6 +591,12 @@ impl Terminals {
         hosts: &mut Library,
         commands: &Commands,
     ) -> (Navigation, Task<Message>) {
+        // Several input paths bypass normal key events. Reject them all while
+        // this exact PTY is AI-owned, without blocking display/protocol updates.
+        let input_session = user_input_target(&message, self.pending_paste.as_ref().map(|p| p.id));
+        if input_session.is_some_and(|id| self.visible_commands.block_input(id)) {
+            return (Navigation::Stay, Task::none());
+        }
         let path_scan = if matches!(
             message,
             Message::Open | Message::OpenWorkspace | Message::OpenInPane(_) | Message::Split(_)
@@ -700,9 +816,33 @@ impl Terminals {
                 {
                     let count = self
                         .catalog
-                        .list(input, commands, session.ssh.is_none())
+                        .list(id, input, commands, session.ssh.is_none())
                         .len();
                     session.line.move_choice(delta, count);
+                }
+                Navigation::Stay
+            }
+            Message::ScrollCompletion(id, delta) => {
+                if let Some(session) = self
+                    .sessions
+                    .iter_mut()
+                    .find(|s| Some(id) == active && s.terminal.id == id)
+                    && let Some(input) = session.line.query()
+                    && session.terminal.completion_anchor(input).is_some()
+                {
+                    let count = self
+                        .catalog
+                        .list(id, input, commands, session.ssh.is_none())
+                        .len();
+                    let rows = match delta {
+                        iced::mouse::ScrollDelta::Lines { y, .. } => {
+                            -y.signum() * y.abs().ceil().min(5.0)
+                        }
+                        iced::mouse::ScrollDelta::Pixels { y, .. } => {
+                            -y.signum() * (y.abs() / 25.0).ceil().min(5.0)
+                        }
+                    };
+                    session.line.scroll_choices(rows as i32, count);
                 }
                 Navigation::Stay
             }
@@ -946,11 +1086,13 @@ impl Terminals {
                     && let Some(query) = session.line.query()
                     && session.terminal.completion_anchor(query).is_some()
                     && let Some(suggestion) = {
-                        let list = self.catalog.list(query, commands, session.ssh.is_none());
+                        let list = self
+                            .catalog
+                            .list(id, query, commands, session.ssh.is_none());
                         let index = session
                             .line
                             .choice
-                            .unwrap_or(0)
+                            .unwrap_or_else(|| session.line.visible_start(list.len()))
                             .min(list.len().saturating_sub(1));
                         list.into_iter()
                             .enumerate()
@@ -1008,7 +1150,19 @@ impl Terminals {
                                         }
                                         return false;
                                     }
+                                    if let Some(event) = event {
+                                        self.visible_commands.event(id, event);
+                                    }
                                     match event {
+                                        Some(event)
+                                            if event
+                                                .strip_prefix(":status:")
+                                                .and_then(|v| v.parse::<u8>().ok())
+                                                .is_some() =>
+                                        {
+                                            session.prompt_status_seen = true;
+                                            return false;
+                                        }
                                         Some(":ready") => {
                                             hook.tracks_input = true;
                                             session.line.prompt();
@@ -1021,18 +1175,15 @@ impl Terminals {
                                             return false;
                                         }
                                         Some(":busy") => {
-                                            session.line.reset();
+                                            if let Some(line) = session.line.executed() {
+                                                self.catalog.record(id, &line);
+                                            }
                                             return false;
                                         }
                                         _ => {}
                                     }
                                 }
                                 BackendCommand::Write(bytes) if active == Some(id) => {
-                                    if matches!(bytes.as_slice(), [b'\r' | b'\n'])
-                                        && let Some(line) = session.line.entered()
-                                    {
-                                        self.catalog.record(line);
-                                    }
                                     session.line.wrote(bytes);
                                     if !bytes.is_empty()
                                         && session.line.query().is_some()
@@ -1066,6 +1217,16 @@ impl Terminals {
                 } else {
                     Navigation::Stay
                 }
+            }
+            Message::VisibleCommandTick => {
+                self.visible_commands.expire(std::time::Instant::now());
+                Navigation::Stay
+            }
+            Message::CancelVisibleCommand(token) => {
+                if let Err(error) = self.assistant_cancel_visible(token) {
+                    self.terminal_error = Some(error);
+                }
+                Navigation::Stay
             }
             Message::CheckConnections => {
                 return (Navigation::Stay, self.check_connections(hosts));
@@ -1530,6 +1691,7 @@ impl Terminals {
             title,
             surface_seen: false,
             prompt_hook: None,
+            prompt_status_seen: false,
             cwd: None,
             line: completion::Line::default(),
             completion_refresh_queued: false,
@@ -1581,6 +1743,8 @@ impl Terminals {
                     .copied()
             }
         });
+        self.visible_commands.closed(id);
+        self.catalog.close(id);
         let Session {
             terminal, mut ssh, ..
         } = self.sessions.remove(index);
@@ -1697,6 +1861,13 @@ impl Terminals {
         }
     }
 
+    pub(crate) fn assistant_monitor_summary(&self, session_id: u64) -> Result<String, String> {
+        if !self.has_session(session_id) {
+            return Err("终端会话已关闭".into());
+        }
+        self.monitor.assistant_summary(session_id)
+    }
+
     pub(crate) fn session_directory(&self, id: u64) -> Option<&str> {
         self.sessions
             .iter()
@@ -1711,6 +1882,21 @@ impl Terminals {
             .ssh
             .as_ref()
             .map(|(request, _)| request.saved_host())
+    }
+
+    /// Only the exact currently selected, already authenticated SSH session is
+    /// eligible for commands approved in the local AI assistant.
+    pub(crate) fn session_command_target(&self, active: u64) -> Option<Target> {
+        let session = self.sessions.iter().find(|s| s.terminal.id == active)?;
+        let (request, ssh) = session.ssh.as_ref()?;
+        if ssh.pending {
+            return None;
+        }
+        let socket = ssh.monitor_socket().filter(|path| path.exists())?;
+        Some(Target::Remote {
+            socket,
+            endpoint: request.endpoint.clone(),
+        })
     }
 
     pub(crate) fn session_files(
@@ -1820,6 +2006,11 @@ impl Terminals {
         {
             subscriptions.push(
                 iced::time::every(Duration::from_millis(200)).map(|_| Message::CheckConnections),
+            );
+        }
+        if self.visible_commands.active() {
+            subscriptions.push(
+                iced::time::every(Duration::from_millis(250)).map(|_| Message::VisibleCommandTick),
             );
         }
         if self.monitor.collecting()
@@ -2030,12 +2221,40 @@ impl Terminals {
         commands: &Commands,
         shortcuts: iced_term::TerminalShortcuts,
     ) -> Element<'a, Message> {
+        let lock = self.visible_commands.lock_for(session.terminal.id);
         let terminal = if self.ssh_prompt.is_some() {
             Space::new().width(Fill).height(Fill).into()
+        } else if lock.is_some() {
+            self.terminal_view(&session.terminal, false, false, false, shortcuts)
         } else if active {
             self.terminal_with_completion(session, commands, shortcuts)
         } else {
             self.terminal_view(&session.terminal, false, false, false, shortcuts)
+        };
+        let terminal = if let Some((token, cancelling, blocked)) = lock {
+            let text = if cancelling {
+                "正在停止 AI 命令，等待终端返回提示符…"
+            } else if blocked {
+                "输入已拦截：AI 正在操作此终端，请等待或停止。"
+            } else {
+                "AI 正在操作此终端，输入暂时锁定。"
+            };
+            column![
+                row![
+                    style::caption(text).width(Fill),
+                    button(style::caption("停止")).style(quiet).on_press_maybe(
+                        (!cancelling).then_some(Message::CancelVisibleCommand(token))
+                    )
+                ]
+                .align_y(iced::Center)
+                .spacing(6),
+                terminal
+            ]
+            .height(Fill)
+            .spacing(4)
+            .into()
+        } else {
+            terminal
         };
         style::panel::continuous(
             container(terminal)
@@ -2197,7 +2416,10 @@ impl Terminals {
         let items = session
             .line
             .query()
-            .map(|query| self.catalog.list(query, commands, session.ssh.is_none()))
+            .map(|query| {
+                self.catalog
+                    .list(id, query, commands, session.ssh.is_none())
+            })
             .unwrap_or_default();
         let anchor = session
             .line
@@ -2218,7 +2440,10 @@ impl Terminals {
         }
 
         let width = viewport.width.min(335.0);
-        let height = 30.0 + 26.0 * items.len() as f32;
+        let count = items.len();
+        let first = session.line.visible_start(count);
+        let visible = count.min(completion::VISIBLE_ROWS);
+        let height = 30.0 + 26.0 * visible as f32;
         let highlight = session
             .line
             .choice
@@ -2231,13 +2456,18 @@ impl Terminals {
         };
         let mut options = column![
             container(row![
-                style::caption("命令建议"),
+                style::caption(format!(
+                    "命令建议 {}–{}/{}",
+                    first + 1,
+                    first + visible,
+                    count
+                )),
                 Space::new().width(Fill),
-                style::caption("↓ 选建议 · ↑ 查历史 · Tab 填入"),
+                style::caption("↑↓ 选择 · Tab 填入"),
             ])
             .padding([4, 7])
         ];
-        for (index, item) in items.into_iter().enumerate() {
+        for (index, item) in items.into_iter().enumerate().skip(first).take(visible) {
             let content = row![
                 style::raw_heading(item.command.trim_end().to_owned())
                     .size(11)
@@ -2267,6 +2497,10 @@ impl Terminals {
             .width(width)
             .padding(4)
             .style(|t| style::card(t, style::PANEL, 8));
+        // Capture the wheel even at the first / last page, so it never scrolls
+        // the terminal behind the popup. The five-row window moves independently.
+        let bubble =
+            mouse_area(bubble).on_scroll(move |delta| Message::ScrollCompletion(id, delta));
         terminal.push(pin(bubble).x(x).y(y)).into()
     }
 
@@ -2325,6 +2559,77 @@ fn terminal_icon_button(
 // notification. This never sends an escape sequence or key to the user's shell.
 fn latest(terminal: &mut Terminal) {
     terminal.handle(Command::ProxyToBackend(BackendCommand::Write(Vec::new())));
+}
+
+// All keyboard, clipboard and suggestion interactions must pass the same
+// exact-session lock. The recent completion popup wheel is also user input.
+fn user_input_target(message: &Message, pending_paste: Option<u64>) -> Option<u64> {
+    match message {
+        Message::TerminalEvent(Event::BackendCall(
+            id,
+            BackendCommand::Write(_) | BackendCommand::MouseReport(..) | BackendCommand::Scroll(_),
+        )) => Some(*id),
+        Message::ContextPaste(id)
+        | Message::ContextPasteRead(id, ..)
+        | Message::TerminalEvent(
+            Event::RequestClipboardPaste(id)
+            | Event::Complete(id)
+            | Event::NavigateCompletion(id, _)
+            | Event::DismissCompletion(id),
+        )
+        | Message::InsertCompletion(id, _)
+        | Message::ScrollCompletion(id, _) => Some(*id),
+        Message::ResolvePaste(_) => pending_paste,
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn completion_popup_and_terminal_input_share_exact_ai_lock() {
+    let id = 10;
+    let mut commands = visible_command::VisibleCommands::default();
+    let token = commands.begin(id, std::time::Instant::now()).unwrap();
+    let input = [
+        Message::ScrollCompletion(id, iced::mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 }),
+        Message::InsertCompletion(id, Some("uptime".into())),
+        Message::TerminalEvent(Event::NavigateCompletion(id, 1)),
+        Message::TerminalEvent(Event::Complete(id)),
+        Message::TerminalEvent(Event::DismissCompletion(id)),
+        Message::TerminalEvent(Event::BackendCall(id, BackendCommand::Write(vec![b'a']))),
+        Message::TerminalEvent(Event::BackendCall(id, BackendCommand::Scroll(1))),
+        Message::ContextPaste(id),
+        Message::ResolvePaste(true),
+    ];
+    for message in input {
+        assert!(
+            user_input_target(&message, Some(id))
+                .is_some_and(|target| commands.block_input(target))
+        );
+    }
+    assert!(
+        !user_input_target(
+            &Message::ScrollCompletion(11, iced::mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 }),
+            Some(id)
+        )
+        .is_some_and(|target| commands.block_input(target))
+    );
+    assert!(user_input_target(&Message::ContextCopy(id), Some(id)).is_none());
+    assert!(
+        user_input_target(
+            &Message::TerminalEvent(Event::BackendCall(
+                id,
+                BackendCommand::ProcessAlacrittyEvent(AlacrittyEvent::Wakeup)
+            )),
+            Some(id)
+        )
+        .is_none()
+    );
+    commands.event(id, ":busy");
+    commands.event(id, ":status:0");
+    commands.event(id, ":ready");
+    assert!(commands.poll(token).unwrap().is_ok());
+    assert!(!commands.block_input(id));
 }
 
 #[cfg(test)]

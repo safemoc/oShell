@@ -16,7 +16,14 @@ if (( BASH_VERSINFO[0] >= 5 )); then
         __oshell_cwd
         [[ $PS1 == *"$__oshell_suffix" ]] || PS1+="$__oshell_suffix"
     }
-    PROMPT_COMMAND+=(__oshell_prompt)
+    # Capture the result before any preexisting prompt command changes $?.
+    # Return the same status so the user's original prompt hooks still see it.
+    __oshell_status() {
+        local __oshell_exit=$?
+        printf '\033]2;@MARKER@:status:%s\007' "$__oshell_exit"
+        return "$__oshell_exit"
+    }
+    PROMPT_COMMAND=(__oshell_status "${PROMPT_COMMAND[@]}" __oshell_prompt)
     PS0=$'\e]2;@MARKER@:busy\a'"${PS0-}"
 else
     PROMPT_COMMAND="${PROMPT_COMMAND-}"$'\n__oshell_cwd'
@@ -189,6 +196,53 @@ mod tests {
         ] {
             assert!(parse(bad, true).is_none());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn visible_command_reports_real_exit_status_without_replacing_user_prompt_hook() {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let mut rcfile = tempfile::NamedTempFile::new().unwrap();
+        // Reproduce an existing user PROMPT_COMMAND that checks the last status.
+        rcfile
+            .write_all(
+                br#"PROMPT_COMMAND='printf "user-status=%s\n" "$?"'
+"#,
+            )
+            .unwrap();
+        rcfile
+            .write_all(bash("visible-fixture").as_bytes())
+            .unwrap();
+        let mut child = Command::new("/bin/bash")
+            .arg("--rcfile")
+            .arg(rcfile.path())
+            .arg("-i")
+            .env("HOME", root.path())
+            .env_remove("BASH_ENV")
+            .env_remove("PROMPT_COMMAND")
+            .current_dir(root.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "false\ntrue\nexit 0").unwrap();
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("visible-fixture:status:1\x07"),
+            "{stdout:?}"
+        );
+        assert!(
+            stdout.contains("visible-fixture:status:0\x07"),
+            "{stdout:?}"
+        );
+        assert!(stdout.contains("user-status=1"), "{stdout:?}");
+        assert!(stdout.contains("user-status=0"), "{stdout:?}");
     }
 
     #[cfg(target_os = "linux")]

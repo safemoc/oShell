@@ -428,6 +428,16 @@ pub(super) fn footer(
     .into()
 }
 
+/// Leave navigation and footer heights untouched; only the workspace ends
+/// above this separator, so navigation button coordinates remain stable.
+pub(super) fn workspace_footer_separator() -> Element<'static, Message> {
+    column![
+        Space::new().height(2),
+        container(Space::new()).width(Fill).height(1)
+            .style(|theme| surface(theme, BORDER, 0)),
+    ].width(Fill).into()
+}
+
 fn theme_button(light: bool) -> Element<'static, Message> {
     let (glyph, color, label) = if light {
         (Icon::BulbLit, GOLD, "切换到深色模式")
