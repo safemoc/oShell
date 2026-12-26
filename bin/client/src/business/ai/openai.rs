@@ -282,6 +282,114 @@ where
     decoder.result()
 }
 
+#[derive(Deserialize)]
+struct HarnessResponse {
+    choices: Vec<HarnessChoice>,
+}
+
+#[derive(Deserialize)]
+struct HarnessChoice {
+    message: HarnessResponseMessage,
+    finish_reason: String,
+}
+
+#[derive(Deserialize)]
+struct HarnessResponseMessage {
+    content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<super::harness::Call>,
+}
+
+pub(super) async fn harness_reply(
+    model: String,
+    messages: Vec<serde_json::Value>,
+    tools: Vec<serde_json::Value>,
+) -> Result<super::harness::Round, &'static str> {
+    let secret = tokio::task::spawn_blocking(load_key)
+        .await
+        .map_err(|_| KEYRING_ERROR)??
+        .ok_or("尚未保存 OpenAI API Key。请在 AI 选项中设置。")?;
+    if !valid_key(secret.expose()) {
+        return Err("钥匙串中的 API Key 格式无效，请重新保存。");
+    }
+    let mut authorization = HeaderValue::from_str(&format!("Bearer {}", secret.expose()))
+        .map_err(|_| "API Key 格式无效。")?;
+    authorization.set_sensitive(true);
+    let client = Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(90))
+        .build()
+        .map_err(|_| "无法初始化安全连接。")?;
+    harness_send(&client, ENDPOINT, authorization, model, messages, tools).await
+}
+
+pub(super) async fn harness_send(
+    client: &Client,
+    endpoint: &str,
+    authorization: HeaderValue,
+    model: String,
+    messages: Vec<serde_json::Value>,
+    tools: Vec<serde_json::Value>,
+) -> Result<super::harness::Round, &'static str> {
+    use serde_json::json;
+    let mut request = json!({"model":model,"max_tokens":2048,"stream":false,"messages":messages});
+    if !tools.is_empty() {
+        request["tools"] = json!(tools);
+        request["tool_choice"] = json!("auto");
+        request["parallel_tool_calls"] = json!(false);
+    }
+    let mut response = client
+        .post(endpoint)
+        .header("Authorization", authorization)
+        .json(&request)
+        .send()
+        .await
+        .map_err(network_error)?;
+    if !response.status().is_success() {
+        return Err(status_message(response.status()));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(network_error)? {
+        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            return Err("模型响应超出大小限制。");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let reply: HarnessResponse =
+        serde_json::from_slice(&body).map_err(|_| "无法解析模型工具响应。")?;
+    let choice = reply.choices.into_iter().next().ok_or("模型未返回响应。")?;
+    let text = choice.message.content.unwrap_or_default();
+    let mut calls = choice.message.tool_calls;
+    if calls.len() > 1 {
+        return Err("模型返回了多个并行工具请求，已拒绝执行。");
+    }
+    if calls.iter().any(|call| !call.valid_wire()) {
+        return Err("模型工具请求格式或大小无效，未执行。");
+    }
+    match (&choice.finish_reason[..], calls.len()) {
+        ("tool_calls", 1) => Ok(super::harness::Round {
+            text,
+            call: calls.pop(),
+            limited: false,
+        }),
+        ("stop", 0) => Ok(super::harness::Round {
+            text,
+            call: None,
+            limited: false,
+        }),
+        ("length", 0) => Ok(super::harness::Round {
+            text,
+            call: None,
+            limited: true,
+        }),
+        _ => Err("模型工具请求未完整结束，未执行。"),
+    }
+}
+
 fn network_error(error: reqwest::Error) -> &'static str {
     if error.is_timeout() {
         "OpenAI 请求超时，未自动重试。"

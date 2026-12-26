@@ -482,6 +482,42 @@ impl Desktop {
             }
             Message::Notes(message) => return self.notes.update(message).map(Message::Notes),
             Message::Tools(message) => return self.tools.update(message).map(Message::Tools),
+            Message::Assistant(ai::Message::Submit) => {
+                let terminal = self.ai_terminal_context();
+                let db = self.ai_sql_target();
+                return self
+                    .assistant
+                    .start_harness(terminal, db)
+                    .map(Message::Assistant);
+            }
+            Message::Assistant(ai::Message::Harness(ai::harness::HarnessMessage::Dispatch(
+                id,
+                step,
+            ))) => {
+                return self.dispatch_harness(id, step, false);
+            }
+            Message::Assistant(ai::Message::Harness(ai::harness::HarnessMessage::Approve(
+                id,
+                step,
+            ))) => {
+                return self.dispatch_harness(id, step, true);
+            }
+            Message::Assistant(ai::Message::Harness(ai::harness::HarnessMessage::Cancel)) => {
+                return self.cancel_harness();
+            }
+            Message::Assistant(ai::Message::Harness(ai::harness::HarnessMessage::Tick)) => {
+                if let Some((run, step, token)) = self.assistant.harness_visible()
+                    && let Some(result) = self.terminals.assistant_poll_visible(token)
+                {
+                    return self
+                        .assistant
+                        .observe_harness(run, step, result)
+                        .map(Message::Assistant);
+                }
+                if self.assistant.harness_timed_out() {
+                    return self.cancel_harness();
+                }
+            }
             Message::Assistant(ai::Message::AttachContext) => {
                 let context = self.ai_terminal_context();
                 return self
@@ -548,6 +584,15 @@ impl Desktop {
             Message::Sql(message) => {
                 let done = matches!(&message, sql::Message::Executed(..));
                 let task = self.sql.update(message).map(Message::Sql);
+                if done && let Some((run, step, db)) = self.assistant.harness_sql() {
+                    let result = self.sql.assistant_result(&db);
+                    return Task::batch([
+                        task,
+                        self.assistant
+                            .observe_harness(run, step, result)
+                            .map(Message::Assistant),
+                    ]);
+                }
                 if done && self.assistant.local_tools.sql_running {
                     self.assistant.local_tools.sql_running = false;
                     if let Some(last) = &self.assistant.local_tools.sql_last {
@@ -1083,6 +1128,11 @@ impl Desktop {
         if self.minimize_on_start {
             subscriptions.push(window::open_events().map(Message::MinimizeOnStartup));
         }
+        if self.assistant.harness_active() {
+            subscriptions.push(iced::time::every(Duration::from_millis(150)).map(|_| {
+                Message::Assistant(ai::Message::Harness(ai::harness::HarnessMessage::Tick))
+            }));
+        }
         if self.assistant.visible_token().is_some() {
             subscriptions.push(
                 iced::time::every(Duration::from_millis(150))
@@ -1252,6 +1302,111 @@ impl Desktop {
                 name,
                 read_only,
             })
+    }
+
+    fn cancel_harness(&mut self) -> Task<Message> {
+        let (token, task) = self.assistant.cancel_harness();
+        if let Some(token) = token {
+            // Even after an interrupt error, poll the terminal's final status.
+            let _ = self.terminals.assistant_cancel_visible(token);
+        }
+        task.map(Message::Assistant)
+    }
+
+    fn dispatch_harness(&mut self, id: u64, step: u64, approved: bool) -> Task<Message> {
+        let terminal = self.ai_terminal_context();
+        let db = self.ai_sql_target();
+        let (work, task) = self
+            .assistant
+            .dispatch_harness(id, step, terminal, db, approved);
+        let Some(work) = work else {
+            return task.map(Message::Assistant);
+        };
+        use ai::harness::{HarnessMessage, Operation};
+        let result = match &work.op {
+            Operation::Context => {
+                let context = work.terminal.as_ref().expect("validated context");
+                let selected = self
+                    .terminals
+                    .assistant_selected_evidence(context.session)
+                    .unwrap_or_default();
+                Ok(format!(
+                    "当前会话：{} (#{}), 目录：{}，连接：{}\n用户选中的终端输出：\n{}",
+                    context.label,
+                    context.session,
+                    context.directory.as_deref().unwrap_or("未知"),
+                    if context.remote_ready {
+                        "已认证 SSH"
+                    } else {
+                        "无共享通道"
+                    },
+                    selected
+                ))
+            }
+            Operation::Monitor => {
+                let context = work.terminal.as_ref().expect("validated context");
+                self.terminals.assistant_monitor_summary(context.session)
+            }
+            Operation::Diagnostic(command) | Operation::Repair(command) => {
+                let context = work.terminal.as_ref().expect("validated context");
+                if matches!(&work.op, Operation::Repair(_))
+                    && work.visibility == crate::config::ExecutionVisibility::Explicit
+                {
+                    match self
+                        .terminals
+                        .assistant_start_visible(context.session, command)
+                    {
+                        Ok(token) => {
+                            self.assistant.start_harness_visible(&work, token);
+                            return Task::none();
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else if let Some(target) = self.terminals.session_command_target(context.session)
+                {
+                    let (run, step) = (work.run, work.step);
+                    let task = Task::perform(
+                        mcp::remote::execute(target, command.clone()),
+                        move |result| {
+                            ai::Message::Harness(HarnessMessage::Observed(run, step, result))
+                        },
+                    );
+                    return self
+                        .assistant
+                        .start_harness_task(&work, task)
+                        .map(Message::Assistant);
+                } else {
+                    Err("当前共享 SSH 通道不可用，未执行。".into())
+                }
+            }
+            Operation::ReadSql(query) | Operation::WriteSql(query) => {
+                let db = work.db.as_ref().expect("validated database");
+                match self.sql.assistant_execute(&db.id, query) {
+                    Ok(task) => {
+                        self.assistant.start_harness_sql(&work);
+                        return task.map(Message::Sql);
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Operation::SaveNote { title, body, tags } => {
+                self.notes.set_hosts(self.hosts.note_hosts());
+                self.notes
+                    .assistant_create(title, body, tags, None)
+                    .map(|_| "笔记已实际保存至本机笔记库。".into())
+            }
+            Operation::SaveCommand {
+                name,
+                command,
+                description,
+            } => self
+                .commands
+                .assistant_record(name, command, description)
+                .map(|_| "命令已实际保存至本机命令库，没有执行。".into()),
+        };
+        self.assistant
+            .observe_harness(id, step, result)
+            .map(Message::Assistant)
     }
 
     fn update_ai_tools(&mut self, action: ai::tools::Action) -> Task<Message> {

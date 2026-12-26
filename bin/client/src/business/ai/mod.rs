@@ -1,4 +1,5 @@
 //! 内置运维助手：显式发送文本；远程操作仅由用户审核并确认。
+pub(crate) mod harness;
 mod openai;
 pub(crate) mod tools;
 mod view;
@@ -76,6 +77,7 @@ pub(crate) enum Message {
     CommandFinished(u64, Result<String, String>),
     AttachResult,
     Local(tools::Action),
+    Harness(harness::HarnessMessage),
 }
 
 struct Chat {
@@ -83,6 +85,7 @@ struct Chat {
     turns: Vec<Turn>,
     failed: Option<Failed>,
     draft: String,
+    harness_record: Option<harness::Record>,
 }
 
 impl Chat {
@@ -179,6 +182,10 @@ pub(crate) struct Assistant {
     show_execution_log: bool,
     command_notice: Option<&'static str>,
     history: bool,
+    harness: Option<harness::Run>,
+    harness_ssh: Option<TerminalContext>,
+    harness_db: Option<tools::SqlTarget>,
+    harness_show_trace: bool,
     pane: Pane,
     width: f32,
 }
@@ -210,6 +217,10 @@ impl Default for Assistant {
             show_execution_log: false,
             command_notice: None,
             history: true,
+            harness: None,
+            harness_ssh: None,
+            harness_db: None,
+            harness_show_trace: false,
             pane: Pane::None,
             width: 1200.0,
         }
@@ -234,6 +245,7 @@ impl Assistant {
 
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Harness(message) => return self.update_harness(message),
             Message::Resize(w) => self.width = w,
             Message::SwitchMode(mode) => {
                 if self.mode_locked() || self.mode == mode {
@@ -525,7 +537,7 @@ impl Assistant {
             Message::SaveKey
                 if matches!(self.pane, Pane::Options)
                     && !self.key_busy
-                    && self.pending.is_none()
+                    && !self.mode_locked()
                     && !self.key_draft.expose().is_empty() =>
             {
                 let key = std::mem::take(&mut self.key_draft);
@@ -534,9 +546,7 @@ impl Assistant {
                 return Task::perform(openai::change_key(Some(key)), Message::KeyUpdated);
             }
             Message::RemoveKey
-                if matches!(self.pane, Pane::Options)
-                    && !self.key_busy
-                    && self.pending.is_none() =>
+                if matches!(self.pane, Pane::Options) && !self.key_busy && !self.mode_locked() =>
             {
                 self.key_busy = true;
                 self.settings_notice = None;
@@ -566,7 +576,7 @@ impl Assistant {
     }
 
     fn submit(&mut self, prompt: String) -> Task<Message> {
-        if prompt.is_empty() || self.pending.is_some() || self.key_busy {
+        if prompt.is_empty() || self.mode_locked() || self.key_busy {
             return Task::none();
         }
         if prompt.len() > openai::PROMPT_LIMIT {
@@ -584,6 +594,7 @@ impl Assistant {
                 turns: vec![],
                 failed: None,
                 draft: String::new(),
+                harness_record: None,
             });
             self.active = Some(index);
             index
@@ -826,21 +837,22 @@ impl Assistant {
 
     pub(crate) fn allows_local_action(&self, action: &tools::Action) -> bool {
         use tools::{Action, Kind};
-        self.agent_enabled()
-            || !matches!(
-                action,
-                Action::Select(Kind::Notes | Kind::Commands)
-                    | Action::Title(_)
-                    | Action::Body(_)
-                    | Action::Tags(_)
-                    | Action::Scope(_)
-                    | Action::SaveNote
-                    | Action::SaveCommand
-            )
+        !self.harness_active()
+            && (self.agent_enabled()
+                || !matches!(
+                    action,
+                    Action::Select(Kind::Notes | Kind::Commands)
+                        | Action::Title(_)
+                        | Action::Body(_)
+                        | Action::Tags(_)
+                        | Action::Scope(_)
+                        | Action::SaveNote
+                        | Action::SaveCommand
+                ))
     }
 
     fn operation_running(&self) -> bool {
-        self.running_command.is_some() || self.local_tools.sql_running
+        self.running_command.is_some() || self.local_tools.sql_running || self.harness_active()
     }
 
     fn mode_locked(&self) -> bool {
@@ -850,6 +862,8 @@ impl Assistant {
     fn invalidate_reviews(&mut self) {
         self.proposed_command = None;
         self.local_tools.sql_review = None;
+        self.harness_ssh = None;
+        self.harness_db = None;
         self.operations = false;
         self.local_tools.kind = tools::Kind::Ssh;
         self.command_draft = text_editor::Content::new();

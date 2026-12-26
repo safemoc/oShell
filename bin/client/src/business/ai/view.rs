@@ -1,5 +1,5 @@
 use super::{
-    Assistant, Message, Mode, PROMPT_ID, Pane, SEARCH_ID, TerminalContext, proposed_shell,
+    Assistant, Message, Mode, PROMPT_ID, Pane, SEARCH_ID, TerminalContext, harness, proposed_shell,
     proposed_sql, tools,
 };
 use crate::style::control::button;
@@ -238,7 +238,45 @@ fn conversation<'a>(
         ),
         None => prompts(ai.mode),
     };
-    let middle = scrollable(centered(thread, 848, [7, 16]))
+    let mut thread = column![thread].spacing(10);
+    if let Some(run) = &ai.harness {
+        if Some(run.index()) == ai.active {
+            thread = thread.push(harness_progress(ai, run));
+        }
+    } else if let Some(record) = ai
+        .active
+        .and_then(|i| ai.chats.get(i))
+        .and_then(|chat| chat.harness_record.as_ref())
+    {
+        let mut trace = column![
+            row![
+                heading("Harness 执行记录").width(Fill),
+                command_button(
+                    if ai.harness_show_trace {
+                        "收起记录"
+                    } else {
+                        "查看记录"
+                    },
+                    Message::Harness(harness::HarnessMessage::ToggleTrace),
+                    true,
+                    false
+                )
+            ]
+            .align_y(Center),
+            raw_caption(format!("{} · {} 步", record.status, record.trace.len()))
+        ]
+        .spacing(6);
+        if ai.harness_show_trace {
+            trace = trace.push(raw_caption(format!("任务：{}", record.prompt)));
+            for (i, step) in record.trace.iter().enumerate() {
+                trace = trace
+                    .push(raw_heading(format!("步骤 {} · {}", i + 1, step.title)))
+                    .push(raw_text(&step.feedback).wrapping(Wrapping::WordOrGlyph));
+            }
+        }
+        thread = thread.push(container(trace).padding(8).style(|t| surface(t, dim(t), 6)));
+    }
+    let middle = scrollable(centered(thread.into(), 848, [7, 16]))
         .height(Fill)
         .id("ai-preview-thread");
     column![
@@ -254,8 +292,16 @@ fn conversation<'a>(
         ),
         centered(dialog(ai), 848, [0, 16]),
         middle,
-        centered(remote_operations(ai, terminal, sql_target), 848, [0, 16]),
-        centered(composer(ai, compact, terminal.is_some()), 848, [0, 16])
+        centered(
+            if ai.harness_active() {
+                Space::new().height(0).into()
+            } else {
+                remote_operations(ai, terminal, sql_target)
+            },
+            848,
+            [0, 16]
+        ),
+        centered(composer(ai, compact, terminal, sql_target), 848, [0, 16])
     ]
     .height(Fill)
     .width(Fill)
@@ -515,15 +561,22 @@ fn chat_bubble<'a>(label: &'static str, value: &'a str) -> Element<'a, Message> 
     )
 }
 
-fn composer(ai: &Assistant, compact: bool, terminal: bool) -> Element<'_, Message> {
+fn composer<'a>(
+    ai: &'a Assistant,
+    compact: bool,
+    terminal: Option<&TerminalContext>,
+    sql: Option<&tools::SqlTarget>,
+) -> Element<'a, Message> {
     let ready = !ai.draft.text().trim().is_empty();
-    let busy = ai.pending.is_some();
-    let note = if busy {
+    let busy = ai.pending.is_some() || ai.harness_active();
+    let note = if ai.harness_active() {
+        "Harness 正在规划、调用真实工具并验证结果…"
+    } else if busy {
         "正在等待回复…"
     } else if ai.key_exists == Some(false) {
         "请先在 AI 选项内保存 API Key。"
     } else {
-        "模型不会自主访问或操作主机。"
+        "勾选授权目标后，Harness 可自动读取诊断证据；修改必须核准。"
     };
     let state = row![
         ui_text("●").size(9).style(MUTED.text_style()),
@@ -546,6 +599,11 @@ fn composer(ai: &Assistant, compact: bool, terminal: bool) -> Element<'_, Messag
         caption("点击发送会把输入和当前对话的部分历史发送给 OpenAI。请勿发送密钥或密码。")
             .size(style::type_size(style::Type::Small)),
         state,
+        if !busy {
+            harness_scope(ai, terminal, sql)
+        } else {
+            Space::new().height(0).into()
+        },
         ai.request_notice
             .map(|note| caption(note).size(style::type_size(style::Type::Small)))
             .map(Element::from)
@@ -556,7 +614,11 @@ fn composer(ai: &Assistant, compact: bool, terminal: bool) -> Element<'_, Messag
                 button(ui_text("停止回复"))
                     .padding([style::SPACE_SM, style::SPACE_MD])
                     .style(style::secondary)
-                    .on_press(Message::Cancel)
+                    .on_press(if ai.harness_active() {
+                        Message::Harness(harness::HarnessMessage::Cancel)
+                    } else {
+                        Message::Cancel
+                    })
             } else {
                 button(ui_text("发送"))
                     .padding([style::SPACE_SM, style::SPACE_MD])
@@ -565,11 +627,16 @@ fn composer(ai: &Assistant, compact: bool, terminal: bool) -> Element<'_, Messag
             },
             labeled_icon("新对话", Icon::Plus, Message::New, !ai.operation_running()),
             labeled_icon("清空", Icon::Trash, Message::Clear, ready),
-            command_button("带入终端上下文", Message::AttachContext, terminal, false),
+            command_button(
+                "带入终端上下文",
+                Message::AttachContext,
+                terminal.is_some() && !busy,
+                false
+            ),
             command_button(
                 "带入所选输出",
                 Message::AttachTerminalSelection,
-                terminal,
+                terminal.is_some() && !busy,
                 false
             ),
         ]
@@ -581,6 +648,121 @@ fn composer(ai: &Assistant, compact: bool, terminal: bool) -> Element<'_, Messag
     .padding([6, 0])
     .width(Fill)
     .into()
+}
+
+fn harness_scope<'a>(
+    ai: &'a Assistant,
+    terminal: Option<&TerminalContext>,
+    sql: Option<&tools::SqlTarget>,
+) -> Element<'a, Message> {
+    let mut controls = column![caption(
+        "本轮授权：读取的证据与确认操作的结果会发送给所选模型；修改、保存均需逐项确认。请勿授权读取凭据或敏感数据。"
+    )]
+    .spacing(4);
+    if let Some(terminal) = terminal {
+        let target = terminal.clone();
+        let selected = ai.harness_ssh.as_ref().is_some_and(|saved| {
+            saved.session == terminal.session && saved.label == terminal.label
+        });
+        controls = controls.push(
+            iced::widget::checkbox(selected)
+                .label(format!("授权当前终端：{}", terminal.label))
+                .on_toggle(move |selected| {
+                    Message::Harness(harness::HarnessMessage::ScopeSsh(
+                        selected.then(|| target.clone()),
+                    ))
+                }),
+        );
+    }
+    if let Some(sql) = sql {
+        let target = sql.clone();
+        let selected = ai.harness_db.as_ref() == Some(sql);
+        controls = controls.push(
+            iced::widget::checkbox(selected)
+                .label(format!("授权当前数据库：{}", sql.name))
+                .on_toggle(move |selected| {
+                    Message::Harness(harness::HarnessMessage::ScopeDb(
+                        selected.then(|| target.clone()),
+                    ))
+                }),
+        );
+    }
+    if terminal.is_none() && sql.is_none() {
+        controls = controls.push(caption("无当前可授权的 SSH / SQL 会话。"));
+    }
+    controls.into()
+}
+
+fn harness_progress<'a>(ai: &'a Assistant, run: &'a harness::Run) -> Element<'a, Message> {
+    let mut items = column![
+        chat_bubble("你", &run.prompt),
+        raw_heading(format!("Harness · {}", run.headline())),
+        row![
+            command_button(
+                if ai.harness_show_trace {
+                    "收起轨迹"
+                } else {
+                    "查看轨迹"
+                },
+                Message::Harness(harness::HarnessMessage::ToggleTrace),
+                true,
+                false
+            ),
+            command_button(
+                "停止 Harness",
+                Message::Harness(harness::HarnessMessage::Cancel),
+                !run.cancelling(),
+                false
+            )
+        ]
+        .spacing(6)
+        .wrap()
+    ]
+    .spacing(7);
+    if ai.harness_show_trace {
+        for (i, step) in run.trace.iter().enumerate() {
+            items = items
+                .push(raw_heading(format!("步骤 {} · {}", i + 1, step.title)))
+                .push(raw_text(&step.feedback).wrapping(Wrapping::WordOrGlyph));
+        }
+    } else if let Some(last) = run.trace.last() {
+        items = items.push(raw_caption(format!(
+            "最近步骤：{} · 已返回结果",
+            last.title.lines().next().unwrap_or("工具")
+        )));
+    }
+    if let Some(work) = run.review() {
+        items = items
+            .push(heading(
+                "需要确认：以下操作可能修改远程系统或本机资料，结果会发送给模型。",
+            ))
+            .push(raw_text(work.detail()).wrapping(Wrapping::WordOrGlyph))
+            .push(
+                row![
+                    command_button(
+                        "拒绝，继续分析",
+                        Message::Harness(harness::HarnessMessage::Reject(work.run, work.step)),
+                        true,
+                        false
+                    ),
+                    command_button(
+                        "确认执行该操作",
+                        Message::Harness(harness::HarnessMessage::Approve(work.run, work.step)),
+                        true,
+                        true
+                    )
+                ]
+                .spacing(6)
+                .wrap(),
+            );
+    }
+    if let Some(detail) = run.running_detail() {
+        items = items.push(raw_caption(detail).wrapping(Wrapping::WordOrGlyph));
+    }
+    container(items)
+        .padding(8)
+        .style(|t| surface(t, dim(t), 6))
+        .into()
 }
 
 fn remote_operations<'a>(

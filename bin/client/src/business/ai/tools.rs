@@ -142,7 +142,7 @@ impl LocalTools {
 
 // Conservative secondary check; the actual database connection must ALSO be read-only.
 // The database engine supplies read-only transactions or SQLite read-only handles.
-fn readonly_query(query: &str) -> bool {
+pub(super) fn readonly_query(query: &str) -> bool {
     let query = query.trim().trim_end_matches(';').trim_end();
     let mut words = query
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
