@@ -17,8 +17,8 @@ use iced::{
     animation::Animation,
     time::Instant,
     widget::{
-        Space, button, column, container, pane_grid, pin, row, scrollable, sensor, stack,
-        text::Wrapping, tooltip,
+        Space, button, column, container, mouse_area, pane_grid, pin, row, scrollable, sensor,
+        stack, text::Wrapping, tooltip,
     },
 };
 use iced_term::{
@@ -279,6 +279,7 @@ pub(crate) enum Message {
     TabRenameCancel,
     TerminalEvent(Event),
     InsertCompletion(u64, Option<String>),
+    ScrollCompletion(u64, iced::mouse::ScrollDelta),
     LoadedExecutables(std::collections::BTreeSet<String>),
     SyncCompletion(u64),
     SurfaceReady(u64, Size),
@@ -592,24 +593,7 @@ impl Terminals {
     ) -> (Navigation, Task<Message>) {
         // Several input paths bypass normal key events. Reject them all while
         // this exact PTY is AI-owned, without blocking display/protocol updates.
-        let input_session = match &message {
-            Message::TerminalEvent(Event::BackendCall(
-                id,
-                BackendCommand::Write(_)
-                | BackendCommand::MouseReport(..)
-                | BackendCommand::Scroll(_),
-            )) => Some(*id),
-            Message::ContextPaste(id)
-            | Message::ContextPasteRead(id, ..)
-            | Message::TerminalEvent(
-                Event::RequestClipboardPaste(id)
-                | Event::Complete(id)
-                | Event::NavigateCompletion(id, _),
-            )
-            | Message::InsertCompletion(id, _) => Some(*id),
-            Message::ResolvePaste(_) => self.pending_paste.as_ref().map(|p| p.id),
-            _ => None,
-        };
+        let input_session = user_input_target(&message, self.pending_paste.as_ref().map(|p| p.id));
         if input_session.is_some_and(|id| self.visible_commands.block_input(id)) {
             return (Navigation::Stay, Task::none());
         }
@@ -832,9 +816,33 @@ impl Terminals {
                 {
                     let count = self
                         .catalog
-                        .list(input, commands, session.ssh.is_none())
+                        .list(id, input, commands, session.ssh.is_none())
                         .len();
                     session.line.move_choice(delta, count);
+                }
+                Navigation::Stay
+            }
+            Message::ScrollCompletion(id, delta) => {
+                if let Some(session) = self
+                    .sessions
+                    .iter_mut()
+                    .find(|s| Some(id) == active && s.terminal.id == id)
+                    && let Some(input) = session.line.query()
+                    && session.terminal.completion_anchor(input).is_some()
+                {
+                    let count = self
+                        .catalog
+                        .list(id, input, commands, session.ssh.is_none())
+                        .len();
+                    let rows = match delta {
+                        iced::mouse::ScrollDelta::Lines { y, .. } => {
+                            -y.signum() * y.abs().ceil().min(5.0)
+                        }
+                        iced::mouse::ScrollDelta::Pixels { y, .. } => {
+                            -y.signum() * (y.abs() / 25.0).ceil().min(5.0)
+                        }
+                    };
+                    session.line.scroll_choices(rows as i32, count);
                 }
                 Navigation::Stay
             }
@@ -1078,11 +1086,13 @@ impl Terminals {
                     && let Some(query) = session.line.query()
                     && session.terminal.completion_anchor(query).is_some()
                     && let Some(suggestion) = {
-                        let list = self.catalog.list(query, commands, session.ssh.is_none());
+                        let list = self
+                            .catalog
+                            .list(id, query, commands, session.ssh.is_none());
                         let index = session
                             .line
                             .choice
-                            .unwrap_or(0)
+                            .unwrap_or_else(|| session.line.visible_start(list.len()))
                             .min(list.len().saturating_sub(1));
                         list.into_iter()
                             .enumerate()
@@ -1165,18 +1175,15 @@ impl Terminals {
                                             return false;
                                         }
                                         Some(":busy") => {
-                                            session.line.reset();
+                                            if let Some(line) = session.line.executed() {
+                                                self.catalog.record(id, &line);
+                                            }
                                             return false;
                                         }
                                         _ => {}
                                     }
                                 }
                                 BackendCommand::Write(bytes) if active == Some(id) => {
-                                    if matches!(bytes.as_slice(), [b'\r' | b'\n'])
-                                        && let Some(line) = session.line.entered()
-                                    {
-                                        self.catalog.record(line);
-                                    }
                                     session.line.wrote(bytes);
                                     if !bytes.is_empty()
                                         && session.line.query().is_some()
@@ -1737,6 +1744,7 @@ impl Terminals {
             }
         });
         self.visible_commands.closed(id);
+        self.catalog.close(id);
         let Session {
             terminal, mut ssh, ..
         } = self.sessions.remove(index);
@@ -1885,7 +1893,10 @@ impl Terminals {
             return None;
         }
         let socket = ssh.monitor_socket().filter(|path| path.exists())?;
-        Some(Target::Remote { socket, endpoint: request.endpoint.clone() })
+        Some(Target::Remote {
+            socket,
+            endpoint: request.endpoint.clone(),
+        })
     }
 
     pub(crate) fn session_files(
@@ -2405,7 +2416,10 @@ impl Terminals {
         let items = session
             .line
             .query()
-            .map(|query| self.catalog.list(query, commands, session.ssh.is_none()))
+            .map(|query| {
+                self.catalog
+                    .list(id, query, commands, session.ssh.is_none())
+            })
             .unwrap_or_default();
         let anchor = session
             .line
@@ -2426,7 +2440,10 @@ impl Terminals {
         }
 
         let width = viewport.width.min(335.0);
-        let height = 30.0 + 26.0 * items.len() as f32;
+        let count = items.len();
+        let first = session.line.visible_start(count);
+        let visible = count.min(completion::VISIBLE_ROWS);
+        let height = 30.0 + 26.0 * visible as f32;
         let highlight = session
             .line
             .choice
@@ -2439,13 +2456,18 @@ impl Terminals {
         };
         let mut options = column![
             container(row![
-                style::caption("命令建议"),
+                style::caption(format!(
+                    "命令建议 {}–{}/{}",
+                    first + 1,
+                    first + visible,
+                    count
+                )),
                 Space::new().width(Fill),
-                style::caption("↓ 选建议 · ↑ 查历史 · Tab 填入"),
+                style::caption("↑↓ 选择 · Tab 填入"),
             ])
             .padding([4, 7])
         ];
-        for (index, item) in items.into_iter().enumerate() {
+        for (index, item) in items.into_iter().enumerate().skip(first).take(visible) {
             let content = row![
                 style::raw_heading(item.command.trim_end().to_owned())
                     .size(11)
@@ -2475,6 +2497,10 @@ impl Terminals {
             .width(width)
             .padding(4)
             .style(|t| style::card(t, style::PANEL, 8));
+        // Capture the wheel even at the first / last page, so it never scrolls
+        // the terminal behind the popup. The five-row window moves independently.
+        let bubble =
+            mouse_area(bubble).on_scroll(move |delta| Message::ScrollCompletion(id, delta));
         terminal.push(pin(bubble).x(x).y(y)).into()
     }
 
@@ -2533,6 +2559,77 @@ fn terminal_icon_button(
 // notification. This never sends an escape sequence or key to the user's shell.
 fn latest(terminal: &mut Terminal) {
     terminal.handle(Command::ProxyToBackend(BackendCommand::Write(Vec::new())));
+}
+
+// All keyboard, clipboard and suggestion interactions must pass the same
+// exact-session lock. The recent completion popup wheel is also user input.
+fn user_input_target(message: &Message, pending_paste: Option<u64>) -> Option<u64> {
+    match message {
+        Message::TerminalEvent(Event::BackendCall(
+            id,
+            BackendCommand::Write(_) | BackendCommand::MouseReport(..) | BackendCommand::Scroll(_),
+        )) => Some(*id),
+        Message::ContextPaste(id)
+        | Message::ContextPasteRead(id, ..)
+        | Message::TerminalEvent(
+            Event::RequestClipboardPaste(id)
+            | Event::Complete(id)
+            | Event::NavigateCompletion(id, _)
+            | Event::DismissCompletion(id),
+        )
+        | Message::InsertCompletion(id, _)
+        | Message::ScrollCompletion(id, _) => Some(*id),
+        Message::ResolvePaste(_) => pending_paste,
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn completion_popup_and_terminal_input_share_exact_ai_lock() {
+    let id = 10;
+    let mut commands = visible_command::VisibleCommands::default();
+    let token = commands.begin(id, std::time::Instant::now()).unwrap();
+    let input = [
+        Message::ScrollCompletion(id, iced::mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 }),
+        Message::InsertCompletion(id, Some("uptime".into())),
+        Message::TerminalEvent(Event::NavigateCompletion(id, 1)),
+        Message::TerminalEvent(Event::Complete(id)),
+        Message::TerminalEvent(Event::DismissCompletion(id)),
+        Message::TerminalEvent(Event::BackendCall(id, BackendCommand::Write(vec![b'a']))),
+        Message::TerminalEvent(Event::BackendCall(id, BackendCommand::Scroll(1))),
+        Message::ContextPaste(id),
+        Message::ResolvePaste(true),
+    ];
+    for message in input {
+        assert!(
+            user_input_target(&message, Some(id))
+                .is_some_and(|target| commands.block_input(target))
+        );
+    }
+    assert!(
+        !user_input_target(
+            &Message::ScrollCompletion(11, iced::mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 }),
+            Some(id)
+        )
+        .is_some_and(|target| commands.block_input(target))
+    );
+    assert!(user_input_target(&Message::ContextCopy(id), Some(id)).is_none());
+    assert!(
+        user_input_target(
+            &Message::TerminalEvent(Event::BackendCall(
+                id,
+                BackendCommand::ProcessAlacrittyEvent(AlacrittyEvent::Wakeup)
+            )),
+            Some(id)
+        )
+        .is_none()
+    );
+    commands.event(id, ":busy");
+    commands.event(id, ":status:0");
+    commands.event(id, ":ready");
+    assert!(commands.poll(token).unwrap().is_ok());
+    assert!(!commands.block_input(id));
 }
 
 #[cfg(test)]

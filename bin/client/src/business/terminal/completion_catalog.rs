@@ -1,10 +1,11 @@
 use super::super::command_templates::Commands;
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     env, fs,
 };
 
-const LIMIT: usize = 8;
+const LIMIT: usize = 10;
+const RECENT_MATCH_LIMIT: usize = 2;
 const RECENT_LIMIT: usize = 24;
 const HISTORY_LIMIT: usize = 64;
 const HISTORY_MAX_LEN: usize = 256;
@@ -104,21 +105,35 @@ pub(super) struct Suggestion {
 #[derive(Default)]
 pub(super) struct Catalog {
     pub(super) executables: BTreeSet<String>,
+    sessions: HashMap<u64, SessionHistory>,
+}
+
+#[derive(Default)]
+struct SessionHistory {
     recent: VecDeque<String>,
-    // Full command lines typed in this process, kept in memory only.
+    // Only current-session verified commands. Never persisted, synced, or sent to a model.
     history: VecDeque<String>,
 }
 
 impl Catalog {
-    pub(super) fn record(&mut self, line: &str) {
-        if !line.is_empty()
-            && line.len() <= HISTORY_MAX_LEN
-            && line == line.trim()
-            && line.bytes().all(|b| (b' '..=b'~').contains(&b))
+    pub(super) fn close(&mut self, session: u64) {
+        self.sessions.remove(&session);
+    }
+
+    pub(super) fn record(&mut self, session: u64, line: &str) {
+        // Respect leading-space history suppression; never import shell history from disk.
+        if line.is_empty()
+            || line != line.trim()
+            || line.len() > HISTORY_MAX_LEN
+            || !line.bytes().all(|b| (b' '..=b'~').contains(&b))
         {
-            self.history.retain(|item| item != line);
-            self.history.push_front(line.to_owned());
-            self.history.truncate(HISTORY_LIMIT);
+            return;
+        }
+        let state = self.sessions.entry(session).or_default();
+        if safe_history_line(line) {
+            state.history.retain(|item| item != line);
+            state.history.push_front(line.to_owned());
+            state.history.truncate(HISTORY_LIMIT);
         }
         // Retain only recognized command names/subcommands, never arguments.
         let mut words = line.split_ascii_whitespace();
@@ -171,16 +186,26 @@ impl Catalog {
                 key.push_str(name);
             }
         }
-        self.recent.retain(|item| item != &key);
-        self.recent.push_front(key);
-        self.recent.truncate(RECENT_LIMIT);
+        state.recent.retain(|item| item != &key);
+        state.recent.push_front(key);
+        state.recent.truncate(RECENT_LIMIT);
     }
 
-    pub(super) fn list(&self, input: &str, library: &Commands, local: bool) -> Vec<Suggestion> {
+    pub(super) fn list(
+        &self,
+        session: u64,
+        input: &str,
+        library: &Commands,
+        local: bool,
+    ) -> Vec<Suggestion> {
+        let empty = SessionHistory::default();
+        let state = self.sessions.get(&session).unwrap_or(&empty);
         let mut result = vec![];
         let mut seen = BTreeSet::new();
-        let mut push = |command: String, hint: String| {
-            if result.len() < LIMIT
+        let library_items = library.completions(input);
+        let static_limit = LIMIT.saturating_sub(library_items.len().min(2));
+        let mut push = |command: String, hint: String, limit: usize| {
+            if result.len() < limit
                 && command.starts_with(input)
                 && command.len() > input.len()
                 && seen.insert(command.trim_end().to_owned())
@@ -188,10 +213,21 @@ impl Catalog {
                 result.push(Suggestion { command, hint });
             }
         };
-        // Reserve up to three leading slots for matching recent command paths, without
-        // skipping levels in the Docker/APT command tree. Only sanitized paths are used.
+        // Match the actual prefix, newest first, at most two history suggestions.
+        // The rest of the ten-slot budget remains available for other sources.
+        let matches: Vec<_> = state
+            .history
+            .iter()
+            .filter(|entry| entry.starts_with(input) && entry.len() > input.len())
+            .take(RECENT_MATCH_LIMIT)
+            .collect();
+        let remaining_recent = RECENT_MATCH_LIMIT.saturating_sub(matches.len());
+        for entry in matches {
+            push(entry.clone(), "历史命令".into(), LIMIT);
+        }
+        // Any unused recent slots may show sanitized command paths, not raw arguments.
         if local {
-            for entry in self
+            for entry in state
                 .recent
                 .iter()
                 .filter(|entry| {
@@ -202,12 +238,16 @@ impl Catalog {
                         !suffix.trim_start_matches(' ').contains(' ')
                     })
                 })
-                .take(3)
+                .take(remaining_recent)
             {
-                push(format!("{entry} "), "最近使用".into());
+                push(format!("{entry} "), "最近使用".into(), static_limit);
             }
             if input.len() < "docker".len() && "docker".starts_with(input) {
-                push("docker ".into(), "Docker · 管理容器和镜像".into());
+                push(
+                    "docker ".into(),
+                    "Docker · 管理容器和镜像".into(),
+                    static_limit,
+                );
             }
             for (root, hint) in [
                 ("apt", "APT · 管理 Debian / Ubuntu 软件包"),
@@ -218,7 +258,7 @@ impl Catalog {
                     && input.len() < root.len()
                     && root.starts_with(input)
                 {
-                    push(format!("{root} "), hint.into());
+                    push(format!("{root} "), hint.into(), static_limit);
                 }
             }
             for parent in [
@@ -241,29 +281,14 @@ impl Catalog {
                 {
                     for (name, hint) in children(parent) {
                         let path = format!("{parent} {name}");
-                        let hint = if self.recent.contains(&path) {
-                            format!("{hint} · 最近使用")
-                        } else {
-                            (*hint).into()
-                        };
-                        push(format!("{path} "), hint);
+                        push(format!("{path} "), (*hint).into(), static_limit);
                     }
                     break;
                 }
             }
         }
-        // Suggest full command lines typed earlier in this process, for both local
-        // and SSH terminals. History never leaves the process.
-        for entry in self
-            .history
-            .iter()
-            .filter(|entry| entry.starts_with(input) && entry.len() > input.len())
-            .take(3)
-        {
-            push(entry.clone(), "历史命令".into());
-        }
-        for (name, command) in library.completions(input) {
-            push(command.into(), format!("命令库 · {name}"));
+        for (name, command) in library_items {
+            push(command.into(), format!("命令库 · {name}"), LIMIT);
         }
         if local && !input.contains(' ') {
             for name in self
@@ -272,11 +297,73 @@ impl Catalog {
                 .take_while(|name| name.starts_with(input))
                 .take(LIMIT)
             {
-                push(format!("{name} "), "本机可执行命令".into());
+                push(format!("{name} "), "本机可执行命令".into(), LIMIT);
             }
         }
         result
     }
+}
+
+// Obvious credential-bearing commands are never surfaced as full history.
+// A shell cannot identify every application-specific secret; the remaining
+// suggestions stay local to the same open terminal session only.
+fn safe_history_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    if [
+        "password",
+        "passwd",
+        "authorization",
+        "bearer ",
+        "token",
+        "secret",
+        "api-key",
+        "api_key",
+        "apikey",
+        "private-key",
+        "private_key",
+        "begin private",
+        "sshpass",
+        "docker login",
+        "-----begin",
+    ]
+    .iter()
+    .any(|s| lower.contains(s))
+    {
+        return false;
+    }
+    let words = shell_words::split(line).unwrap_or_default();
+    if words.is_empty()
+        || words.iter().any(|w| {
+            w.contains("://")
+                && w.split_once("://").is_some_and(|(_, remainder)| {
+                    remainder
+                        .split('/')
+                        .next()
+                        .is_some_and(|authority| authority.contains('@'))
+                })
+        })
+    {
+        return false;
+    }
+    let first = words[0]
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if first.contains('=') || matches!(first.as_str(), "export" | "set" | "env") {
+        return false;
+    }
+    if matches!(
+        first.as_str(),
+        "mysql" | "mariadb" | "redis-cli" | "curl" | "wget"
+    ) && words.iter().skip(1).any(|w| {
+        ["-p", "-a", "-u", "--user"]
+            .iter()
+            .any(|flag| w.starts_with(flag))
+    }) {
+        return false;
+    }
+    true
 }
 
 fn children(parent: &str) -> &'static [(&'static str, &'static str)] {
@@ -342,19 +429,97 @@ pub(super) fn executables() -> BTreeSet<String> {
 mod tests {
     use super::*;
     #[test]
+    fn two_recent_results_maximum_with_static_and_library_candidates() {
+        let mut catalog = Catalog::default();
+        for suffix in ["first", "second", "third", "fourth"] {
+            catalog.record(1, &format!("docker logs {suffix}"));
+        }
+        let list = catalog.list(1, "docker ", &Commands::default(), true);
+        assert_eq!(list[0].command, "docker logs fourth");
+        assert_eq!(list[1].command, "docker logs third");
+        assert_eq!(
+            list.iter()
+                .filter(|s| matches!(s.hint.as_str(), "历史命令" | "最近使用"))
+                .count(),
+            2
+        );
+        assert_eq!(list.len(), 10);
+        assert!(list.iter().skip(2).any(|s| s.command == "docker image "));
+        assert!(list.iter().all(|s| s.command.starts_with("docker ")));
+        assert_eq!(
+            list.iter()
+                .map(|s| s.command.trim_end())
+                .collect::<BTreeSet<_>>()
+                .len(),
+            list.len()
+        );
+        assert!(
+            catalog
+                .list(1, "apt", &Commands::default(), true)
+                .iter()
+                .all(|s| s.hint != "历史命令" && s.hint != "最近使用")
+        );
+    }
+
+    #[test]
+    fn history_is_session_scoped_bounded_and_excludes_credential_lines() {
+        let mut catalog = Catalog::default();
+        let library = Commands::default();
+        catalog.record(1, "echo alpha");
+        catalog.record(1, " echo private");
+        catalog.record(
+            1,
+            "curl -H 'Authorization: Bearer private' https://example.test",
+        );
+        catalog.record(1, "export API_KEY=private");
+        catalog.record(1, "mysql -pprivate");
+        assert!(
+            catalog
+                .list(1, "e", &library, false)
+                .iter()
+                .any(|s| s.command == "echo alpha")
+        );
+        assert!(
+            catalog
+                .list(2, "e", &library, false)
+                .iter()
+                .all(|s| s.command != "echo alpha")
+        );
+        assert_eq!(catalog.sessions[&1].history, ["echo alpha"]);
+        for i in 0..20 {
+            catalog.record(1, &format!("echo item-{i}"));
+        }
+        assert!(catalog.list(1, "e", &library, true).len() <= 10);
+        catalog.close(1);
+        assert!(catalog.sessions.get(&1).is_none());
+    }
+
+    #[test]
+    fn actual_recent_full_line_is_not_hidden_by_builtin_command_tree() {
+        let mut catalog = Catalog::default();
+        catalog.record(1, "docker logs my-container");
+        let results = catalog.list(1, "docker ", &Commands::default(), true);
+        assert!(
+            results
+                .iter()
+                .any(|s| s.command == "docker logs my-container")
+        );
+    }
+
+    #[test]
     fn moves_down_the_docker_tree() {
         let mut c = Catalog::default();
         c.executables.insert("dot".into());
         let library = Commands::default();
-        let list = c.list("do", &library, true);
+        let list = c.list(1, "do", &library, true);
         assert_eq!(list[0].command, "docker ");
         assert!(list.iter().any(|s| s.command == "dot "));
         for input in ["docker", "docker "] {
-            let list = c.list(input, &library, true);
+            let list = c.list(1, input, &library, true);
             assert_eq!(list[0].command, "docker image ");
             assert_eq!(list[1].command, "docker run ");
         }
-        let list = c.list("docker image ", &library, true);
+        let list = c.list(1, "docker image ", &library, true);
         assert_eq!(list[0].command, "docker image ls ");
         assert_eq!(list[1].command, "docker image rm ");
         assert_eq!(list[2].command, "docker image pull ");
@@ -364,9 +529,12 @@ mod tests {
     fn suggests_apt_subcommands_and_list_options() {
         let mut catalog = Catalog::default();
         let library = Commands::default();
-        catalog.record("sudo apt install /home/private/secret.deb");
-        catalog.record("apt search internal-package");
-        assert_eq!(catalog.recent, ["apt search", "sudo apt install"]);
+        catalog.record(1, "sudo apt install /home/private/secret.deb");
+        catalog.record(1, "apt search internal-package");
+        assert_eq!(
+            catalog.sessions[&1].recent,
+            ["apt search", "sudo apt install"]
+        );
         for (input, expected) in [
             ("ap", "apt "),
             ("apt in", "apt install "),
@@ -376,33 +544,39 @@ mod tests {
             ("apt-cache p", "apt-cache policy "),
             ("sudo apt pu", "sudo apt purge "),
         ] {
-            let results = catalog.list(input, &library, true);
-            assert_eq!(results[0].command, expected, "{input}");
+            let results = catalog.list(1, input, &library, true);
+            assert!(
+                results.iter().any(|s| s.command == expected),
+                "{input}: expected {expected}"
+            );
             assert!(
                 results
                     .iter()
                     .all(|item| !item.command.contains("{{") && !item.command.contains(" -y"))
             );
         }
-        assert!(catalog.list("apt install pr", &library, true).is_empty());
+        assert!(catalog.list(1, "apt install pr", &library, true).is_empty());
     }
 
     #[test]
     fn recent_keeps_paths_not_arguments() {
         let mut c = Catalog::default();
-        c.record("docker image pull private.example/team/internal");
+        c.record(1, "docker image pull private.example/team/internal");
         c.executables.insert("curl".into());
-        c.record("curl --header Authorization:private http://example.test");
-        c.record("SECRET=hidden");
-        c.record("private-token");
-        assert_eq!(c.recent, ["curl", "docker image pull"]);
+        c.record(1, "curl --header Authorization:private http://example.test");
+        c.record(1, "SECRET=hidden");
+        c.record(1, "private-token");
+        assert_eq!(c.sessions[&1].recent, ["curl", "docker image pull"]);
         let library = Commands::default();
-        let results = c.list("docker image ", &library, true);
-        assert_eq!(results[0].command, "docker image pull ");
-        assert_eq!(results[0].hint, "最近使用");
-        assert_eq!(c.list("cu", &library, true)[0].hint, "最近使用");
+        let results = c.list(1, "docker image ", &library, true);
         assert!(
-            !c.list("docker ", &library, true)
+            results
+                .iter()
+                .any(|s| s.command == "docker image pull " && s.hint == "最近使用")
+        );
+        assert_eq!(c.list(1, "cu", &library, true)[0].hint, "最近使用");
+        assert!(
+            !c.list(1, "docker ", &library, true)
                 .iter()
                 .any(|item| item.command == "docker image pull ")
         );
@@ -412,17 +586,19 @@ mod tests {
     fn remote_completion_includes_typed_history_and_library() {
         let mut catalog = Catalog::default();
         catalog.executables.insert("curl".into());
-        catalog.record("curl --header Authorization:private http://example.test");
+        catalog.record(1, "curl --header Authorization:private http://example.test");
         let library = Commands::default();
-        let list = catalog.list("cu", &library, false);
-        assert_eq!(
-            list[0].command,
-            "curl --header Authorization:private http://example.test"
-        );
+        catalog.record(1, "curl -I https://example.test");
+        let list = catalog.list(1, "cu", &library, false);
+        assert_eq!(list[0].command, "curl -I https://example.test");
         assert_eq!(list[0].hint, "历史命令");
         assert!(
+            list.iter()
+                .all(|s| !s.command.contains("Authorization:private"))
+        );
+        assert!(
             catalog
-                .list("c", &library, false)
+                .list(1, "c", &library, false)
                 .iter()
                 .all(|item| item.hint == "历史命令" || item.hint.starts_with("命令库"))
         );
@@ -431,10 +607,10 @@ mod tests {
     #[test]
     fn history_suggests_full_commands_in_latest_order() {
         let mut catalog = Catalog::default();
-        catalog.record("ip addr show");
-        catalog.record("ip route");
+        catalog.record(1, "ip addr show");
+        catalog.record(1, "ip route");
         let library = Commands::default();
-        let list = catalog.list("ip", &library, false);
+        let list = catalog.list(1, "ip", &library, false);
         assert_eq!(list[0].command, "ip route");
         assert_eq!(list[0].hint, "历史命令");
         assert_eq!(list[1].command, "ip addr show");
