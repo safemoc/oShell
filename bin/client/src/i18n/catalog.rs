@@ -3723,6 +3723,7 @@ pub(super) static STRINGS: &[(&str, &str)] = &[
         "请先勾选允许访问的主机。",
         "Check hosts allowed to access first.",
     ),
+    ("AI 助手设置", "AI assistant settings"),
     ("助手模式", "Assistant mode"),
     ("AI 助手 · 助手模式", "AI assistant · Assistant mode"),
     ("问答模式：基于真实只读诊断分析问题、给出建议，不修改系统，始终隐式执行。Agent 模式：可以诊断、审核后执行修复并验证结果。",

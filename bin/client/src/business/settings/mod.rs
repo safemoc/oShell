@@ -78,7 +78,7 @@ impl Section {
 
 const BASIC_GROUPS: &[(&str, &[&str])] = &[
     ("终端", &["多行粘贴", "高亮设置"]),
-    ("AI 助手", &["助手模式", "执行过程显示", "本地 MCP"]),
+    ("AI 助手", &["AI 助手设置"]),
     ("主题与语言", &["应用主题", "界面强调色", "界面语言"]),
     ("启动与功能入口", &["开机启动", "直接退出", "GPU 硬件加速"]),
     (
@@ -543,7 +543,17 @@ impl Settings {
         if self.entry == Some("高亮设置") {
             return self.highlights.view();
         }
-        row![self.sidebar(), self.workspace(paste, mcp, hosts)]
+        row![
+            self.sidebar(),
+            container(style::panel::continuous(
+                self.workspace(paste, mcp, hosts),
+                HOSTS_PANEL,
+            ))
+            .padding(iced::Padding { right: 8.0, ..iced::Padding::ZERO })
+            .width(Fill)
+            .height(Fill),
+        ]
+            .spacing(8)
             .height(Fill)
             .width(Fill)
             .into()
@@ -715,11 +725,10 @@ impl Settings {
                     self.background.view(entry).map(Message::Background)
                 }
                 "多行粘贴" => paste_view(paste),
-                "本地 MCP" => mcp.settings_view(hosts).map(Message::Mcp),
-                "助手模式" => {
-                    use crate::{business::ai::Mode, config::ai_mode};
+                "AI 助手设置" => {
+                    use crate::{business::ai::Mode, config::{ExecutionVisibility, ai_mode, ai_visibility}};
                     column![
-                        heading("AI 助手 · 助手模式"),
+                        heading("助手模式"),
                         caption("问答模式：基于真实只读诊断分析问题、给出建议，不修改系统，始终隐式执行。Agent 模式：可以诊断、审核后执行修复并验证结果。"),
                         row![
                             button(ui_text("问答模式")).style(if ai_mode() == Mode::Qa { selected } else { secondary })
@@ -727,13 +736,7 @@ impl Settings {
                             button(ui_text("Agent 模式")).style(if ai_mode() == Mode::Agent { selected } else { secondary })
                                 .padding([7,10]).on_press(Message::AiMode(Mode::Agent)),
                         ].spacing(8),
-                        caption(&self.config_notice),
-                    ].spacing(12).into()
-                }
-                "执行过程显示" => {
-                    use crate::config::{ExecutionVisibility, ai_visibility};
-                    column![
-                        heading("AI 助手 · 执行过程显示"),
+                        heading("执行过程显示"),
                         caption("Agent 显式模式在当前终端真实执行，并暂时锁定手动输入；隐式模式使用独立 SSH 通道，不干扰交互终端。问答模式的只读诊断始终隐式。两种模式均保留操作确认。"),
                         row![
                             button(ui_text("显式模式")).style(if ai_visibility() == ExecutionVisibility::Explicit { selected } else { secondary })
@@ -742,6 +745,7 @@ impl Settings {
                                 .padding([7,10]).on_press(Message::AiVisibility(ExecutionVisibility::Implicit)),
                         ].spacing(8),
                         caption(&self.config_notice),
+                        mcp.settings_view(hosts).map(Message::Mcp),
                     ].spacing(12).into()
                 }
                 "开机启动" => self.startup_view(),
@@ -850,6 +854,10 @@ fn matched_entries(query: &str) -> impl Iterator<Item = (&'static str, &'static 
                     || crate::i18n::search_terms(entry)
                         .to_lowercase()
                         .contains(query)
+                    || (*entry == "AI 助手设置"
+                        && ["助手模式", "执行过程显示", "本地 MCP", "问答模式", "Agent 模式"]
+                            .iter()
+                            .any(|alias| crate::i18n::search_terms(alias).to_lowercase().contains(query)))
             })
             .map(move |entry| (group, entry))
     })

@@ -992,7 +992,7 @@ impl Desktop {
         if matches!(message, mcp::Message::Open) {
             let task = self.update(Message::ShowPage(Page::Settings));
             self.settings.update(settings::Message::Section(settings::Section::Basic));
-            self.settings.update(settings::Message::Open("本地 MCP"));
+            self.settings.update(settings::Message::Open("AI 助手设置"));
             return task;
         }
         if matches!(message, mcp::Message::Close) {
@@ -1611,7 +1611,7 @@ impl Desktop {
             Page::Ai => self.ai_workspace(),
             Page::Plugins => self.tools.view().map(Message::Tools),
         };
-        let body = column![page].width(Fill).height(Fill);
+        let body = column![page, chrome::workspace_footer_separator()].width(Fill).height(Fill);
         let shell = chrome::window_frame(
             layout
                 .push(
