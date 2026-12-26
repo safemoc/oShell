@@ -223,6 +223,56 @@ impl Commands {
         *self = Self::new();
     }
 
+    /// Record a user-confirmed command in the default personal group, without running it.
+    pub(crate) fn assistant_record(
+        &mut self,
+        name: &str,
+        command: &str,
+        description: &str,
+    ) -> Result<usize, String> {
+        let store = self.store.as_ref().ok_or("本机命令库不可用")?;
+        let command = command.trim_end_matches('\n');
+        if command.trim().is_empty()
+            || command
+                .chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\t')
+        {
+            return Err("请输入有效命令".into());
+        }
+        let id = self.snippets.len();
+        let item = Snippet {
+            id,
+            name: name.trim().to_owned(),
+            command: command.to_owned(),
+            description: description.to_owned(),
+            category: 0,
+            builtin: false,
+            favorite: false,
+        };
+        let mut saved = Saved {
+            groups: self.groups.clone(),
+            snippets: self
+                .snippets
+                .iter()
+                .filter(|s| !s.builtin)
+                .cloned()
+                .collect(),
+            builtin_favorites: self
+                .snippets
+                .iter()
+                .filter(|s| s.builtin && s.favorite)
+                .map(|s| (s.name.clone(), s.command.clone()))
+                .collect(),
+        };
+        saved.snippets.push(item.clone());
+        saved.validate()?;
+        store
+            .save(STORAGE_KEY, &saved)
+            .map_err(|_| "保存命令失败")?;
+        self.snippets.push(item);
+        Ok(id)
+    }
+
     pub(crate) fn quick_open_items(&self) -> Vec<(usize, String, String)> {
         self.snippets
             .iter()
@@ -730,6 +780,22 @@ fn variable_names(command: &str) -> Vec<&str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn assistant_record_saves_without_running_and_validates_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.sqlite3");
+        let mut commands = Commands::with_store(Store::test_at(&path).unwrap()).unwrap();
+        assert!(commands.assistant_record("", "echo x", "").is_err());
+        assert!(commands.assistant_record("x", "", "").is_err());
+        assert!(commands.assistant_record("x", "echo x\u{1b}", "").is_err());
+        let id = commands
+            .assistant_record("查看日志", "journalctl -n 20", "诊断")
+            .unwrap();
+        let persisted = Commands::with_store(Store::test_at(&path).unwrap()).unwrap();
+        assert_eq!(persisted.snippets[id].command, "journalctl -n 20");
+        assert!(!persisted.snippets[id].builtin);
+    }
+
     #[test]
     fn only_printable_single_line_commands_can_be_sent() {
         for denied in ["", "echo one\necho two", "echo x\r", "echo a\u{1b}"] {

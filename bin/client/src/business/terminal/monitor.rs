@@ -260,6 +260,77 @@ impl Monitor {
         false
     }
 
+    /// Return only the cached matching monitor sample. The assistant must not
+    /// implicitly start paused monitoring or disclose a different host's sample.
+    pub(super) fn assistant_summary(&self, id: u64) -> Result<String, String> {
+        if self.active != Some(id) {
+            return Err("当前终端没有对应的监控数据，请在该终端打开系统监控。".into());
+        }
+        let (sample, at) = self.snapshot.as_ref().ok_or("系统监控尚未取得样本")?;
+        use std::fmt::Write;
+        let mut out = format!(
+            "系统监控（缓存，{}秒前，{}）\n系统：{}\n逻辑核心：{}\n运行时间（秒）：{}\nCPU：{}\n",
+            at.elapsed().as_secs(),
+            if self.paused {
+                "已暂停"
+            } else {
+                "采集中"
+            },
+            sample
+                .system
+                .as_deref()
+                .unwrap_or("未知")
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(256)
+                .collect::<String>(),
+            sample.cores.map_or("未知".into(), |n| n.to_string()),
+            sample.uptime.map_or("未知".into(), |n| n.to_string()),
+            self.cpu.map_or("未知".into(), |n| format!("{n:.1}%")),
+        );
+        if let Some((used, total)) = sample.memory {
+            let _ = writeln!(out, "内存（字节，采样原始值）：{used} / {total}");
+        }
+        if let Some((used, total)) = sample.disk {
+            let _ = writeln!(out, "磁盘（字节，采样原始值）：{used} / {total}");
+        }
+        if let Some(load) = sample.load {
+            let _ = writeln!(
+                out,
+                "负载：{:.2} / {:.2} / {:.2}",
+                load[0], load[1], load[2]
+            );
+        }
+        if let Some((rx, tx)) = self.speed {
+            let _ = writeln!(out, "网络速率（字节/秒）：接收 {rx:.0}，发送 {tx:.0}");
+        }
+        let _ = writeln!(
+            out,
+            "进程数：{}",
+            sample
+                .process_count
+                .map_or("未知".into(), |n| n.to_string())
+        );
+        let mut top: Vec<_> = sample.processes.iter().collect();
+        top.sort_by_key(|p| std::cmp::Reverse(p.memory));
+        if !top.is_empty() {
+            let _ = writeln!(out, "内存占用前五进程：");
+            for p in top.into_iter().take(5) {
+                let name: String = p
+                    .name
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(128)
+                    .collect();
+                let _ = writeln!(out, "PID {} / {} / {} 字节", p.pid, name, p.memory);
+            }
+        }
+        if self.error.is_some() {
+            let _ = writeln!(out, "注意：最近一次采样失败；以上是此前的缓存数据。");
+        }
+        Ok(out)
+    }
+
     pub(super) fn view(&self, id: u64, label: &str) -> Element<'static, Message> {
         let current = self.active == Some(id);
         let data = if current {
@@ -1553,6 +1624,28 @@ fn collection_button(light: Light) -> Element<'static, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn assistant_monitor_uses_only_matching_cache_and_explains_pause() {
+        let mut monitor = Monitor::default();
+        assert!(monitor.assistant_summary(1).is_err());
+        monitor.active = Some(7);
+        monitor.snapshot = Some((
+            Sample {
+                system: Some("fixture".into()),
+                memory: Some((10, 20)),
+                ..Sample::default()
+            },
+            Instant::now(),
+        ));
+        monitor.paused = true;
+        assert!(monitor.assistant_summary(8).is_err());
+        let report = monitor.assistant_summary(7).unwrap();
+        assert!(
+            report.contains("fixture") && report.contains("已暂停") && report.contains("10 / 20")
+        );
+        assert!(report.contains("CPU：未知"));
+    }
+
     #[test]
     fn computes_cpu_and_ignores_results_from_other_tabs() {
         let mut model = Monitor {

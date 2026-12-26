@@ -1697,6 +1697,13 @@ impl Terminals {
         }
     }
 
+    pub(crate) fn assistant_monitor_summary(&self, session_id: u64) -> Result<String, String> {
+        if !self.has_session(session_id) {
+            return Err("终端会话已关闭".into());
+        }
+        self.monitor.assistant_summary(session_id)
+    }
+
     pub(crate) fn session_directory(&self, id: u64) -> Option<&str> {
         self.sessions
             .iter()

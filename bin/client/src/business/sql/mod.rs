@@ -150,6 +150,8 @@ pub(crate) struct Workspace {
     selected: Option<String>,
     edit: Option<Edit>,
     session: Option<Session>,
+    assistant_connection_scope: Option<String>,
+    assistant_query_scope: Option<String>,
     password: Secret,
     editor: text_editor::Content,
     result: Option<QueryResult>,
@@ -172,6 +174,8 @@ impl Workspace {
     pub(crate) fn reload(&mut self) -> Task<Message> {
         self.edit = None;
         self.session = None;
+        self.assistant_connection_scope = None;
+        self.assistant_query_scope = None;
         self.result = None;
         self.log.clear();
         self.show_schema = false;
@@ -189,6 +193,71 @@ impl Workspace {
         }
     }
 
+    /// The currently authenticated connection, with no credentials or endpoint disclosure.
+    pub(crate) fn assistant_target(&self) -> Option<(String, String, bool)> {
+        self.session.as_ref()?;
+        let profile = self.current()?;
+        Some((
+            self.assistant_connection_scope.clone()?,
+            profile.name.clone(),
+            profile.read_only,
+        ))
+    }
+
+    /// Execute the exact statement the user approved, against the connection
+    /// identified in that approval, using the SQL page's ordinary history/result path.
+    /// No auto-connect or permission elevation.
+    pub(crate) fn assistant_execute(
+        &mut self,
+        expected_id: &str,
+        query: &str,
+    ) -> Result<Task<Message>, String> {
+        if self.busy.is_some() || self.edit.is_some() {
+            return Err("数据库工作台正忙，请先完成当前操作".into());
+        }
+        if self.assistant_target().as_ref().map(|t| t.0.as_str()) != Some(expected_id) {
+            return Err("已连接的数据库发生变化，请重新确认连接和 SQL".into());
+        }
+        if query.trim().is_empty() || query.len() > 128 * 1024 || query.contains('\0') {
+            return Err("请输入有效 SQL（最多 128 KB）".into());
+        }
+        self.editor = text_editor::Content::with_text(query);
+        let task = self.update(Message::Execute);
+        self.assistant_query_scope = Some(expected_id.to_owned());
+        Ok(task)
+    }
+
+    /// Bounded result preview in the originating connection. This content
+    /// remains local; any model upload requires a separate explicit decision.
+    pub(crate) fn assistant_result(&self, expected_id: &str) -> Result<String, String> {
+        if self.assistant_connection_scope.as_deref() != Some(expected_id)
+            || self.assistant_query_scope.as_deref() != Some(expected_id)
+            || self.busy.is_some()
+        {
+            return Err("数据库连接已变化或查询尚未完成".into());
+        }
+        if let Some(result) = &self.result {
+            let mut out = format!(
+                "SQL 执行完成：返回行数 {}，受影响行数 {}，结果{}截断。\n",
+                result.rows.len(),
+                result.affected,
+                if result.truncated { "已" } else { "未" }
+            );
+            out.push_str("列名：");
+            for (i, c) in result.columns.iter().take(32).enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.extend(c.chars().filter(|c| !c.is_control()).take(128));
+            }
+            return Ok(out);
+        }
+        Err(self
+            .status
+            .clone()
+            .unwrap_or_else(|| "没有可用的查询结果".into()))
+    }
+
     fn current(&self) -> Option<&Profile> {
         self.profiles
             .iter()
@@ -198,6 +267,8 @@ impl Workspace {
     fn select(&mut self, id: String) -> Task<Message> {
         if self.selected.as_ref() != Some(&id) {
             self.session = None;
+            self.assistant_connection_scope = None;
+            self.assistant_query_scope = None;
             self.password = Secret::default();
             self.result = None;
             self.log.clear();
@@ -334,6 +405,8 @@ impl Workspace {
                     Ok(()) => {
                         self.edit = None;
                         self.session = None;
+                        self.assistant_connection_scope = None;
+                        self.assistant_query_scope = None;
                         self.password = Secret::default();
                         self.result = None;
                         if let Some(p) = self.profiles.iter_mut().find(|p| p.id == profile.id) {
@@ -387,6 +460,8 @@ impl Workspace {
                 match result {
                     Ok(session) => {
                         self.session = Some(session);
+                        self.assistant_connection_scope = Some(uuid::Uuid::new_v4().to_string());
+                        self.assistant_query_scope = None;
                         self.info("已连接数据库。");
                     }
                     Err(reason) => self.err(reason),
@@ -394,6 +469,8 @@ impl Workspace {
             }
             Message::Disconnect if self.busy.is_none() => {
                 self.session = None;
+                self.assistant_connection_scope = None;
+                self.assistant_query_scope = None;
                 self.password = Secret::default();
                 self.schema = None;
                 self.info("已断开连接。");
@@ -423,6 +500,7 @@ impl Workspace {
                 self.info("已格式化 SQL；未执行，内容未发送给 AI。");
             }
             Message::Execute if self.busy.is_none() => {
+                self.assistant_query_scope = None;
                 let query = self.editor.text().trim().to_owned();
                 if query.is_empty() {
                     self.err("请输入一条 SQL。");
@@ -702,6 +780,16 @@ fn export_json(result: &QueryResult) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assistant_cannot_run_a_query_without_matching_live_connection() {
+        let mut ws = Workspace::default();
+        assert!(ws.assistant_target().is_none());
+        assert!(ws.assistant_execute("missing", "SELECT 1").is_err());
+        assert!(ws.assistant_result("missing").is_err());
+        assert!(ws.editor.text().trim().is_empty());
+        assert!(ws.busy.is_none());
+    }
 
     #[test]
     fn profile_requires_complete_network_settings() {
