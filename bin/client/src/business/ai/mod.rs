@@ -17,22 +17,18 @@ const PROMPT_ID: &str = "ai-assistant-prompt";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
-    Ops,
-    General,
+    Qa,
     Agent,
 }
 
 impl Mode {
     fn instruction(self) -> &'static str {
         match self {
-            Self::Ops => {
-                "你是 oShell 的 SRE 运维助手，帮助诊断服务异常、部署失败和 SSH 连接问题。先根据用户明确提供的上下文和命令结果定位问题，区分事实与推测；缺少证据时先建议只读诊断，再给最小修复、风险、回退和可验证的检查。需要执行的命令用独立的 bash 代码块，每块仅包含一项操作，说明执行目标及预期结果。你不能自行访问主机、运行命令或宣称操作成功；只有用户审核运行并提交的实际结果才是验证依据。"
-            }
-            Self::General => {
-                "你是 oShell 的对话助手。请清楚、简洁地回答。你不能读取本地数据、执行命令或操作终端。"
+            Self::Qa => {
+                "你是 oShell 的只读运维问答助手。分析用户主动提供的报错、终端上下文、已有系统监控与真实诊断结果，区分事实和推测。建议用户通过界面采集固定只读诊断（磁盘、运行时长、系统版本、端口、失败服务、错误日志），只读已连接数据库中可审核 SELECT 查询。你不能自主调用工具或修改系统、执行修复、写笔记/命令、运行任意命令；给出可审阅的修复方案，未经用户提供确凿结果不得宣称执行成功。"
             }
             Self::Agent => {
-                "你是 oShell 的技术计划助手。帮用户把任务拆成诊断、最小修复、验证与回退步骤；只提供建议，不要声称已执行操作。"
+                "你是 oShell 的 SRE 运维助手，帮助诊断服务异常、部署失败和 SSH 连接问题。先根据用户明确提供的上下文和命令结果定位问题，区分事实与推测；缺少证据时先建议只读诊断，再给最小修复、风险、回退和可验证的检查。需要执行的命令用独立的 bash 代码块，SQL 用独立 sql 代码块，每块仅包含一项操作，说明执行目标及预期结果。用户可在运维操作区审核并确认命令或 SQL、保存笔记及命令、带入监控和实际结果。你不能自行调用这些操作或宣称执行成功；只有用户提交的真实结果才是验证依据。"
             }
         }
     }
@@ -65,6 +61,7 @@ pub(crate) enum Message {
     Stream(u64, Event),
     Cancel,
     AttachContext,
+    AttachTerminalSelection,
     ToggleOperations,
     ToggleExecutionLog,
     ExecutionVisibility(crate::config::ExecutionVisibility),
@@ -75,6 +72,7 @@ pub(crate) enum Message {
     ConfirmCommand,
     DismissCommand,
     CancelCommand,
+    PollVisible,
     CommandFinished(u64, Result<String, String>),
     AttachResult,
     Local(tools::Action),
@@ -125,14 +123,22 @@ pub(crate) struct TerminalContext {
 struct ProposedCommand {
     session: u64,
     label: String,
+    directory: Option<String>,
     command: String,
+    mode: crate::config::ExecutionVisibility,
 }
 
 struct RunningCommand {
     nonce: u64,
     proposed: ProposedCommand,
-    task: iced::task::Handle,
+    executor: CommandExecutor,
     started: Instant,
+    cancel_requested: bool,
+}
+
+enum CommandExecutor {
+    Implicit(iced::task::Handle),
+    Visible(u64),
 }
 
 struct CommandResult {
@@ -181,7 +187,7 @@ pub(crate) struct Assistant {
 impl Default for Assistant {
     fn default() -> Self {
         Self {
-            mode: Mode::Ops,
+            mode: Mode::Qa,
             chats: Vec::new(),
             active: None,
             query: String::new(),
@@ -231,6 +237,10 @@ impl Assistant {
         match message {
             Message::Resize(w) => self.width = w,
             Message::SwitchMode(mode) => {
+                if self.mode_locked() || self.mode == mode {
+                    return Task::none();
+                }
+                self.invalidate_reviews();
                 self.mode = mode;
                 if let Some(index) = self.active {
                     self.chats[index].mode = mode;
@@ -238,6 +248,8 @@ impl Assistant {
             }
             Message::Search(query) => self.query = query,
             Message::New => {
+                if self.operation_running() { return Task::none(); }
+                self.invalidate_reviews();
                 self.store_draft();
                 self.active = None;
                 self.query.clear();
@@ -247,6 +259,8 @@ impl Assistant {
                 return operation::focus(PROMPT_ID);
             }
             Message::Select(index) => {
+                if self.operation_running() { return Task::none(); }
+                self.invalidate_reviews();
                 if self.active != Some(index) && self.chats.get(index).is_some() {
                     self.store_draft();
                     let chat = &self.chats[index];
@@ -279,12 +293,12 @@ impl Assistant {
                     }
                 }
             }
-            Message::RequestClearHistory if !self.chats.is_empty() && self.pending.is_none() => {
+            Message::RequestClearHistory if !self.chats.is_empty() && self.pending.is_none() && !self.operation_running() => {
                 self.dismiss();
                 self.pane = Pane::ConfirmClearHistory;
             }
             Message::ConfirmClearHistory
-                if matches!(self.pane, Pane::ConfirmClearHistory) && self.pending.is_none() =>
+                if matches!(self.pane, Pane::ConfirmClearHistory) && self.pending.is_none() && !self.operation_running() =>
             {
                 self.chats.clear();
                 self.active = None;
@@ -393,16 +407,17 @@ impl Assistant {
                     Err(_) => Some("保存执行显示模式失败，未更改。"),
                 };
             }
-            Message::Local(action) => {
+            Message::Local(action) if self.allows_local_action(&action) => {
                 self.operations = true;
                 self.local_tools.edit(action);
             }
-            Message::EditCommand(action) if self.running_command.is_none() => {
+            Message::Local(_) => {},
+            Message::EditCommand(action) if self.agent_enabled() && self.running_command.is_none() => {
                 self.command_draft.perform(action);
                 self.proposed_command = None;
                 self.command_notice = None;
             }
-            Message::UseCommand(command) if self.running_command.is_none() => {
+            Message::UseCommand(command) if self.command_allowed(&command) && self.running_command.is_none() => {
                 self.operations = true;
                 self.local_tools.kind = tools::Kind::Ssh;
                 self.command_draft = text_editor::Content::with_text(&command);
@@ -411,8 +426,9 @@ impl Assistant {
             }
             Message::DismissCommand => self.proposed_command = None,
             Message::CancelCommand => {
-                if let Some(running) = self.running_command.take() {
-                    running.task.abort();
+                if self.running_command.as_ref().is_some_and(|r| matches!(r.executor, CommandExecutor::Implicit(_))) {
+                    let running = self.running_command.take().unwrap();
+                    if let CommandExecutor::Implicit(task) = running.executor { task.abort(); }
                     self.record_command(CommandResult {
                         proposed: running.proposed,
                         result: Err("已取消本地 SSH 通道，不能保证远端命令已停止；请核对远端实际状态。".into()),
@@ -420,6 +436,7 @@ impl Assistant {
                     });
                 }
             }
+            Message::PollVisible => {},
             Message::CommandFinished(nonce, result) => {
                 if self.running_command.as_ref().is_some_and(|running| running.nonce == nonce) {
                     let running = self.running_command.take().unwrap();
@@ -440,7 +457,7 @@ impl Assistant {
                 }
             }
             Message::EditCommand(_) | Message::UseCommand(_) |
-            Message::AttachContext | Message::PrepareCommand | Message::ConfirmCommand => {}
+            Message::AttachContext | Message::AttachTerminalSelection | Message::PrepareCommand | Message::ConfirmCommand => {}
             Message::EditKey(key) if matches!(self.pane, Pane::Options) => self.key_draft = key,
             Message::EditKey(_) => {}
             Message::SaveKey
@@ -574,30 +591,36 @@ impl Assistant {
     }
 
     pub(crate) fn prepare_command(&mut self, context: Option<TerminalContext>) {
-        if self.running_command.is_some() { return; }
+        if self.operation_running() { return; }
         self.proposed_command = None;
         let Some(context) = context.filter(|c| c.remote_ready) else {
             self.command_notice = Some("请在已认证 SSH 终端的 AI 助手中执行。");
             return;
         };
         let command = self.command_draft.text().trim().to_owned();
-        if !valid_command(&command) {
-            self.command_notice = Some("请输入非空命令，最多 8192 字节，不允许控制字符。");
+        if !self.command_allowed(&command) {
+            self.command_notice = Some(if self.agent_enabled() { "请输入非空命令，最多 8192 字节，不允许控制字符。" } else { "问答模式仅允许固定的只读诊断命令。" });
             return;
         }
         self.command_notice = None;
-        self.proposed_command = Some(ProposedCommand { session: context.session, label: context.label, command });
+        self.proposed_command = Some(ProposedCommand {
+            session: context.session, label: context.label, directory: context.directory,
+            command, mode: self.execution_mode(),
+        });
     }
 
     pub(crate) fn confirm_command(
-        &mut self, context: Option<TerminalContext>, target: Option<crate::system::terminal::metrics::Target>
+        &mut self, context: Option<TerminalContext>, target: Option<crate::system::terminal::metrics::Target>,
+        start_visible: impl FnOnce(u64, &str) -> Result<u64, String>,
     ) -> Task<Message> {
-        if self.running_command.is_some() { return Task::none(); }
+        if self.operation_running() { return Task::none(); }
         let Some(proposed) = self.proposed_command.take() else { return Task::none(); };
-        if !context.as_ref().is_some_and(|c| c.remote_ready && c.session == proposed.session && c.label == proposed.label)
+        if !context.as_ref().is_some_and(|c| c.remote_ready && c.session == proposed.session && c.label == proposed.label && c.directory == proposed.directory)
             || self.command_draft.text().trim() != proposed.command
+            || self.execution_mode() != proposed.mode
+            || !self.command_allowed(&proposed.command)
         {
-            self.command_notice = Some("会话或命令已变化，未执行；请重新审核。");
+            self.command_notice = Some("会话、目录、命令或执行模式已变化，未执行；请重新审核。");
             return Task::none();
         }
         let Some(target @ crate::system::terminal::metrics::Target::Remote { .. }) = target else {
@@ -605,11 +628,78 @@ impl Assistant {
             return Task::none();
         };
         let nonce = self.next_nonce();
-        let cmd = proposed.command.clone();
-        let (task, handle) = Task::perform(crate::business::mcp::remote::execute(target, cmd), move |result| Message::CommandFinished(nonce, result)).abortable();
-        self.running_command = Some(RunningCommand { nonce, proposed, task: handle.abort_on_drop(), started: Instant::now() });
+        let started = Instant::now();
+        let (executor, task) = match proposed.mode {
+            crate::config::ExecutionVisibility::Explicit => match start_visible(proposed.session, &proposed.command) {
+                Ok(token) => (CommandExecutor::Visible(token), Task::none()),
+                Err(error) => {
+                    self.record_command(CommandResult { proposed, result: Err(error), elapsed: started.elapsed() });
+                    return Task::none();
+                }
+            },
+            crate::config::ExecutionVisibility::Implicit => {
+                let cmd = proposed.command.clone();
+                let (task, handle) = Task::perform(crate::business::mcp::remote::execute(target, cmd), move |result| Message::CommandFinished(nonce, result)).abortable();
+                (CommandExecutor::Implicit(handle.abort_on_drop()), task)
+            }
+        };
+        self.running_command = Some(RunningCommand { nonce, proposed, executor, started, cancel_requested: false });
         self.command_notice = None;
         task
+    }
+
+    pub(crate) fn visible_token(&self) -> Option<u64> {
+        match &self.running_command.as_ref()?.executor {
+            CommandExecutor::Visible(token) => Some(*token),
+            CommandExecutor::Implicit(_) => None,
+        }
+    }
+
+    pub(crate) fn cancelling_visible(&mut self, token: u64, result: Result<(), String>) {
+        if self.visible_token() == Some(token) {
+            if result.is_ok() {
+                self.running_command.as_mut().unwrap().cancel_requested = true;
+            } else {
+                self.local_tools.notice = result.err();
+            }
+        }
+    }
+
+    pub(crate) fn finish_visible(&mut self, token: u64, result: Result<String, String>) -> Task<Message> {
+        if self.visible_token() == Some(token) {
+            let nonce = self.running_command.as_ref().unwrap().nonce;
+            return self.update(Message::CommandFinished(nonce, result));
+        }
+        Task::none()
+    }
+
+    pub(crate) fn agent_enabled(&self) -> bool { self.mode == Mode::Agent }
+
+    fn execution_mode(&self) -> crate::config::ExecutionVisibility {
+        if self.agent_enabled() { crate::config::ai_visibility() } else { crate::config::ExecutionVisibility::Implicit }
+    }
+
+    fn command_allowed(&self, value: &str) -> bool {
+        if self.agent_enabled() { valid_command(value) } else { READ_ONLY_DIAGNOSTICS.iter().any(|(_, command)| *command == value.trim()) }
+    }
+
+    pub(crate) fn allows_local_action(&self, action: &tools::Action) -> bool {
+        use tools::{Action, Kind};
+        self.agent_enabled() || !matches!(action,
+            Action::Select(Kind::Notes | Kind::Commands) | Action::Title(_) | Action::Body(_) |
+            Action::Tags(_) | Action::Scope(_) | Action::SaveNote | Action::SaveCommand)
+    }
+
+    fn operation_running(&self) -> bool { self.running_command.is_some() || self.local_tools.sql_running }
+
+    fn mode_locked(&self) -> bool { self.pending.is_some() || self.operation_running() }
+
+    fn invalidate_reviews(&mut self) {
+        self.proposed_command = None;
+        self.local_tools.sql_review = None;
+        self.operations = false;
+        self.local_tools.kind = tools::Kind::Ssh;
+        self.command_draft = text_editor::Content::new();
     }
 
     fn record_command(&mut self, result: CommandResult) {
@@ -638,6 +728,12 @@ impl Assistant {
         })
     }
 }
+
+const READ_ONLY_DIAGNOSTICS: &[(&str, &str)] = &[
+    ("磁盘", "df -h"), ("运行时长", "uptime"), ("系统", "uname -srm"),
+    ("监听端口", "ss -lnt"), ("失败服务", "systemctl --failed --no-pager"),
+    ("错误日志", "journalctl -p err -n 50 --no-pager"),
+];
 
 fn valid_command(value: &str) -> bool {
     !value.is_empty() && value.len() <= 8192 && value.chars().all(|c| !c.is_control() || matches!(c, '\n' | '\t'))
@@ -709,17 +805,18 @@ mod tests {
     #[test]
     fn command_review_requires_exact_remote_session_and_explicit_confirmation() {
         let mut ai = Assistant::default();
+        send(&mut ai, Message::SwitchMode(Mode::Agent));
         let original = TerminalContext { session: 10, label: "SSH fixture".into(), directory: None, remote_ready: true };
         send(&mut ai, Message::UseCommand("uptime".into()));
         assert!(ai.proposed_command.is_none() && ai.running_command.is_none());
         ai.prepare_command(Some(original.clone()));
         assert_eq!(ai.proposed_command.as_ref().unwrap().command, "uptime");
         let changed = TerminalContext { session: 11, ..original.clone() };
-        drop(ai.confirm_command(Some(changed), None));
+        drop(ai.confirm_command(Some(changed), None, |_, _| panic!("wrong session")));
         assert!(ai.running_command.is_none());
         assert!(ai.proposed_command.is_none());
         ai.prepare_command(Some(original.clone()));
-        drop(ai.confirm_command(Some(original.clone()), Some(crate::system::terminal::metrics::Target::Local)));
+        drop(ai.confirm_command(Some(original.clone()), Some(crate::system::terminal::metrics::Target::Local), |_, _| panic!("not remote")));
         assert!(ai.running_command.is_none());
         assert_eq!(proposed_shell("test\n```bash\nuptime\n```").as_deref(), Some("uptime"));
         assert!(proposed_shell("```python\nprint(1)\n```").is_none());
@@ -728,11 +825,36 @@ mod tests {
     #[test]
     fn terminal_evidence_requires_manual_send_and_preserves_existing_draft() {
         let mut ai = Assistant::default();
+        send(&mut ai, Message::SwitchMode(Mode::Agent));
         send(&mut ai, Message::UsePrompt("why?"));
         drop(ai.attach_context(Some(TerminalContext { session: 1, label: "SSH target".into(), directory: Some("/srv/app".into()), remote_ready: true })));
         assert!(ai.draft.text().contains("why?"));
         assert!(ai.draft.text().contains("/srv/app"));
         assert!(ai.pending.is_none() && ai.chats.is_empty());
+    }
+
+    #[test]
+    fn qa_allows_only_implicit_fixed_diagnostics_and_mode_switch_invalidates_review() {
+        let mut ai = Assistant::default();
+        assert!(!ai.agent_enabled());
+        let ctx = TerminalContext { session: 1, label: "SSH".into(), directory: None, remote_ready: true };
+        send(&mut ai, Message::UseCommand("uptime; touch /tmp/file".into()));
+        ai.prepare_command(Some(ctx.clone()));
+        assert!(ai.proposed_command.is_none());
+        assert!(!ai.allows_local_action(&tools::Action::SaveNote));
+        assert!(!ai.allows_local_action(&tools::Action::SaveCommand));
+        assert!(ai.allows_local_action(&tools::Action::AttachMonitor));
+        send(&mut ai, Message::UseCommand("uptime".into()));
+        ai.prepare_command(Some(ctx.clone()));
+        assert_eq!(ai.proposed_command.as_ref().unwrap().mode, crate::config::ExecutionVisibility::Implicit);
+        send(&mut ai, Message::SwitchMode(Mode::Agent));
+        send(&mut ai, Message::UseCommand("uptime".into()));
+        ai.prepare_command(Some(ctx.clone()));
+        assert!(ai.proposed_command.is_some());
+        send(&mut ai, Message::SwitchMode(Mode::Qa));
+        assert!(ai.proposed_command.is_none());
+        drop(ai.confirm_command(Some(ctx), None, |_, _| panic!("QA must not execute")));
+        assert!(ai.running_command.is_none());
     }
 
     #[test]

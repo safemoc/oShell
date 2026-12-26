@@ -29,8 +29,8 @@ struct Config {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ExecutionVisibility {
-    #[default]
     Explicit,
+    #[default]
     Implicit,
 }
 
@@ -694,15 +694,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ai_visibility_is_explicit_by_default_and_persists_without_overwriting_other_preferences() {
+    fn ai_visibility_is_implicit_by_default_and_persists_without_overwriting_other_preferences() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         fs::write(&path, "[external]\nkeep = true\n").unwrap();
-        assert_eq!(read_or_create(&path).unwrap().ai.execution_visibility, ExecutionVisibility::Explicit);
-        save_at(&path, "ai", |values| {
-            values.insert("execution_visibility".into(), toml::Value::try_from(ExecutionVisibility::Implicit).unwrap());
-        }).unwrap();
         assert_eq!(read_or_create(&path).unwrap().ai.execution_visibility, ExecutionVisibility::Implicit);
+        save_at(&path, "ai", |values| {
+            values.insert("execution_visibility".into(), toml::Value::try_from(ExecutionVisibility::Explicit).unwrap());
+        }).unwrap();
+        assert_eq!(read_or_create(&path).unwrap().ai.execution_visibility, ExecutionVisibility::Explicit);
         let table: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
         assert_eq!(table["external"]["keep"].as_bool(), Some(true));
     }

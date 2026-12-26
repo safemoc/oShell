@@ -56,6 +56,8 @@ pub(crate) struct LocalTools {
     pub sql: text_editor::Content,
     pub sql_review: Option<SqlReview>,
     pub sql_last: Option<SqlReview>,
+    pub sql_running: bool,
+    pub sql_result: Option<Result<String, String>>,
     pub notice: Option<String>,
 }
 
@@ -86,7 +88,7 @@ impl LocalTools {
         }
     }
 
-    pub(crate) fn review_sql(&mut self, target: Option<SqlTarget>) {
+    pub(crate) fn review_sql(&mut self, target: Option<SqlTarget>, agent: bool) {
         self.sql_review = None;
         let Some(target) = target else {
             self.notice = Some("请先在 SQL 工作台连接目标数据库。".into());
@@ -97,13 +99,17 @@ impl LocalTools {
             self.notice = Some("请输入 SQL，最多 64 KB。".into());
             return;
         }
+        if !agent && (!target.read_only || !readonly_query(&query)) {
+            self.notice = Some("问答模式仅允许已有只读连接上的单条 SELECT 查询。".into());
+            return;
+        }
         self.notice = None;
         self.sql_review = Some(SqlReview {target, query});
     }
 
-    pub(crate) fn approved_sql(&mut self, active: Option<SqlTarget>) -> Option<SqlReview> {
+    pub(crate) fn approved_sql(&mut self, active: Option<SqlTarget>, agent: bool) -> Option<SqlReview> {
         let review = self.sql_review.take()?;
-        if active.as_ref() != Some(&review.target) || self.sql.text().trim() != review.query {
+        if self.sql_running || active.as_ref() != Some(&review.target) || self.sql.text().trim() != review.query || (!agent && (!review.target.read_only || !readonly_query(&review.query))) {
             self.notice = Some("数据库、权限或语句已变化，未执行；请重新审核。".into());
             return None;
         }
@@ -123,16 +129,29 @@ impl LocalTools {
     }
 }
 
+// Conservative secondary check; the actual database connection must ALSO be read-only.
+// The database engine supplies read-only transactions or SQLite read-only handles.
+fn readonly_query(query: &str) -> bool {
+    let query = query.trim().trim_end_matches(';').trim_end();
+    let mut words = query.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|s| !s.is_empty()).map(str::to_ascii_uppercase);
+    if words.next().as_deref() != Some("SELECT") || query.contains(';') ||
+        query.contains("--") || query.contains("/*") {
+        return false;
+    }
+    !words.any(|word| matches!(word.as_str(), "INSERT" | "UPDATE" | "DELETE" | "DROP" | "ALTER" | "CREATE" | "TRUNCATE" | "COPY" | "CALL" | "EXECUTE" | "INTO" | "ATTACH" | "DETACH" | "SET" | "LOCK" | "GRANT" | "REVOKE"))
+}
+
 fn action_button(label: &'static str, action: Action, enabled: bool) -> Element<'static, Message> {
     command_button(label, Message::Local(action), enabled, false)
 }
 
-pub(super) fn toolbar(tools: &LocalTools) -> Element<'static, Message> {
+pub(super) fn toolbar(tools: &LocalTools, agent: bool) -> Element<'static, Message> {
     let buttons = [
         ("SSH", Kind::Ssh), ("笔记", Kind::Notes), ("命令库", Kind::Commands),
         ("系统监控", Kind::Monitor), ("SQL", Kind::Sql),
     ];
-    row(buttons.into_iter().map(|(label, kind)|
+    row(buttons.into_iter().filter(|(_, kind)| agent || !matches!(kind, Kind::Notes | Kind::Commands)).map(|(label, kind)|
         command_button(label, Message::Local(Action::Select(kind)), true, tools.kind == kind)))
         .spacing(4).align_y(Center).wrap().into()
 }
@@ -141,6 +160,7 @@ pub(super) fn view<'a>(
     tools: &'a LocalTools,
     terminal: Option<&TerminalContext>,
     sql_target: Option<&SqlTarget>,
+    agent: bool,
 ) -> Element<'a, Message> {
     let mut content = column![].spacing(5).width(Fill);
     match tools.kind {
@@ -178,9 +198,11 @@ pub(super) fn view<'a>(
                     if target.read_only { "只读" } else { "有写入权限" })),
                 None => caption("请先在 SQL 工作台连接目标数据库。"),
             });
-            if let Some(review) = &tools.sql_review {
+            if tools.sql_running {
+                content = content.push(caption("当前 SQL 执行中，请等待数据库工作台返回结果。"));
+            } else if let Some(review) = &tools.sql_review {
                 content = content.push(heading(format!("审核 SQL：{}", review.target.name)));
-                content = content.push(caption("将按当前数据库权限执行完整语句，写操作可能改变数据。"));
+                content = content.push(caption(if agent { "将按当前数据库权限执行完整语句，写操作可能改变数据。" } else { "问答模式将通过已连接的只读数据库执行 SELECT 查询。" }));
                 content = content.push(scrollable(raw_text(&review.query)).height(80));
                 content = content.push(row![
                     action_button("取消", Action::CancelSqlReview, true),
@@ -195,7 +217,14 @@ pub(super) fn view<'a>(
             }
             if let Some(last) = &tools.sql_last {
                 content = content.push(raw_caption(format!("最近提交：{}", last.target.name)));
-                content = content.push(action_button("将 SQL 执行结果带入草稿", Action::AttachSqlResult, sql_target == Some(&last.target)));
+                if let Some(result) = &tools.sql_result {
+                    content = content.push(caption(if result.is_ok() { "SQL 已成功返回" } else { "SQL 未确认成功" }));
+                    if crate::config::ai_visibility() == crate::config::ExecutionVisibility::Explicit {
+                        content = content.push(raw_caption(&last.query));
+                        content = content.push(scrollable(raw_text(match result { Ok(text) | Err(text) => text })).height(84));
+                    }
+                }
+                content = content.push(action_button("将 SQL 执行结果带入草稿", Action::AttachSqlResult, tools.sql_result.is_some() || (!tools.sql_running && sql_target == Some(&last.target))));
             }
         }
     }
@@ -209,18 +238,35 @@ pub(super) fn view<'a>(
 mod tests {
     use super::*;
     #[test]
+    fn qa_sql_requires_read_only_connection_and_single_select() {
+        let target = SqlTarget { id: "db-a".into(), name: "fixture".into(), read_only: true };
+        let mut tools = LocalTools::default();
+        tools.sql = text_editor::Content::with_text("SELECT 1");
+        tools.review_sql(Some(SqlTarget { read_only: false, ..target.clone() }), false);
+        assert!(tools.sql_review.is_none());
+        tools.review_sql(Some(target.clone()), false);
+        assert!(tools.sql_review.is_some());
+        assert!(tools.approved_sql(Some(target.clone()), false).is_some());
+        for sql in ["DELETE FROM x", "SELECT 1; DELETE FROM x", "SELECT 1 INTO OUTFILE '/tmp/x'", "/*x*/ SELECT 1"] {
+            tools.sql = text_editor::Content::with_text(sql);
+            tools.review_sql(Some(target.clone()), false);
+            assert!(tools.sql_review.is_none(), "{sql}");
+        }
+    }
+
+    #[test]
     fn sql_review_is_bound_to_target_permissions_and_exact_statement() {
         let mut tools = LocalTools::default();
         let target = SqlTarget { id: "db-a".into(), name: "fixture".into(), read_only: true };
         tools.sql = text_editor::Content::with_text("SELECT 1");
-        tools.review_sql(Some(target.clone()));
-        assert!(tools.approved_sql(Some(SqlTarget { read_only: false, ..target.clone() })).is_none());
-        tools.review_sql(Some(target.clone()));
+        tools.review_sql(Some(target.clone()), true);
+        assert!(tools.approved_sql(Some(SqlTarget { read_only: false, ..target.clone() }), true).is_none());
+        tools.review_sql(Some(target.clone()), true);
         tools.sql = text_editor::Content::with_text("DELETE FROM fixture");
-        assert!(tools.approved_sql(Some(target.clone())).is_none());
+        assert!(tools.approved_sql(Some(target.clone()), true).is_none());
         tools.sql = text_editor::Content::with_text("SELECT 1");
-        tools.review_sql(Some(target.clone()));
-        assert_eq!(tools.approved_sql(Some(target)).unwrap().query, "SELECT 1");
-        assert!(tools.approved_sql(None).is_none());
+        tools.review_sql(Some(target.clone()), true);
+        assert_eq!(tools.approved_sql(Some(target), true).unwrap().query, "SELECT 1");
+        assert!(tools.approved_sql(None, true).is_none());
     }
 }

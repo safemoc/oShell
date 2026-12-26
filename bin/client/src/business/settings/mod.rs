@@ -709,7 +709,7 @@ impl Settings {
                     use crate::config::{ExecutionVisibility, ai_visibility};
                     column![
                         heading("AI 助手 · 执行过程显示"),
-                        caption("显式模式展示命令、状态和结果；隐式模式默认折叠命令与原始输出，可查看执行日志。两种模式都保留操作确认。"),
+                        caption("Agent 显式模式在当前终端真实执行，并暂时锁定手动输入；隐式模式使用独立 SSH 通道，不干扰交互终端。问答模式的只读诊断始终隐式。两种模式均保留操作确认。"),
                         row![
                             button(ui_text("显式模式")).style(if ai_visibility() == ExecutionVisibility::Explicit { selected } else { secondary })
                                 .padding([7,10]).on_press(Message::AiVisibility(ExecutionVisibility::Explicit)),
