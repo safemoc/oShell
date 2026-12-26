@@ -404,7 +404,7 @@ pub(super) fn footer(
     elapsed: f32,
 ) -> Element<'static, Message> {
     let (total, online) = hosts;
-    container(
+    let stats = container(
         row![
             Light::aggregate(total, online).dot(elapsed),
             caption(format!("{total} 台主机 · {online} 台在线")),
@@ -424,8 +424,13 @@ pub(super) fn footer(
         left: 10.0,
         ..iced::Padding::ZERO
     })
-    .width(Fill)
-    .into()
+    .width(Fill);
+    column![
+        Space::new().height(2),
+        container(Space::new()).width(Fill).height(1)
+            .style(|theme| surface(theme, BORDER, 0)),
+        stats,
+    ].width(Fill).into()
 }
 
 fn theme_button(light: bool) -> Element<'static, Message> {

@@ -37,7 +37,20 @@ pub(crate) enum ExecutionVisibility {
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct AiPreferences {
+    mode: crate::business::ai::Mode,
     execution_visibility: ExecutionVisibility,
+}
+
+pub(crate) fn ai_mode() -> crate::business::ai::Mode {
+    startup().ai.mode
+}
+
+pub(crate) fn save_ai_mode(value: crate::business::ai::Mode) -> Result<(), Box<dyn Error>> {
+    save("ai", |values| {
+        values.insert("mode".into(), toml::Value::try_from(value).expect("AI mode serializes"));
+    })?;
+    reload();
+    Ok(())
 }
 
 pub(crate) fn ai_visibility() -> ExecutionVisibility {
@@ -703,6 +716,21 @@ fn validate_font(font: &Typography) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assistant_mode_defaults_to_qa_and_persists_independently() {
+        use crate::business::ai::Mode;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[ai]\nexecution_visibility = \"explicit\"\n").unwrap();
+        assert_eq!(read_or_create(&path).unwrap().ai.mode, Mode::Qa);
+        save_at(&path, "ai", |values| {
+            values.insert("mode".into(), toml::Value::try_from(Mode::Agent).unwrap());
+        }).unwrap();
+        let config = read_or_create(&path).unwrap();
+        assert_eq!(config.ai.mode, Mode::Agent);
+        assert_eq!(config.ai.execution_visibility, ExecutionVisibility::Explicit);
+    }
 
     #[test]
     fn ai_visibility_is_implicit_by_default_and_persists_without_overwriting_other_preferences() {

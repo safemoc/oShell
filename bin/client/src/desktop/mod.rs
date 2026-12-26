@@ -7,7 +7,7 @@ use iced::{
     animation::Animation,
     keyboard,
     time::{Duration, Instant},
-    widget::{column, row, sensor, stack},
+    widget::{column, row, stack},
     window,
 };
 
@@ -64,8 +64,6 @@ struct Desktop {
     assistant: ai::Assistant,
     sql: sql::Workspace,
     mcp: mcp::Hub,
-    mcp_panel: bool,
-    ai_work_area: f32,
     terminals: Terminals,
     settings: Settings,
     search: search::Search,
@@ -120,7 +118,6 @@ enum Message {
     Assistant(ai::Message),
     Sql(sql::Message),
     Mcp(mcp::Message),
-    ResizeAi(f32),
     ShowPage(Page),
     Settings(settings::Message),
     Window(WindowAction),
@@ -157,11 +154,9 @@ impl Desktop {
             commands: command_templates::Commands::new(),
             notes: notes::Notes::new(),
             tools: plugins::Tools::default(),
-            assistant: ai::Assistant::default(),
+            assistant: ai::Assistant::from_preferences(),
             sql: sql::Workspace::default(),
             mcp: mcp::Hub::default(),
-            mcp_panel: false,
-            ai_work_area: 1100.0,
             terminals: Terminals::new(),
             settings,
             search: search::Search::default(),
@@ -352,7 +347,6 @@ impl Desktop {
                     }
                 }
                 self.page = page;
-                self.mcp_panel = false;
                 if page == Page::Notes {
                     self.notes.set_scope(None);
                     self.notes.set_hosts(self.hosts.note_hosts());
@@ -577,6 +571,9 @@ impl Desktop {
             Message::Assistant(ai::Message::Local(action)) => {
                 return self.update_ai_tools(action);
             }
+            Message::Assistant(ai::Message::SwitchMode(mode)) => {
+                self.assistant.persist_mode_from_toggle(mode);
+            }
             Message::Assistant(message) => {
                 return self.assistant.update(message).map(Message::Assistant);
             }
@@ -602,7 +599,6 @@ impl Desktop {
                 }
                 return task;
             }
-            Message::ResizeAi(width) => self.ai_work_area = width,
             Message::Settings(settings::Message::Sync(message)) => {
                 let reload = match &message {
                     crate::business::sync::Message::Transferred(
@@ -652,6 +648,11 @@ impl Desktop {
                     .settings
                     .import_background(matches!(edit, settings::BackgroundEdit::Choose))
                     .map(Message::Settings);
+            }
+            Message::Settings(settings::Message::Mcp(message)) => return self.update_mcp(message),
+            Message::Settings(settings::Message::AiMode(mode)) => {
+                let result = self.assistant.persist_mode(mode);
+                self.settings.ai_mode_feedback(result);
             }
             Message::Settings(message) => self.update_settings(message),
             Message::Window(WindowAction::Close) | Message::RequestClose => {
@@ -745,7 +746,6 @@ impl Desktop {
             Message::Escape if self.page == Page::CommandTemplates => self.commands.dismiss(),
             Message::Escape if self.page == Page::Notes => self.notes.dismiss(),
             Message::Escape if self.page == Page::Sql => self.sql.dismiss(),
-            Message::Escape if self.page == Page::Ai && self.mcp_panel => self.mcp_panel = false,
             Message::Escape if self.page == Page::Ai => self.assistant.dismiss(),
             Message::Escape if self.page == Page::Settings => {
                 self.settings.update(settings::Message::Back)
@@ -832,8 +832,13 @@ impl Desktop {
     fn update_settings(&mut self, message: settings::Message) {
         let previous = self.settings.appearance();
         let previous_opacity = self.settings.panel_opacity();
+        if matches!(&message, settings::Message::ApplyConfig) && self.assistant.mode_locked() {
+            self.settings.ai_mode_feedback(Err("当前任务尚未结束，请结束后再修改配置。".into()));
+            return;
+        }
         let old_visibility = config::ai_visibility();
         self.settings.update(message);
+        self.assistant.apply_mode(config::ai_mode());
         if config::ai_visibility() != old_visibility {
             self.assistant.hide_execution_log();
         }
@@ -985,11 +990,12 @@ impl Desktop {
 
     fn update_mcp(&mut self, message: mcp::Message) -> Task<Message> {
         if matches!(message, mcp::Message::Open) {
-            self.mcp_panel = true;
-            return Task::none();
+            let task = self.update(Message::ShowPage(Page::Settings));
+            self.settings.update(settings::Message::Section(settings::Section::Basic));
+            self.settings.update(settings::Message::Open("本地 MCP"));
+            return task;
         }
         if matches!(message, mcp::Message::Close) {
-            self.mcp_panel = false;
             return Task::none();
         }
         let mut hosts = self.hosts.mcp_hosts();
@@ -1210,26 +1216,14 @@ impl Desktop {
     }
 
     fn ai_workspace(&self) -> Element<'_, Message> {
-        let compact = self.ai_work_area < 950.0;
         let chat = self.assistant.view(
-            !self.mcp_panel || !compact,
+            true,
             Message::Assistant,
-            self.mcp.badge(self.mcp_panel).map(Message::Mcp),
+            self.mcp.badge(false).map(Message::Mcp),
             None,
             self.ai_sql_target(),
         );
-        let mut content = row![chat];
-        if self.mcp_panel {
-            content = content.push(style::panel::pane(
-                self.mcp
-                    .view(self.hosts.mcp_hosts(), if compact { 240 } else { 334 })
-                    .map(Message::Mcp),
-            ));
-        }
-        sensor(style::panel::workspace(content))
-            .key("ai-with-mcp")
-            .on_resize(|size| Message::ResizeAi(size.width))
-            .into()
+        style::panel::workspace(row![chat]).into()
     }
 
     fn note_host(&self) -> Option<&str> {
@@ -1584,7 +1578,7 @@ impl Desktop {
             Page::Hosts => self.hosts.view(status_elapsed).map(Message::Hosts),
             Page::Settings => self
                 .settings
-                .view(self.terminals.paste_policy())
+                .view(self.terminals.paste_policy(), &self.mcp, self.hosts.mcp_hosts())
                 .map(Message::Settings),
             Page::Terminal(id) => self
                 .terminals

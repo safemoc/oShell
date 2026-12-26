@@ -235,6 +235,7 @@ fn conversation<'a>(
             ai.pending
                 .as_ref()
                 .filter(|pending| Some(pending.index) == ai.active),
+            ai.agent_enabled(),
         ),
         None => prompts(ai.mode),
     };
@@ -476,6 +477,7 @@ fn prompts(mode: Mode) -> Element<'static, Message> {
 fn transcript<'a>(
     chat: &'a super::Chat,
     pending: Option<&'a super::Pending>,
+    agent_enabled: bool,
 ) -> Element<'a, Message> {
     let mut content = column![heading("当前对话").size(style::type_size(style::Type::Section))]
         .spacing(10)
@@ -487,7 +489,7 @@ fn transcript<'a>(
         ));
         if index + 1 == chat.turns.len()
             && turn.role == "assistant"
-            && chat.mode == Mode::Agent
+            && agent_enabled && chat.mode == Mode::Agent
             && pending.is_none()
         {
             if let Some(command) = proposed_shell(&turn.content) {

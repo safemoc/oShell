@@ -78,7 +78,7 @@ impl Section {
 
 const BASIC_GROUPS: &[(&str, &[&str])] = &[
     ("终端", &["多行粘贴", "高亮设置"]),
-    ("AI 助手", &["执行过程显示"]),
+    ("AI 助手", &["助手模式", "执行过程显示", "本地 MCP"]),
     ("主题与语言", &["应用主题", "界面强调色", "界面语言"]),
     ("启动与功能入口", &["开机启动", "直接退出", "GPU 硬件加速"]),
     (
@@ -113,6 +113,8 @@ pub(crate) enum Message {
     Gpu(crate::config::GpuMode),
     Language(Language),
     AiVisibility(crate::config::ExecutionVisibility),
+    AiMode(crate::business::ai::Mode),
+    Mcp(crate::business::mcp::Message),
     CloseBehavior(CloseBehavior),
     ConfigPath(String),
     ShortcutEdited(ShortcutAction, String),
@@ -172,6 +174,13 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub(crate) fn ai_mode_feedback(&mut self, result: Result<(), String>) {
+        self.config_notice = match result {
+            Ok(()) => "已保存，立即生效。".into(),
+            Err(error) => error,
+        };
+    }
+
     pub(crate) fn reload_from_config(&mut self) {
         self.appearance = Preferences::default();
         self.highlights = highlights::Editor::default();
@@ -293,6 +302,7 @@ impl Settings {
                     Err(error) => format!("未保存：{error}"),
                 };
             }
+            Message::AiMode(_) | Message::Mcp(_) => {}
             Message::AiVisibility(value) => {
                 self.config_notice = match crate::config::save_ai_visibility(value) {
                     Ok(()) => "已保存，立即生效。".into(),
@@ -529,11 +539,11 @@ impl Settings {
         self.config_pending = false;
     }
 
-    pub(crate) fn view(&self, paste: MultilinePaste) -> Element<'_, Message> {
+    pub(crate) fn view<'a>(&'a self, paste: MultilinePaste, mcp: &'a crate::business::mcp::Hub, hosts: Vec<crate::business::mcp::Host>) -> Element<'a, Message> {
         if self.entry == Some("高亮设置") {
             return self.highlights.view();
         }
-        row![self.sidebar(), self.workspace(paste)]
+        row![self.sidebar(), self.workspace(paste, mcp, hosts)]
             .height(Fill)
             .width(Fill)
             .into()
@@ -653,7 +663,7 @@ impl Settings {
         )
     }
 
-    fn workspace(&self, paste: MultilinePaste) -> Element<'_, Message> {
+    fn workspace<'a>(&'a self, paste: MultilinePaste, mcp: &'a crate::business::mcp::Hub, hosts: Vec<crate::business::mcp::Host>) -> Element<'a, Message> {
         let query = self.search.trim().to_lowercase();
         let title = if !query.is_empty() {
             "搜索设置".to_owned()
@@ -705,6 +715,21 @@ impl Settings {
                     self.background.view(entry).map(Message::Background)
                 }
                 "多行粘贴" => paste_view(paste),
+                "本地 MCP" => mcp.settings_view(hosts).map(Message::Mcp),
+                "助手模式" => {
+                    use crate::{business::ai::Mode, config::ai_mode};
+                    column![
+                        heading("AI 助手 · 助手模式"),
+                        caption("问答模式：基于真实只读诊断分析问题、给出建议，不修改系统，始终隐式执行。Agent 模式：可以诊断、审核后执行修复并验证结果。"),
+                        row![
+                            button(ui_text("问答模式")).style(if ai_mode() == Mode::Qa { selected } else { secondary })
+                                .padding([7,10]).on_press(Message::AiMode(Mode::Qa)),
+                            button(ui_text("Agent 模式")).style(if ai_mode() == Mode::Agent { selected } else { secondary })
+                                .padding([7,10]).on_press(Message::AiMode(Mode::Agent)),
+                        ].spacing(8),
+                        caption(&self.config_notice),
+                    ].spacing(12).into()
+                }
                 "执行过程显示" => {
                     use crate::config::{ExecutionVisibility, ai_visibility};
                     column![

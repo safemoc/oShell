@@ -8,13 +8,13 @@ use server::{Operation, Policy, Service, Snapshot};
 
 use iced::{
     Center, Element, Fill,
-    widget::{checkbox, column, container, row, scrollable},
+    widget::{checkbox, column, row},
 };
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 use crate::style::{
-    ACCENT, FIELD, Icon, MUTED, caption, heading, icon, quiet, raw_caption, secondary, surface,
+    ACCENT, Icon, caption, heading, icon, quiet, raw_caption, secondary,
     ui_text,
 };
 
@@ -192,17 +192,7 @@ impl Hub {
         self.edit(|policy| policy.finish(id, status, text));
     }
 
-    pub(crate) fn view(&self, hosts: Vec<Host>, width: u32) -> Element<'_, Message> {
-        let top = row![
-            heading("本地 MCP 服务")
-                .size(style::type_size(style::Type::Section))
-                .width(Fill),
-            button(icon(Icon::Close, MUTED, 16))
-                .style(quiet)
-                .on_press(Message::Close),
-        ]
-        .align_y(Center)
-        .spacing(6);
+    pub(crate) fn settings_view(&self, hosts: Vec<Host>) -> Element<'_, Message> {
         let mut options = column![
             checkbox(self.running())
                 .label(crate::i18n::localize("启用本地 MCP"))
@@ -281,23 +271,10 @@ impl Hub {
         if let Some(notice) = self.notice {
             options = options.push(caption(notice));
         }
-        container(
-            column![
-                top,
-                scrollable(
-                    container(options)
-                        .padding(10)
-                        .width(Fill)
-                        .style(|t| surface(t, FIELD, 8))
-                )
-                .height(Fill)
-            ]
-            .spacing(9),
-        )
-        .padding(10)
-        .width(width)
-        .height(Fill)
-        .into()
+        column![
+            heading("本地 MCP 服务"),
+            options,
+        ].spacing(12).width(Fill).into()
     }
 
     pub(crate) fn badge(&self, opened: bool) -> Element<'static, Message> {

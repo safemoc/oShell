@@ -16,8 +16,10 @@ use std::time::{Duration, Instant};
 const SEARCH_ID: &str = "ai-assistant-search";
 const PROMPT_ID: &str = "ai-assistant-prompt";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Mode {
+    #[default]
     Qa,
     Agent,
 }
@@ -248,14 +250,7 @@ impl Assistant {
             Message::Harness(message) => return self.update_harness(message),
             Message::Resize(w) => self.width = w,
             Message::SwitchMode(mode) => {
-                if self.mode_locked() || self.mode == mode {
-                    return Task::none();
-                }
-                self.invalidate_reviews();
-                self.mode = mode;
-                if let Some(index) = self.active {
-                    self.chats[index].mode = mode;
-                }
+                self.apply_mode(mode);
             }
             Message::Search(query) => self.query = query,
             Message::New => {
@@ -279,7 +274,6 @@ impl Assistant {
                 if self.active != Some(index) && self.chats.get(index).is_some() {
                     self.store_draft();
                     let chat = &self.chats[index];
-                    self.mode = chat.mode;
                     self.active = Some(index);
                     self.request_notice = None;
                     self.draft = text_editor::Content::with_text(&chat.draft);
@@ -599,6 +593,7 @@ impl Assistant {
             self.active = Some(index);
             index
         });
+        self.chats[index].mode = self.mode;
         self.chats[index].failed = None;
         let messages = openai::history(&self.chats[index].turns, &prompt);
         let nonce = self.next_nonce();
@@ -855,7 +850,41 @@ impl Assistant {
         self.running_command.is_some() || self.local_tools.sql_running || self.harness_active()
     }
 
-    fn mode_locked(&self) -> bool {
+    pub(crate) fn from_preferences() -> Self {
+        Self { mode: crate::config::ai_mode(), ..Self::default() }
+    }
+
+    pub(crate) fn apply_mode(&mut self, mode: Mode) -> bool {
+        if self.mode_locked() {
+            return false;
+        }
+        if self.mode != mode {
+            self.invalidate_reviews();
+            self.mode = mode;
+            if let Some(index) = self.active {
+                self.chats[index].mode = mode;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn persist_mode_from_toggle(&mut self, mode: Mode) {
+        self.request_notice = match self.persist_mode(mode) {
+            Ok(()) => None,
+            Err(_) => Some("无法切换助手模式：当前任务未结束或配置保存失败。"),
+        };
+    }
+
+    pub(crate) fn persist_mode(&mut self, mode: Mode) -> Result<(), String> {
+        if self.mode_locked() {
+            return Err("当前任务尚未结束，请结束后再切换模式。".into());
+        }
+        crate::config::save_ai_mode(mode).map_err(|error| format!("未保存：{error}"))?;
+        self.apply_mode(mode);
+        Ok(())
+    }
+
+    pub(crate) fn mode_locked(&self) -> bool {
         self.pending.is_some() || self.operation_running()
     }
 
@@ -1074,6 +1103,20 @@ mod tests {
         assert!(ai.proposed_command.is_none());
         drop(ai.confirm_command(Some(ctx), None, |_, _| panic!("QA must not execute")));
         assert!(ai.running_command.is_none());
+    }
+
+    #[test]
+    fn assistant_mode_is_global_and_cannot_change_during_a_request() {
+        let mut ai = Assistant::default();
+        send(&mut ai, Message::UsePrompt("test question"));
+        send(&mut ai, Message::Submit);
+        assert!(!ai.apply_mode(Mode::Agent));
+        assert_eq!(ai.mode, Mode::Qa);
+        finish(&mut ai, Ok("answered"));
+        send(&mut ai, Message::New);
+        assert!(ai.apply_mode(Mode::Agent));
+        send(&mut ai, Message::Select(0));
+        assert_eq!(ai.mode, Mode::Agent);
     }
 
     #[test]

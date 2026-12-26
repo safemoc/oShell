@@ -535,6 +535,7 @@ impl Assistant {
             self.active = Some(index);
             index
         });
+        self.chats[index].mode = self.mode;
         let mut messages = vec![
             json!({"role":"system","content":format!("{}\n当前模式：{}。仅可使用本次列出的工具。", HARNESS_SYSTEM, if self.mode==Mode::Agent { "Agent" } else { "只读问答" })}),
         ];
