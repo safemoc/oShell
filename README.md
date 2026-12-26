@@ -101,18 +101,20 @@ cargo run --locked -p oshell-packaging
 
 > **当前能力：** 在「设置 → 云同步」验证连接、手动上传或恢复快照，并可开启自动同步。快照在客户端加密，覆盖六类可移植数据：主机库（含备注、分组、标签和跳板关系）、凭证（密码、口令短语、托管私钥和外部私钥路径元数据）、系统设置（外观、字体、终端、窗口、渲染器、界面；终端高亮、背景、快捷键和主机本地排序保留在本机）、命令库、笔记、SQL 连接配置（不含执行历史）。第一版按整包替换：两端修改不同内容时自动同步会暂停，需在云同步设置中选择方向；恢复不会传播或覆盖本机运行状态、`known_hosts` 或 SQL 执行历史。
 
-下面以启用了 systemd 的 Linux 服务器为例。将源码下载到服务器，在项目根目录构建，然后用运行服务的普通账号初始化：
+直接执行 Release 中对应架构的 `oshell-server` 即可启动。当前目录存在 `sync.env` 时自动读取；第一次执行且没有配置时，会询问监听 IP（默认 `127.0.0.1`）、端口（默认 `9797`）、数据目录和两次不回显的同步短语，然后保存配置并启动。再次启动不会重复询问；若使用旧版 systemd 环境变量部署，仍会优先复用已有认证配置。也可以运行 `oshell-server --config /path/to/sync.env` 指定配置位置，或 `oshell-server setup /path/to/sync.env` 仅完成初始化。无交互终端且没有配置时会明确报错退出，不会卡住服务。已有数据库应保留原来的配置文件，不要重新初始化。
+
+以下是 systemd 用户服务部署示例。可用 Release 二进制替代构建产物；用运行服务的普通账号初始化：
 
 ```sh
 cargo build --release --locked -p oshell-server
 srv="$HOME/.local/share/oShell-server"
 install -d -m 700 "$srv"
 install -m 755 target/release/oshell-server "$srv/oshell-server"
-"$srv/oshell-server" provision "$srv/sync.env"
+"$srv/oshell-server" setup "$srv/sync.env"
 mkdir -p "$HOME/.config/systemd/user"
 ```
 
-`provision` 会请你输入两次自己选择的口令短语；不设最短长度，也不做强度限制，但短语不能为空、不能包含控制字符，且不超过 512 字节（UTF-8）。它生成带随机盐的 Argon2id 验证配置和同步实例 ID，不写入口令原文，也不会覆盖已有文件。请私下保管配置和口令，别把 `sync.env` 提交到 Git。
+`setup` 会请你输入网络、数据目录和两次自己选择的口令短语；兼容原有仅生成认证配置的 `provision` 命令。不设最短长度，也不做强度限制，但短语不能为空、不能包含控制字符，且不超过 512 字节（UTF-8）。它生成带随机盐的 Argon2id 验证配置和同步实例 ID，不写入口令原文，也不会覆盖已有文件。请私下保管配置和口令，别把 `sync.env` 提交到 Git。
 
 将下列内容保存为 `~/.config/systemd/user/oshell-sync.service`（没有该目录可先创建）：
 
@@ -122,8 +124,7 @@ Description=oShell Sync
 
 [Service]
 WorkingDirectory=%h/.local/share/oShell-server
-EnvironmentFile=%h/.local/share/oShell-server/sync.env
-ExecStart=%h/.local/share/oShell-server/oshell-server
+ExecStart=%h/.local/share/oShell-server/oshell-server --config %h/.local/share/oShell-server/sync.env
 Restart=on-failure
 
 [Install]
