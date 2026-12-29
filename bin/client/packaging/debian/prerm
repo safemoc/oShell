@@ -1,0 +1,51 @@
+#!/bin/sh
+set -eu
+
+case "$1" in
+    remove) ;;
+    *) exit 0 ;;
+esac
+
+binary=/usr/bin/oShell
+exec 9<"$binary"
+if ! flock -n -x 9; then
+    printf '%s\n' 'oShell is still running. Close every oShell window, then retry uninstalling.' >&2
+    exit 1
+fi
+for exe in /proc/[0-9]*/exe; do
+    case "$(readlink "$exe" 2>/dev/null || true)" in
+        "$binary"|"$binary (deleted)")
+            printf '%s\n' 'oShell is still running. Close every oShell window, then retry uninstalling.' >&2
+            exit 1 ;;
+    esac
+done
+
+mkdir -p /run/o-shell-uninstalling
+trap 'rmdir /run/o-shell-uninstalling' EXIT
+
+clean_accounts() {
+    accounts=$(getent passwd)
+    printf '%s\n' "$accounts" | while IFS=: read -r user password uid gid comment home shell; do
+        home=${home%/}
+        case "$home" in /*) ;; *) continue ;; esac
+        if [ ! -e "$home/.local/share/oShell" ] && [ ! -L "$home/.local/share/oShell" ] && \
+           [ ! -e "$home/.config/oShell" ] && [ ! -L "$home/.config/oShell" ]; then
+            continue
+        fi
+        runtime_dir=/run/user/$uid
+        if [ ! -S "$runtime_dir/bus" ]; then
+            printf 'Log in to the desktop as %s and unlock the keyring before uninstalling oShell.\n' "$user" >&2
+            return 1
+        fi
+        if ! runuser -u "$user" -- env -i HOME="$home" PATH=/usr/bin:/bin \
+            XDG_RUNTIME_DIR="$runtime_dir" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime_dir/bus" \
+            "$binary" "$1"; then
+            printf 'Could not clean oShell data for %s. Uninstallation stopped.\n' "$user" >&2
+            return 1
+        fi
+    done
+}
+
+clean_accounts --check-uninstall-data
+clean_accounts --remove-uninstall-data
+trap - EXIT

@@ -1,0 +1,573 @@
+use super::{Edit, ExportFormat, Field, Kind, Message, Profile, Workspace, age};
+use crate::style::control::button;
+use crate::style::{
+    self, FIELD, Icon, MUTED, PANEL, RED, SUCCESS, caption, heading, icon, primary, quiet,
+    raw_caption, raw_heading, raw_text, secondary, selected, surface, ui_input, ui_text,
+};
+use iced::{
+    Center, Element, Fill, Length,
+    widget::{
+        Space, checkbox, column, container, pick_list, row, rule, scrollable, text::Wrapping,
+    },
+};
+
+type View<'a> = Element<'a, Message>;
+
+pub(super) fn render(ws: &Workspace) -> View<'_> {
+    let header = row![
+        heading("连接")
+            .size(style::type_size(style::Type::Section))
+            .width(Fill),
+        new_connection(ws.busy.is_none()),
+    ]
+    .align_y(Center);
+    let mut hosts = column![].spacing(6);
+    if ws.profiles.is_empty() {
+        hosts = hosts.push(caption("还没有数据库连接").size(style::type_size(style::Type::Body)));
+    }
+    let mut grouped: std::collections::BTreeMap<&str, Vec<&Profile>> =
+        std::collections::BTreeMap::new();
+    for profile in &ws.profiles {
+        grouped
+            .entry(profile.group.as_str())
+            .or_default()
+            .push(profile);
+    }
+    let ungrouped = grouped.remove("").unwrap_or_default();
+    for (group, profiles) in grouped {
+        hosts = hosts.push(
+            raw_caption(group)
+                .size(style::type_size(style::Type::Small))
+                .style(MUTED.text_style()),
+        );
+        for profile in profiles {
+            hosts = hosts.push(profile_row(ws, profile));
+        }
+    }
+    if !ungrouped.is_empty() {
+        if !ws.profiles.iter().all(|p| p.group.is_empty()) {
+            hosts = hosts.push(
+                caption("未分组")
+                    .size(style::type_size(style::Type::Small))
+                    .style(MUTED.text_style()),
+            );
+        }
+        for profile in ungrouped {
+            hosts = hosts.push(profile_row(ws, profile));
+        }
+    }
+    let connections = style::panel::pane(
+        container(column![header, scrollable(hosts).height(Fill)].spacing(8))
+            .width(192)
+            .padding(style::SPACE_MD)
+            .height(Fill),
+    );
+    let mut main = column![].spacing(9).width(Fill).height(Fill);
+    if let Some(edit) = &ws.edit {
+        if let Some(status) = &ws.status {
+            main = main.push(
+                ui_text(status)
+                    .size(style::type_size(style::Type::Body))
+                    .style(if ws.warning { RED } else { MUTED }.text_style()),
+            );
+        }
+        main = main.push(profile_form(edit, ws.busy.is_none()));
+    } else if let Some(profile) = ws.current() {
+        main = main.push(connection_bar(ws, profile));
+        if let Some(status) = &ws.status {
+            main = main.push(
+                ui_text(status)
+                    .size(style::type_size(style::Type::Body))
+                    .style(if ws.warning { RED } else { MUTED }.text_style()),
+            );
+        }
+        main = main.push(editor(ws)).push(output(ws));
+    } else {
+        main = main.push(
+            container(
+                column![
+                    icon(Icon::Database, MUTED, 37),
+                    heading("还没有数据库连接").size(style::type_size(style::Type::Section)),
+                    caption("新增一个 PostgreSQL、MySQL 或 SQLite 连接开始使用。"),
+                    new_connection(ws.busy.is_none()),
+                ]
+                .align_x(Center)
+                .spacing(10),
+            )
+            .center_x(Fill)
+            .padding([64, 12]),
+        );
+        if let Some(status) = &ws.status {
+            main = main.push(caption(status));
+        }
+    }
+    let main = style::panel::pane(
+        container(main)
+            .padding(style::SPACE_MD)
+            .width(Fill)
+            .height(Fill),
+    );
+    style::panel::workspace(row![connections, main])
+}
+
+fn profile_form(edit: &Edit, enabled: bool) -> View<'_> {
+    let p = &edit.profile;
+    let mut form = column![
+        heading("数据库连接").size(style::type_size(style::Type::Section)),
+        field("名称", &p.name, Field::Name),
+        field("分组（可选）", &p.group, Field::Group),
+        caption("数据库类型").size(style::type_size(style::Type::Body)),
+        pick_list(
+            [Kind::Pg, Kind::MySql, Kind::Sqlite],
+            Some(p.kind),
+            Message::Kind
+        )
+        .width(Fill)
+        .padding([7, 9]),
+    ]
+    .spacing(8)
+    .width(Fill);
+    if p.kind == Kind::Sqlite {
+        form = form
+            .push(field("本地 SQLite 文件路径", &p.file, Field::File))
+            .push(
+                caption("填写已有文件的绝对路径。不会自动创建空数据库。")
+                    .size(style::type_size(style::Type::Small)),
+            );
+    } else {
+        form = form
+            .push(
+                row![
+                    field("主机地址", &p.host, Field::Host),
+                    field("端口", &edit.port, Field::Port)
+                ]
+                .spacing(9),
+            )
+            .push(field("数据库名称", &p.db, Field::Database))
+            .push(field("用户名", &p.user, Field::User))
+            .push(
+                checkbox(p.loopback)
+                    .label(crate::i18n::localize("回环测试允许关闭 TLS"))
+                    .on_toggle(Message::Loopback),
+            );
+    }
+    form = form
+        .push(
+            checkbox(p.read_only)
+                .label(crate::i18n::localize("只读连接（默认）"))
+                .on_toggle(Message::ReadOnly),
+        )
+        .push(
+            caption("保存配置不会自动连接。数据库密码只在连接时输入，不写入配置。")
+                .size(style::type_size(style::Type::Small)),
+        )
+        .push(
+            row![
+                action("保存连接", Message::Save, enabled, true),
+                action("取消", Message::Cancel, enabled, false)
+            ]
+            .spacing(8),
+        );
+    scrollable(container(form).max_width(540).padding(12))
+        .height(Fill)
+        .into()
+}
+
+fn connection_bar<'a>(ws: &'a Workspace, p: &'a Profile) -> View<'a> {
+    let connected = ws.session.is_some();
+    let idle = ws.busy.is_none();
+    let status = if connected {
+        "已连接"
+    } else {
+        ws.busy.unwrap_or("未连接")
+    };
+    let label = if p.kind == Kind::Sqlite {
+        format!("SQLite · {}", p.file)
+    } else {
+        format!("{} · {}:{} / {}", p.kind, p.host, p.port, p.db)
+    };
+    let mut actions = row![
+        action("编辑", Message::EditProfile, idle && !connected, false),
+        if connected {
+            action("断开", Message::Disconnect, idle, false)
+        } else {
+            action("连接", Message::Connect, idle, true)
+        },
+    ]
+    .spacing(6);
+    if p.read_only {
+        actions = actions.push(caption("只读").size(style::type_size(style::Type::Small)));
+    }
+    let mut area = column![
+        row![
+            column![
+                raw_heading(&p.name).size(style::type_size(style::Type::Section)),
+                caption(label).size(style::type_size(style::Type::Small))
+            ]
+            .width(Fill)
+            .spacing(3),
+            heading(status)
+                .size(style::type_size(style::Type::Body))
+                .style(if connected { SUCCESS } else { MUTED }.text_style()),
+        ]
+        .align_y(Center)
+        .spacing(6),
+    ]
+    .spacing(7);
+    if !connected && p.kind != Kind::Sqlite {
+        area = area.push(
+            row![
+                ui_input("数据库密码（不保存）", ws.password.expose())
+                    .secure(true)
+                    .style(style::input)
+                    .padding([5, 8])
+                    .on_input(
+                        move |s| Message::Password(crate::system::credentials::Secret::new(s))
+                    ),
+                actions,
+            ]
+            .align_y(Center)
+            .spacing(7),
+        );
+    } else {
+        area = area.push(actions.align_y(Center));
+    }
+    area.into()
+}
+
+fn editor(ws: &Workspace) -> View<'_> {
+    let can_execute = ws.session.is_some() && ws.busy.is_none();
+    let top = row![
+        heading("SQL 编辑器").width(Fill),
+        caption("每次运行一条 SQL").size(style::type_size(style::Type::Small)),
+        action("格式化", Message::Format, ws.busy.is_none(), false),
+        action("执行 SQL", Message::Execute, can_execute, true),
+    ]
+    .spacing(8)
+    .align_y(Center);
+    let input = style::ui_editor(&ws.editor)
+        .placeholder("SELECT …")
+        .height(Length::Fill)
+        .on_action(Message::Sql);
+    column![top, input]
+        .spacing(6)
+        .height(Length::FillPortion(2))
+        .into()
+}
+
+fn output(ws: &Workspace) -> View<'_> {
+    let switch = row![
+        button(heading("结果").size(style::type_size(style::Type::Body)))
+            .style(if ws.show_history { quiet } else { selected })
+            .on_press(Message::ShowHistory(false)),
+        button(
+            heading(format!("历史 · {}", ws.log.len())).size(style::type_size(style::Type::Body))
+        )
+        .style(if ws.show_history { selected } else { quiet })
+        .on_press(Message::ShowHistory(true)),
+        button(heading("结构").size(style::type_size(style::Type::Body)))
+            .style(if ws.show_schema { selected } else { quiet })
+            .on_press(Message::ShowSchema(true)),
+        Space::new().width(Fill),
+    ]
+    .spacing(6)
+    .align_y(Center);
+    column![
+        switch,
+        rule::horizontal(1),
+        if ws.show_schema {
+            schema(ws)
+        } else if ws.show_history {
+            history(ws)
+        } else {
+            result(ws)
+        }
+    ]
+    .spacing(5)
+    .height(Length::FillPortion(3))
+    .into()
+}
+
+fn history(ws: &Workspace) -> View<'_> {
+    let mut history = column![
+        caption("历史保存在本机，每个连接最多 100 条。点击只载入编辑器。")
+            .size(style::type_size(style::Type::Small))
+    ]
+    .spacing(5);
+    if ws.confirm_clear {
+        history = history.push(
+            row![
+                caption("确定清空当前连接的 SQL 历史？").width(Fill),
+                action("清空", Message::Clear, ws.busy.is_none(), false),
+                action("取消", Message::ShowHistory(true), true, false),
+            ]
+            .align_y(Center)
+            .spacing(5),
+        );
+    } else if !ws.log.is_empty() {
+        history = history.push(action(
+            "清空当前历史",
+            Message::RequestClear,
+            ws.busy.is_none(),
+            false,
+        ));
+    }
+    if ws.log.is_empty() {
+        history = history.push(caption("这条连接还没有执行记录。"));
+    }
+    for (i, item) in ws.log.iter().enumerate() {
+        let info = format!(
+            "{} · {}",
+            crate::i18n::localize(if item.ok { "成功" } else { "失败" }),
+            age(item.timestamp)
+        );
+        history = history.push(
+            button(
+                row![
+                    ui_text(short(item.sql.lines().next().unwrap_or(""), 70))
+                        .width(Fill)
+                        .wrapping(Wrapping::None),
+                    caption(info).size(style::type_size(style::Type::Small)),
+                ]
+                .spacing(6)
+                .align_y(Center),
+            )
+            .width(Fill)
+            .padding([5, 7])
+            .style(quiet)
+            .on_press(Message::Restore(i)),
+        );
+    }
+    scrollable(history).height(Fill).into()
+}
+
+fn result(ws: &Workspace) -> View<'_> {
+    let Some(output) = ws.result.as_ref() else {
+        return caption("执行后查看结果，或切到历史。").into();
+    };
+    let columns = output.columns.len().min(32);
+    let caption_text = if columns == 0 {
+        format!("受影响行数：{}", output.affected)
+    } else {
+        format!(
+            "显示 {} 行 · {} 列{}",
+            output.rows.len(),
+            columns,
+            crate::i18n::localize(if output.truncated || columns < output.columns.len() {
+                "（结果已截断）"
+            } else {
+                ""
+            })
+        )
+    };
+    let mut area = column![
+        row![
+            caption(caption_text).size(style::type_size(style::Type::Small)),
+            Space::new().width(Fill),
+            action(
+                "导出 CSV",
+                Message::Export(ExportFormat::Csv),
+                ws.busy.is_none() && columns > 0,
+                false
+            ),
+            action(
+                "导出 JSON",
+                Message::Export(ExportFormat::Json),
+                ws.busy.is_none() && columns > 0,
+                false
+            ),
+        ]
+        .spacing(6)
+        .align_y(Center)
+    ]
+    .spacing(5);
+    if columns > 0 {
+        let header = output
+            .columns
+            .iter()
+            .take(columns)
+            .fold(row![].spacing(1), |row, name| {
+                row.push(
+                    container(
+                        raw_heading(short(name, 26))
+                            .size(style::type_size(style::Type::Small))
+                            .wrapping(Wrapping::None),
+                    )
+                    .width(136)
+                    .padding([5, 7])
+                    .clip(true)
+                    .style(|t| surface(t, FIELD, 2)),
+                )
+            });
+        let mut body = column![header].spacing(1);
+        for (i, cells) in output.rows.iter().enumerate() {
+            let line = cells
+                .iter()
+                .take(columns)
+                .fold(row![].spacing(1), |line, value| {
+                    line.push(
+                        container(
+                            raw_text(short(value, 120))
+                                .size(style::type_size(style::Type::Small))
+                                .wrapping(Wrapping::None),
+                        )
+                        .width(136)
+                        .padding([4, 7])
+                        .clip(true)
+                        .style(move |t| surface(t, if i % 2 == 0 { PANEL } else { FIELD }, 2)),
+                    )
+                });
+            body = body.push(line);
+        }
+        let narrow_bar = || scrollable::Scrollbar::new().width(5).scroller_width(5);
+        area = area.push(
+            scrollable(body)
+                .direction(scrollable::Direction::Both {
+                    vertical: narrow_bar(),
+                    horizontal: narrow_bar(),
+                })
+                .width(Fill)
+                .height(Fill),
+        );
+    }
+    area.height(Fill).into()
+}
+
+fn schema(ws: &Workspace) -> View<'_> {
+    let connected = ws.session.is_some();
+    let mut area = column![
+        row![
+            caption(if connected {
+                "结构按需读取，只读展示数据库、表/视图和列。"
+            } else {
+                "连接数据库后可查看数据库、表/视图和列。"
+            })
+            .size(style::type_size(style::Type::Small))
+            .width(Fill),
+            action(
+                "刷新结构",
+                Message::LoadSchema,
+                connected && ws.busy.is_none(),
+                false
+            ),
+        ]
+        .spacing(6)
+        .align_y(Center)
+    ]
+    .spacing(5);
+    if !connected {
+        return area.into();
+    }
+    let Some(schema) = &ws.schema else {
+        area = area.push(caption(ws.busy.unwrap_or("尚未读取结构。")));
+        return area.into();
+    };
+    if schema.truncated {
+        area = area.push(caption("结构条目超过单次上限，仅显示前 2000 列。"));
+    }
+    if schema.namespaces.is_empty() {
+        area = area.push(caption("当前没有可浏览的表或视图。"));
+        return area.into();
+    }
+    let mut listing = column![].spacing(6);
+    for namespace in &schema.namespaces {
+        listing = listing.push(
+            raw_heading(short(&namespace.name, 50)).size(style::type_size(style::Type::Body)),
+        );
+        if namespace.tables.is_empty() {
+            listing = listing.push(caption("（无表）"));
+        }
+        for table in &namespace.tables {
+            listing = listing.push(
+                column![
+                    raw_text(short(&table.name, 60))
+                        .size(style::type_size(style::Type::Body))
+                        .wrapping(Wrapping::None),
+                    if table.columns.is_empty() {
+                        caption("（无列）")
+                    } else {
+                        raw_caption(table.columns.join(", "))
+                    }
+                    .size(style::type_size(style::Type::Small)),
+                ]
+                .spacing(2),
+            );
+        }
+    }
+    area = area.push(scrollable(listing).height(Fill));
+    area.height(Fill).into()
+}
+
+fn profile_row<'a>(ws: &'a Workspace, profile: &'a Profile) -> View<'a> {
+    let chosen = ws.selected.as_deref() == Some(&profile.id);
+    let state = if chosen && ws.session.is_some() {
+        SUCCESS
+    } else {
+        MUTED
+    };
+    button(
+        row![
+            style::leading_icon(Icon::Database, state),
+            column![
+                raw_heading(short(&profile.name, 15)).size(style::type_size(style::Type::Body)),
+                caption(profile.kind.to_string()).size(style::type_size(style::Type::Small)),
+            ]
+            .spacing(3),
+        ]
+        .spacing(u32::from(style::SPACE_SM))
+        .align_y(iced::Top),
+    )
+    .width(Fill)
+    .padding([7, 8])
+    .style(if chosen { selected } else { quiet })
+    .on_press_maybe(ws.busy.is_none().then(|| Message::Pick(profile.id.clone())))
+    .into()
+}
+
+fn field<'a>(label: &'static str, value: &str, kind: Field) -> View<'a> {
+    column![
+        caption(label).size(style::type_size(style::Type::Small)),
+        ui_input(label, value)
+            .padding([6, 8])
+            .style(style::input)
+            .on_input(move |v| Message::EditField(kind, v))
+    ]
+    .spacing(3)
+    .width(Fill)
+    .into()
+}
+
+fn new_connection(enabled: bool) -> View<'static> {
+    let font_size = style::type_size(style::Type::Body);
+    let line_box = (font_size * crate::config::typography().line_height)
+        .ceil()
+        .max(16.0);
+    button(
+        heading("新建连接")
+            .size(font_size)
+            .height(line_box)
+            .align_y(Center),
+    )
+    .compact()
+    .padding([4, 8])
+    .style(primary)
+    .on_press_maybe(enabled.then_some(Message::New))
+    .into()
+}
+
+fn action(label: &str, msg: Message, enabled: bool, blue: bool) -> View<'_> {
+    button(ui_text(label).size(style::type_size(style::Type::Body)))
+        .padding([5, 8])
+        .style(if blue { primary } else { secondary })
+        .on_press_maybe(enabled.then_some(msg))
+        .into()
+}
+
+fn short(value: &str, limit: usize) -> String {
+    let mut chars = value.chars();
+    let mut out = chars.by_ref().take(limit).collect::<String>();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}

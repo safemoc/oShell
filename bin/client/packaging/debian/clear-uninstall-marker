@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+
+# Called by postrm after a successful removal and postinst if dpkg aborts removal.
+case "$1" in
+    remove|purge|configure|abort-remove)
+        if [ -d /run/o-shell-uninstalling ]; then
+            rmdir /run/o-shell-uninstalling
+        fi ;;
+esac

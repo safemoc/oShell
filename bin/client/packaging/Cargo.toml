@@ -1,0 +1,8 @@
+[package]
+name = "oshell-packaging"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tempfile = "3"
