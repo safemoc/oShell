@@ -299,12 +299,15 @@ pub(super) static STRINGS: &[(&str, &str)] = &[
         "{label} completed · {files} files · {}",
     ),
     ("{online}/{} 在线", "{online}/{} online"),
+    ("{online}台在线", "{online} online"),
     ("{scoped} 台主机", "{scoped} hosts"),
     ("{sessions} 个活动会话", "{sessions} active sessions"),
+    ("{sessions}会话活跃", "{sessions} sessions active"),
     (
         "{total} 台主机 · {online} 台在线",
         "{total} hosts · {online} online",
     ),
+    ("{total}台主机", "{total} hosts"),
     (
         "{} / {} 条 · {count} 条启用",
         "{} / {} rules · {count} enabled",

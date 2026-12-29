@@ -592,6 +592,7 @@ pub(crate) enum Icon {
     ChevronLeft,
     Minimize,
     Maximize,
+    WindowClose,
     Bulb,
     BulbLit,
 }
@@ -621,7 +622,7 @@ pub(crate) fn icon<'a, M: 'a>(kind: Icon, color: impl Into<UiColor>, size: u32) 
         Icon::Unfold => "m8 9 4-4 4 4m-8 6 4 4 4-4",
         Icon::ChevronDown => "m6 9 6 6 6-6",
         Icon::Search => "M15.5 15.5 21 21M17 10.5a6.5 6.5 0 1 1-13 0 6.5 6.5 0 0 1 13 0z",
-        Icon::Close => "M6 6l12 12M18 6 6 18",
+        Icon::Close | Icon::WindowClose => "M6 6l12 12M18 6 6 18",
         Icon::Terminal => "M4 5h16v14H4zM8 9l3 3-3 3m6 0h3",
         Icon::Folder => {
             "M3 19V6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"
@@ -675,6 +676,13 @@ pub(crate) fn icon<'a, M: 'a>(kind: Icon, color: impl Into<UiColor>, size: u32) 
     let markup = if matches!(kind, Icon::Plus) {
         // A filled cross avoids subpixel loss of one arm at small icon sizes.
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="white" d="M10.5 4h3v6.5H20v3h-6.5V20h-3v-6.5H4v-3h6.5z"/></svg>"#.to_owned()
+    } else if matches!(kind, Icon::Maximize) {
+        // Align the frame to the 16px icon grid so its color stays crisp.
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="white" fill-rule="evenodd" d="M6 6h12v12H6zM7.5 7.5v9h9v-9z"/></svg>"#.to_owned()
+    } else if matches!(kind, Icon::Minimize) {
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="white" d="M6 13.5h12V15H6z"/></svg>"#.to_owned()
+    } else if matches!(kind, Icon::WindowClose) {
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6.75 6.75l10.5 10.5M17.25 6.75 6.75 17.25" stroke="white" fill="none" stroke-width="1.5" stroke-linecap="round"/></svg>"#.to_owned()
     } else if matches!(kind, Icon::StarFilled) {
         format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="white" d="{path}"/></svg>"#

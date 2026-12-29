@@ -48,10 +48,18 @@ impl Light {
     }
 
     pub(crate) fn dot<'a, Message: 'a>(self, elapsed: f32) -> Element<'a, Message> {
+        self.dot_with_size(elapsed, 7.0)
+    }
+
+    pub(crate) fn dot_with_size<'a, Message: 'a>(
+        self,
+        elapsed: f32,
+        size: f32,
+    ) -> Element<'a, Message> {
         let color = self.color();
         container(Space::new())
-            .width(7)
-            .height(7)
+            .width(size)
+            .height(size)
             .style(move |theme| {
                 let tint = color.resolve(theme);
                 surface(

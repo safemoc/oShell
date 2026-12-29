@@ -1665,7 +1665,6 @@ impl Desktop {
                 self.terminals.count(),
                 light,
                 self.footer_pulse.map_or(0.0, |(_, elapsed)| elapsed),
-                true,
             );
             let shell = chrome::hidden_frame(light, navigation, footer);
             let shell = if let Some(prompt) = self.close_prompt {
@@ -1709,7 +1708,6 @@ impl Desktop {
             self.terminals.count(),
             light,
             status_elapsed,
-            false,
         );
 
         if let Some(error) = self.terminals.error_view() {

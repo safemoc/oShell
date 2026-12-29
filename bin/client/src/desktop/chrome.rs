@@ -193,7 +193,7 @@ fn window_controls() -> Element<'static, Message> {
     row![
         window_button(Icon::Minimize, WindowAction::Minimize),
         window_button(Icon::Maximize, WindowAction::Maximize),
-        window_button(Icon::Close, WindowAction::Close),
+        window_button(Icon::WindowClose, WindowAction::Close),
     ]
     .spacing(4)
     .align_y(iced::Center)
@@ -422,41 +422,54 @@ pub(super) fn footer(
     sessions: usize,
     light: bool,
     elapsed: f32,
-    z2: bool,
 ) -> Element<'static, Message> {
     let (total, online) = hosts;
-    let padding = if z2 {
-        iced::Padding::new(2.0)
-    } else {
-        iced::Padding {
-            left: 10.0,
+    let status = container(Light::aggregate(total, online).dot_with_size(elapsed, 8.0))
+        .padding(iced::Padding {
+            left: 2.0,
+            right: 2.0,
             ..iced::Padding::ZERO
-        }
-    };
-    container(
-        row![
-            Light::aggregate(total, online).dot(elapsed),
-            caption(format!("{total} 台主机 · {online} 台在线")),
-            container(Space::new())
-                .width(1)
-                .height(12)
-                .style(|theme| surface(theme, BORDER, 0)),
-            icon(Icon::Terminal, MUTED, 14),
-            caption(format!("{sessions} 个活动会话")),
-            Space::new().width(Fill),
-            theme_button(light, false),
-        ]
-        .spacing(8)
-        .align_y(iced::Center),
-    )
-    .padding(padding)
-    .height(if z2 {
-        Length::Fixed(22.0)
-    } else {
-        Length::Shrink
-    })
-    .width(Fill)
-    .into()
+        })
+        .height(18)
+        .align_y(iced::Center);
+    let contents = row![status]
+        .push(footer_item(footer_caption(format!("{total}台主机"))))
+        .push(footer_item(footer_separator()))
+        .push(footer_item(footer_caption(format!("{online}台在线"))))
+        .push(footer_item(footer_separator()))
+        .push(footer_item(icon(Icon::Terminal, MUTED, 18)))
+        .push(footer_item(footer_caption(format!("{sessions}会话活跃"))))
+        .push(Space::new().width(Fill))
+        .push(theme_button(light, false))
+        .spacing(0)
+        .align_y(iced::Center);
+
+    container(contents)
+        .padding(iced::Padding::new(2.0))
+        .height(Length::Fixed(22.0))
+        .width(Fill)
+        .into()
+}
+
+fn footer_item(content: Element<'static, Message>) -> Element<'static, Message> {
+    container(content).padding([0, 2]).into()
+}
+
+fn footer_separator() -> Element<'static, Message> {
+    container(Space::new())
+        .width(1)
+        .height(12)
+        .style(|theme| surface(theme, BORDER, 0))
+        .into()
+}
+
+fn footer_caption(value: String) -> Element<'static, Message> {
+    let font = crate::config::typography();
+    let free_height = 18.0 - font.size * font.line_height;
+    // Bias the glyphs downward slightly without squeezing larger text.
+    container(caption(value))
+        .padding(iced::padding::top(free_height.clamp(0.0, 2.0)))
+        .into()
 }
 
 /// Leave navigation and footer heights untouched; only the workspace ends
@@ -481,8 +494,8 @@ fn theme_button(light: bool, recover_settings: bool) -> Element<'static, Message
     };
     let button = button(icon(glyph, color, 18))
         .padding(iced::Padding {
-            left: 7.0,
-            right: 4.0,
+            left: 2.0,
+            right: 2.0,
             ..iced::Padding::ZERO
         })
         .style(quiet)
