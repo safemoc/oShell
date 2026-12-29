@@ -44,6 +44,7 @@ pub(crate) fn run() -> iced::Result {
             ..iced::Settings::default()
         })
         .theme(|desktop: &Desktop| desktop.theme.clone())
+        .style(|_: &Desktop, theme: &Theme| chrome::application_style(theme))
         .subscription(Desktop::subscription)
         .window(chrome::window_settings())
         .exit_on_close_request(false)
@@ -69,6 +70,8 @@ struct Desktop {
     search: search::Search,
     quick_items: Vec<search::Item>,
     page: Page,
+    z2_preview: bool,
+    hidden_settings_open: bool,
     navigation: Animation<bool>,
     navigation_frame: Instant,
     footer_pulse: Option<(Instant, f32)>,
@@ -98,6 +101,10 @@ impl Page {
             Self::Terminal(id) => Some(id),
             _ => None,
         }
+    }
+
+    fn allowed(self, show_content: bool) -> bool {
+        show_content || self == Self::Settings
     }
 }
 
@@ -129,6 +136,7 @@ enum Message {
     WindowMaximized(bool),
     Terminal(terminal::Message),
     FocusSearch,
+    OpenHiddenSettings,
     Search(search::Message),
     Escape,
     ToggleNavigation,
@@ -143,6 +151,11 @@ impl Desktop {
             eprintln!("Could not finish an interrupted sync apply: {error}");
         }
         let settings = Settings::default();
+        let page = if settings.show_content() {
+            Page::Hosts
+        } else {
+            Page::Settings
+        };
         Self {
             #[cfg(any(windows, target_os = "macos"))]
             tray: None,
@@ -161,7 +174,9 @@ impl Desktop {
             settings,
             search: search::Search::default(),
             quick_items: Vec::new(),
-            page: Page::Hosts,
+            page,
+            z2_preview: true,
+            hidden_settings_open: false,
             navigation: style::sidebar_animation(),
             navigation_frame: Instant::now(),
             footer_pulse: None,
@@ -310,6 +325,9 @@ impl Desktop {
                         task
                     }
                     hosts::Effect::OpenFiles(id) => {
+                        if !self.settings.show_content() {
+                            return Task::none();
+                        }
                         let Some(name) = self.hosts.host_name(id) else {
                             return Task::none();
                         };
@@ -333,6 +351,7 @@ impl Desktop {
                     }
                 };
             }
+            Message::ShowPage(page) if !page.allowed(self.settings.show_content()) => {}
             Message::ShowPage(page) => {
                 if page != Page::Hosts {
                     self.hosts.cancel_new_host_animation();
@@ -619,7 +638,12 @@ impl Desktop {
                     self.notes.set_hosts(self.hosts.note_hosts());
                 }
                 crate::config::reload();
+                let was_showing_content = self.settings.show_content();
                 self.settings.reload_from_config();
+                if was_showing_content != self.settings.show_content() {
+                    self.hidden_settings_open = false;
+                }
+                let visibility = self.enforce_content_visibility();
                 if let Some(policy) = self.settings.take_imported_paste() {
                     self.terminals.apply_saved_paste_policy(policy);
                 }
@@ -631,7 +655,7 @@ impl Desktop {
                 let next = self.settings.appearance();
                 self.theme = style::theme_with_panel_opacity(next, self.settings.panel_opacity());
                 self.terminals.set_theme(next.light);
-                return Task::batch([task, self.sql.reload().map(Message::Sql)]);
+                return Task::batch([task, visibility, self.sql.reload().map(Message::Sql)]);
             }
             Message::Settings(settings::Message::MultilinePaste(policy)) => {
                 self.terminals.set_paste_policy(policy)
@@ -678,6 +702,21 @@ impl Desktop {
             }
             Message::Tray(tray::Action::Quit) => return iced::exit(),
             Message::Tray(action) => {
+                let hidden_target = match action {
+                    tray::Action::Open(page) => page != Page::Settings,
+                    tray::Action::NewTerminal => true,
+                    _ => false,
+                };
+                let action = if !self.settings.show_content() && hidden_target {
+                    tray::Action::Open(Page::Settings)
+                } else {
+                    action
+                };
+                if !self.settings.show_content()
+                    && matches!(action, tray::Action::Open(Page::Settings))
+                {
+                    self.open_hidden_settings();
+                }
                 return self.unhide_tray().chain(action.run());
             }
             #[cfg(any(windows, target_os = "macos"))]
@@ -715,6 +754,20 @@ impl Desktop {
                     self.refresh_file_connection(),
                 ]);
             }
+            Message::FocusSearch if self.z2_preview && self.close_prompt.is_none() => {
+                self.z2_preview = false;
+                if !self.settings.show_content() {
+                    self.open_hidden_settings();
+                } else {
+                    return self.update(Message::FocusSearch);
+                }
+            }
+            Message::FocusSearch | Message::OpenHiddenSettings
+                if !self.settings.show_content() =>
+            {
+                self.open_hidden_settings();
+            }
+            Message::OpenHiddenSettings => {}
             Message::FocusSearch
                 if self.terminals.has_prompt()
                     || self.terminals.has_paste_prompt()
@@ -723,7 +776,17 @@ impl Desktop {
                 self.quick_items = self.search_items();
                 return self.search.open().map(Message::Search);
             }
+            Message::Search(_) if !self.settings.show_content() => {}
             Message::Search(message) => return self.search_update(message),
+            Message::Escape if !self.settings.show_content() => {
+                if self.close_prompt.is_some() {
+                    self.close_prompt = None;
+                } else if self.hidden_settings_open {
+                    self.settings.leave();
+                    self.assistant.reset_connection_editor();
+                    self.hidden_settings_open = false;
+                }
+            }
             Message::Escape if self.search.is_open() => self.search.close(),
             Message::Escape
                 if self.page.terminal().is_some() && self.terminals.dismiss_process_menu() => {}
@@ -841,7 +904,12 @@ impl Desktop {
         }
         let old_visibility = config::ai_visibility();
         let was_ai_connection_open = self.settings.ai_connection_open();
+        let was_showing_content = self.settings.show_content();
         self.settings.update(message);
+        if was_showing_content != self.settings.show_content() {
+            self.hidden_settings_open = false;
+        }
+        let visibility = self.enforce_content_visibility();
         self.assistant.apply_mode(config::ai_mode());
         if config::ai_visibility() != old_visibility {
             self.assistant.hide_execution_log();
@@ -865,9 +933,30 @@ impl Desktop {
             self.assistant.reset_connection_editor();
         }
         if !was_ai_connection_open && ai_connection_open {
-            return self.assistant.load_connection().map(Message::Assistant);
+            return Task::batch([
+                visibility,
+                self.assistant.load_connection().map(Message::Assistant),
+            ]);
+        }
+        visibility
+    }
+
+    fn enforce_content_visibility(&mut self) -> Task<Message> {
+        if self.settings.show_content() {
+            return Task::none();
+        }
+        self.search.close();
+        self.quick_items.clear();
+        if self.page != Page::Settings {
+            self.settings.update(settings::Message::Open("显示应用内容"));
+            return self.update(Message::ShowPage(Page::Settings));
         }
         Task::none()
+    }
+
+    fn open_hidden_settings(&mut self) {
+        self.settings.update(settings::Message::Open("显示应用内容"));
+        self.hidden_settings_open = true;
     }
 
     fn sync_drawer_files(&mut self, reconnect: bool) -> Task<Message> {
@@ -1092,6 +1181,9 @@ impl Desktop {
     }
 
     fn navigate_terminal(&mut self, navigation: Navigation) -> Task<Message> {
+        if !self.settings.show_content() && !matches!(navigation, Navigation::Stay) {
+            return Task::none();
+        }
         if self.page == Page::Settings && !matches!(navigation, Navigation::Stay) {
             self.settings.leave();
         }
@@ -1556,20 +1648,68 @@ impl Desktop {
 
     fn view(&self) -> Element<'_, Message> {
         let light = style::is_light(&self.theme);
+        let shortcut = self
+            .settings
+            .shortcuts()
+            .text(crate::shortcuts::Action::Search);
+        if self.z2_preview || (!self.settings.show_content() && !self.hidden_settings_open) {
+            let navigation = chrome::navigation(
+                self.page,
+                self.navigation.value(),
+                self.navigation.interpolate(0.0, 1.0, self.navigation_frame),
+                self.terminals.count(),
+                false,
+            );
+            let footer = chrome::footer(
+                self.hosts.counts(),
+                self.terminals.count(),
+                light,
+                self.footer_pulse.map_or(0.0, |(_, elapsed)| elapsed),
+                true,
+            );
+            let shell = chrome::hidden_frame(light, navigation, footer);
+            let shell = if let Some(prompt) = self.close_prompt {
+                stack![shell, prompt.view()].into()
+            } else {
+                shell
+            };
+            return chrome::window_surface(shell, self.maximized);
+        }
         let mut layout = column![chrome::titlebar(
             self.page,
-            self.settings
-                .shortcuts()
-                .text(crate::shortcuts::Action::Search)
+            self.settings.show_content().then_some(shortcut),
         )]
         .width(Fill)
         .height(Fill);
+        if !self.settings.show_content() {
+            let settings = self
+                .settings
+                .view(
+                    self.terminals.paste_policy(),
+                    &self.mcp,
+                    self.hosts.mcp_hosts(),
+                    &self.assistant,
+                )
+                .map(Message::Settings);
+            let shell = chrome::window_frame(
+                layout.push(settings).push(chrome::hidden_footer(light)).into(),
+                light,
+                None,
+            );
+            let shell = if let Some(prompt) = self.close_prompt {
+                stack![shell, prompt.view()].into()
+            } else {
+                shell
+            };
+            return chrome::window_surface(shell, self.maximized);
+        }
         let status_elapsed = self.footer_pulse.map_or(0.0, |(_, elapsed)| elapsed);
         let footer = chrome::footer(
             self.hosts.counts(),
             self.terminals.count(),
             light,
             status_elapsed,
+            false,
         );
 
         if let Some(error) = self.terminals.error_view() {
@@ -1622,9 +1762,7 @@ impl Desktop {
                             self.navigation.value(),
                             self.navigation.interpolate(0.0, 1.0, self.navigation_frame),
                             self.terminals.count(),
-                            self.settings
-                                .shortcuts()
-                                .text(crate::shortcuts::Action::Search),
+                            true,
                         ),
                         body,
                     ]

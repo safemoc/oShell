@@ -202,11 +202,11 @@ impl Background {
         })
     }
 
-    pub(super) fn panel_opacity(&self) -> u8 {
+    pub(super) fn panel_opacity(&self) -> Option<u8> {
         if self.handle.is_some() && self.saved.opacity > 0 {
-            self.saved.panel_opacity
+            Some(self.saved.panel_opacity)
         } else {
-            100
+            None
         }
     }
 

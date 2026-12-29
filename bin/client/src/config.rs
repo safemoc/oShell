@@ -226,10 +226,20 @@ struct RendererPreferences {
     gpu: GpuMode,
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 struct UiPreferences {
     language: crate::i18n::Language,
+    show_content: bool,
+}
+
+impl Default for UiPreferences {
+    fn default() -> Self {
+        Self {
+            language: Default::default(),
+            show_content: false,
+        }
+    }
 }
 
 impl Default for GpuMode {
@@ -291,6 +301,18 @@ pub(crate) fn save_language(language: crate::i18n::Language) -> Result<(), Box<d
             toml::Value::try_from(language).expect("language serializes"),
         );
     })
+}
+
+pub(crate) fn show_content() -> bool {
+    startup().ui.show_content
+}
+
+pub(crate) fn save_show_content(show: bool) -> Result<(), Box<dyn Error>> {
+    save("ui", |values| {
+        values.insert("show_content".into(), show.into());
+    })?;
+    reload();
+    Ok(())
 }
 
 pub(crate) fn save_close_behavior(behavior: CloseBehavior) -> Result<(), Box<dyn Error>> {
@@ -746,6 +768,47 @@ fn validate_font(font: &Typography) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn application_content_visibility_defaults_to_hidden_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[ui]\nlanguage = 'english'\n[external]\nkeep = true\n").unwrap();
+
+        let existing = read_or_create(&path).unwrap();
+        assert!(!existing.ui.show_content);
+        assert_eq!(existing.ui.language, crate::i18n::Language::English);
+
+        for show in [false, true] {
+            save_at(&path, "ui", |values| {
+                values.insert("show_content".into(), show.into());
+            })
+            .unwrap();
+            let saved = read_or_create(&path).unwrap();
+            assert_eq!(saved.ui.show_content, show);
+            assert_eq!(saved.ui.language, crate::i18n::Language::English);
+            let table: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+            assert_eq!(table["external"]["keep"].as_bool(), Some(true));
+        }
+    }
+
+    #[test]
+    fn application_content_visibility_survives_sync_and_older_preferences() {
+        let old: SystemSection = toml::from_str("[ui]\nlanguage = 'english'\n").unwrap();
+        assert!(!old.ui.show_content);
+
+        let mut hidden = old;
+        hidden.ui.show_content = false;
+        let serialized = toml::to_string(&hidden).unwrap();
+        let restored: SystemSection = toml::from_str(&serialized).unwrap();
+        assert!(!restored.ui.show_content);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[ui]\nshow_content = true\n").unwrap();
+        replace_preferences(&path, parse("[ui]\nlanguage = 'english'\n").unwrap()).unwrap();
+        assert!(!read_or_create(&path).unwrap().ui.show_content);
+    }
 
     #[test]
     fn assistant_mode_defaults_to_qa_and_persists_independently() {

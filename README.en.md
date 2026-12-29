@@ -46,6 +46,8 @@ On Debian / Ubuntu, the application appears in the app menu as `oShell`, and its
 
 Under **Settings → General**, you can customize the light or dark theme, accent color, font, font size, and line height. Font-related changes take effect after restarting oShell.
 
+By default, the interface shows only the light bulb in the bottom-right corner. Left-click it to switch themes; right-click it or use the search shortcut (Ctrl+K by default, Cmd+K on macOS) to open settings and restore the rest of the interface under **General → Show application content**. Use the dismiss shortcut (Esc by default) to hide settings again. Existing terminal sessions keep running. The choice is saved in the configuration and included in system settings sync.
+
 ## Where is your data stored?
 
 Host configurations are stored locally, and SSH passwords you choose to save are stored in your operating system's credential store. You can use oShell without setting up a sync server.

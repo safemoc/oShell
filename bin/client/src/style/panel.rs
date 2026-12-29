@@ -69,52 +69,11 @@ impl<Message> canvas::Program<Message> for CardPaint {
         _: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        paint(
-            &mut frame,
-            bounds.size(),
-            self.radius,
-            Some(content_fill(self.color, theme, false)),
-            Color::TRANSPARENT,
-            0.0,
+        frame.fill(
+            &panel_path(bounds.size(), self.radius),
+            content_fill(self.color, theme, false),
         );
         vec![frame.into_geometry()]
-    }
-}
-
-pub(super) fn paint(
-    frame: &mut canvas::Frame,
-    size: Size,
-    radius: f32,
-    fill: Option<Color>,
-    border: Color,
-    thickness: f32,
-) {
-    let thickness = thickness.clamp(0.0, size.width.min(size.height) / 2.0);
-    if thickness > 0.0 {
-        if fill.is_some() {
-            frame.fill(&panel_path(size, radius), border);
-        } else {
-            let half = thickness / 2.0;
-            let inset = Size::new(size.width - thickness, size.height - thickness);
-            frame.with_save(|frame| {
-                frame.translate(iced::Vector::new(half, half));
-                frame.stroke(
-                    &panel_path(inset, (radius - half).max(0.0)),
-                    canvas::Stroke::default()
-                        .with_color(border)
-                        .with_width(thickness),
-                );
-            });
-        }
-    }
-    if let Some(color) = fill {
-        let inner = Size::new(size.width - 2.0 * thickness, size.height - 2.0 * thickness);
-        if inner.width > 0.0 && inner.height > 0.0 {
-            frame.with_save(|frame| {
-                frame.translate(iced::Vector::new(thickness, thickness));
-                frame.fill(&panel_path(inner, (radius - thickness).max(0.0)), color);
-            });
-        }
     }
 }
 
@@ -142,14 +101,32 @@ impl<Message> canvas::Program<Message> for PanelPaint {
 
 fn content_fill(role: UiColor, theme: &Theme, continuous: bool) -> Color {
     let base = role.resolve(theme);
-    // Apply the wallpaper setting only to large continuous surfaces, not input,
-    // popover or terminal colors. A regular palette carries full opacity.
-    use super::LARGE_PANEL;
-    let same = |other: UiColor| role.dark == other.dark && role.light == other.light;
-    if same(HOSTS_PANEL) || (continuous && same(LARGE_PANEL)) {
+    // Workspace panes share the window background. Cards keep their own fill.
+    if continuous {
         base.scale_alpha(theme.palette().background.a)
     } else {
         base
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_gradient_shows_through_panes_but_not_cards() {
+        let theme = crate::style::theme_with_panel_opacity(
+            crate::config::Appearance {
+                light: true,
+                ..Default::default()
+            },
+            0,
+        );
+        assert_eq!(content_fill(HOSTS_PANEL, &theme, true).a, 0.0);
+        assert_eq!(
+            content_fill(super::super::LARGE_PANEL, &theme, false).a,
+            1.0
+        );
     }
 }
 

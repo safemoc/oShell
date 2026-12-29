@@ -1,18 +1,16 @@
 use iced::{
-    Border, ContentFit, Element, Fill, Length, Size, Task, Theme, color, mouse,
+    Border, ContentFit, Element, Fill, Length, Pixels, Size, Task, Theme, color, mouse,
     widget::{
         Space, button, column, container, image, mouse_area, row, scrollable, stack, svg, tooltip,
     },
     window::{self, Direction},
 };
 
-use crate::config;
-
 use super::{
     APP_NAME, Message, Page,
     style::{
-        ACCENT, ACCENT_SURFACE, BORDER, CANVAS, CLOSE_HOVER, FIELD, GOLD, Icon, MUTED, SIDEBAR,
-        caption, card, heading, icon, is_light, quiet, status_dot::Light, surface,
+        ACCENT, ACCENT_SURFACE, BORDER, CLOSE_HOVER, FIELD, GOLD, Icon, MUTED, SIDEBAR,
+        caption, card, heading, icon, is_light, quiet, selected, status_dot::Light, surface,
     },
 };
 
@@ -26,6 +24,8 @@ pub(super) fn window_settings() -> window::Settings {
         size: Size::new(1400.0 + extra, 900.0 + extra),
         min_size: Some(Size::new(720.0 + extra, 460.0 + extra)),
         decorations: false,
+        transparent: true,
+        blur: true,
         icon: window::icon::from_rgba(pixels.into_raw(), width, height).ok(),
         // Match the oShell.desktop basename on Wayland and the WM_CLASS on X11.
         #[cfg(target_os = "linux")]
@@ -34,6 +34,31 @@ pub(super) fn window_settings() -> window::Settings {
             ..Default::default()
         },
         ..Default::default()
+    }
+}
+
+pub(super) fn application_style(theme: &Theme) -> iced::theme::Style {
+    let palette = theme.palette();
+    let background = if is_light(theme) {
+        // Keep z0 nearly white with just a hint of soft gray-violet.
+        // A little of the selected palette is retained for light presets.
+        let frost = color!(0xf1eff4);
+        iced::Color {
+            r: frost.r * 0.85 + palette.background.r * 0.15,
+            g: frost.g * 0.85 + palette.background.g * 0.15,
+            b: frost.b * 0.85 + palette.background.b * 0.15,
+            a: 0.92,
+        }
+    } else {
+        iced::Color {
+            a: 1.0,
+            ..palette.background
+        }
+    };
+    iced::theme::Style {
+        // The palette's alpha controls workspace panels; z0 is independent.
+        background_color: background,
+        text_color: palette.text,
     }
 }
 
@@ -46,18 +71,17 @@ pub(super) fn window_surface(
     }
 
     let width = if maximized { 0.0 } else { OUTLINE_WIDTH };
-    container(content)
-        .padding(width)
+    let outline = container(Space::new().width(Fill).height(Fill))
         .width(Fill)
         .height(Fill)
         .style(move |theme| {
-            surface(theme, CANVAS, 0).border(Border {
+            container::Style::default().border(Border {
                 color: BORDER.resolve(theme),
                 width,
                 ..Border::default()
             })
-        })
-        .into()
+        });
+    stack![content, outline].into()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -83,61 +107,72 @@ impl WindowAction {
     }
 }
 
-const TITLEBAR_HORIZONTAL_PADDING: f32 = 6.0;
-const TITLEBAR_LOGO_SIZE: u32 = 26;
-const TITLEBAR_HEIGHT: f32 = 35.0;
+const TITLEBAR_HORIZONTAL_PADDING: f32 = 4.0;
+const TITLEBAR_LOGO_SIZE: u32 = 32;
+const TITLEBAR_HEIGHT: f32 = 32.0;
 
-pub(super) fn titlebar(page: Page, shortcut: &str) -> Element<'static, Message> {
+pub(super) fn titlebar(page: Page, shortcut: Option<&str>) -> Element<'static, Message> {
     static LOGO: std::sync::LazyLock<image::Handle> = std::sync::LazyLock::new(|| {
-        image::Handle::from_bytes(include_bytes!("../../assets/icons/64.png").as_slice())
+        image::Handle::from_bytes(include_bytes!("../../assets/icons/32.png").as_slice())
     });
     let brand = row![
-        image(LOGO.clone())
+        container(image(LOGO.clone()).width(24).height(24))
             .width(TITLEBAR_LOGO_SIZE)
-            .height(TITLEBAR_LOGO_SIZE),
-        // Center the visible lettering, not just the font's line box.
-        container(heading(APP_NAME)).padding(iced::Padding {
-            top: 4.0,
-            left: 4.0,
-            ..iced::Padding::ZERO
-        }),
+            .height(TITLEBAR_LOGO_SIZE)
+            .padding(4),
+        heading(APP_NAME)
+            .size(16)
+            .line_height(iced::widget::text::LineHeight::Absolute(Pixels(24.0))),
     ]
     .align_y(iced::Center)
     .spacing(4);
-    let search_label = match page {
-        Page::Settings => "搜索设置",
-        Page::CommandTemplates => "搜索命令",
-        Page::Notes => "搜索笔记",
-        Page::Ai => "搜索会话",
-        _ => "搜索主机",
-    };
-    let mut search_content = row![
-        icon(Icon::Search, MUTED, 15),
-        caption(search_label).width(Fill),
-    ];
-    if page.terminal().is_none() {
-        search_content = search_content.push(
-            container(caption(shortcut.to_owned()))
-                .padding([1, 5])
-                .style(|theme| surface(theme, SIDEBAR, 4)),
-        );
+    let mut contents = row![drag_region(brand.into())];
+    if let Some(shortcut) = shortcut {
+        let search_label = match page {
+            Page::Settings => "搜索设置",
+            Page::CommandTemplates => "搜索命令",
+            Page::Notes => "搜索笔记",
+            Page::Ai => "搜索会话",
+            _ => "搜索主机",
+        };
+        let mut search_content = row![
+            icon(Icon::Search, MUTED, 15),
+            caption(search_label).width(Fill),
+        ];
+        if page.terminal().is_none() {
+            search_content = search_content.push(
+                container(caption(shortcut.to_owned()))
+                    .padding([1, 5])
+                    .style(|theme| surface(theme, SIDEBAR, 4)),
+            );
+        }
+        let search = button(search_content.align_y(iced::Center).spacing(8))
+            .padding([4, 8])
+            .width(308)
+            .style(|theme, status| interaction_background(theme, quiet(theme, status), status))
+            .on_press(Message::FocusSearch);
+        contents = contents.push(container(search).style(|theme| card(theme, FIELD, 7)));
     }
-    let search = button(search_content.align_y(iced::Center).spacing(8))
-        .padding([4, 8])
-        .width(308)
-        .style(quiet)
-        .on_press(Message::FocusSearch);
-    container(
-        row![
-            drag_region(brand.into()),
-            container(search).style(|theme| card(theme, FIELD, 7)),
-            drag_region(Space::new().into()),
-        ]
-        .align_y(iced::Center)
-        .spacing(5),
-    )
-    .padding([0.0, TITLEBAR_HORIZONTAL_PADDING])
-    .height(TITLEBAR_HEIGHT)
+    contents = contents.push(drag_region(Space::new().into()));
+    contents = contents.push(window_controls());
+    let titlebar = container(contents.align_y(iced::Center))
+        .height(TITLEBAR_HEIGHT)
+        .width(Fill);
+    let titlebar = container(titlebar)
+        .padding(iced::Padding {
+            top: 4.0,
+            left: TITLEBAR_HORIZONTAL_PADDING,
+            right: TITLEBAR_HORIZONTAL_PADDING,
+            bottom: 0.0,
+        })
+        .width(Fill);
+    column![
+        titlebar,
+        container(Space::new().height(1))
+            .width(Fill)
+            .style(|theme| surface(theme, BORDER, 0)),
+        Space::new().height(2),
+    ]
     .width(Fill)
     .into()
 }
@@ -155,43 +190,48 @@ fn drag_region(content: Element<'static, Message>) -> Element<'static, Message> 
 }
 
 fn window_controls() -> Element<'static, Message> {
-    container(
-        row![
-            window_button(Icon::Minimize, "最小化", WindowAction::Minimize),
-            window_button(Icon::Maximize, "最大化 / 还原", WindowAction::Maximize),
-            window_button(Icon::Close, "关闭窗口", WindowAction::Close),
-        ]
-        .spacing(3)
-        .align_y(iced::Center),
-    )
-    .width(Fill)
-    .height(TITLEBAR_HEIGHT)
-    .align_x(iced::alignment::Horizontal::Right)
+    row![
+        window_button(Icon::Minimize, WindowAction::Minimize),
+        window_button(Icon::Maximize, WindowAction::Maximize),
+        window_button(Icon::Close, WindowAction::Close),
+    ]
+    .spacing(4)
     .align_y(iced::Center)
     .into()
 }
 
 fn window_button(
     glyph: Icon,
-    label: &'static str,
     action: WindowAction,
 ) -> Element<'static, Message> {
-    let style = if matches!(action, WindowAction::Close) {
-        close_button
-    } else {
-        quiet
-    };
-    tooltip(
-        button(icon(glyph, MUTED, 16))
-            .padding([6, 9])
-            .on_press(Message::Window(action))
-            .style(style),
-        container(caption(label))
-            .padding(5)
-            .style(|theme| card(theme, SIDEBAR, 5)),
-        tooltip::Position::Bottom,
-    )
+    button(icon(glyph, MUTED, 16))
+        .width(32)
+        .height(32)
+        .padding(8)
+        .on_press(Message::Window(action))
+        .style(move |theme, status| {
+            if matches!(action, WindowAction::Close) {
+                close_button(theme, status)
+            } else {
+                interaction_background(theme, quiet(theme, status), status)
+            }
+        })
     .into()
+}
+
+fn interaction_background(
+    theme: &Theme,
+    style: button::Style,
+    status: button::Status,
+) -> button::Style {
+    if !is_light(theme) {
+        return style;
+    }
+    match status {
+        button::Status::Hovered => style.with_background(color!(0xe3e3e3)),
+        button::Status::Pressed => style.with_background(color!(0xdddddd)),
+        _ => style,
+    }
 }
 
 fn close_button(theme: &Theme, status: button::Status) -> button::Style {
@@ -210,25 +250,24 @@ pub(super) fn navigation(
     expanded: bool,
     progress: f32,
     sessions: usize,
-    shortcut: &str,
+    highlight_active: bool,
 ) -> Element<'static, Message> {
-    let spacing = 3.0 + progress;
-    let header_left = 4.0;
-    let right_inset = 6.0;
-    let button_inset = 8.0;
+    let spacing = 4.0;
+    let right_inset = 4.0;
+    let button_inset = 6.0;
     let logo_center = TITLEBAR_HORIZONTAL_PADDING + TITLEBAR_LOGO_SIZE as f32 / 2.0;
     let button_left = logo_center - NAVIGATION_ICON_SIZE as f32 / 2.0 - button_inset;
     let collapsed_button_width = NAVIGATION_ICON_SIZE as f32 + 2.0 * button_inset;
-    let expanded_button_width = 209.0;
+    let expanded_button_width = 192.0;
     let button_width =
         collapsed_button_width + (expanded_button_width - collapsed_button_width) * progress;
-    let button_padding = iced::Padding::from([5.0, button_inset]);
+    let button_padding = iced::Padding::new(button_inset);
     let page_button = |glyph, label, target| {
         navigation_button(
             glyph,
             label,
             Message::ShowPage(target),
-            page == target,
+            highlight_active && page == target,
             progress,
             button_padding,
             0,
@@ -240,7 +279,7 @@ pub(super) fn navigation(
             Icon::Terminal,
             "终端工作区",
             Message::Terminal(crate::business::terminal::Message::OpenWorkspace),
-            matches!(page, Page::Terminal(_)),
+            highlight_active && matches!(page, Page::Terminal(_)),
             progress,
             button_padding,
             sessions,
@@ -261,6 +300,15 @@ pub(super) fn navigation(
         (Icon::Chevron, "展开侧边栏")
     };
     let bottom = column![
+        navigation_button(
+            Icon::Search,
+            "搜索",
+            Message::FocusSearch,
+            false,
+            progress,
+            button_padding,
+            0,
+        ),
         page_button(Icon::Settings, "设置", Page::Settings),
         navigation_button(
             toggle_icon,
@@ -275,17 +323,7 @@ pub(super) fn navigation(
     .spacing(spacing)
     .width(button_width)
     .align_x(iced::Center);
-    let quick_open = if progress == 1.0 {
-        quick_open((page.terminal().is_none()).then_some(shortcut))
-    } else {
-        let font = config::typography();
-        let quick_open_height = (font.size * font.line_height).max(16.0) + 16.0;
-        Space::new().height(quick_open_height * progress).into()
-    };
-    // Keep the header slot even at zero height so the scrollable retains its state.
     let items = column![
-        container(quick_open)
-            .padding(iced::padding::left(header_left - button_left).bottom(8.0 * progress),),
         scrollable(modules)
             .direction(scrollable::Direction::Vertical(
                 scrollable::Scrollbar::new().width(3).scroller_width(3),
@@ -307,26 +345,6 @@ pub(super) fn navigation(
         .width(button_left + button_width + right_inset)
         .height(Fill)
         .into()
-}
-
-fn quick_open(shortcut: Option<&str>) -> Element<'static, Message> {
-    container(
-        button(
-            row![
-                icon(Icon::Search, MUTED, 16),
-                caption("快速打开").width(Fill),
-                caption(shortcut.unwrap_or_default().to_owned()),
-            ]
-            .align_y(iced::Center)
-            .spacing(8),
-        )
-        .width(Fill)
-        .padding(iced::Padding::new(8.0).left(7.0).right(9.0))
-        .style(quiet)
-        .on_press(Message::FocusSearch),
-    )
-    .style(|theme| card(theme, FIELD, 7))
-    .into()
 }
 
 fn navigation_button(
@@ -351,16 +369,16 @@ fn navigation_button(
         .style(|theme| surface(theme, ACCENT_SURFACE, 5));
         stack![
             container(icon(glyph, MUTED, NAVIGATION_ICON_SIZE))
-                .height(28)
-                .center_y(28),
+                .height(NAVIGATION_ICON_SIZE)
+                .center_y(NAVIGATION_ICON_SIZE),
             container(badge).width(Fill).align_x(iced::Right),
         ]
         .width(NAVIGATION_ICON_SIZE)
-        .height(28)
+        .height(NAVIGATION_ICON_SIZE)
         .into()
     };
     let mut content = row![glyph]
-        .height(28.0 + 3.0 * progress)
+        .height(NAVIGATION_ICON_SIZE)
         .align_y(iced::Center)
         .spacing(8);
     if progress == 1.0 {
@@ -372,16 +390,18 @@ fn navigation_button(
         .style(move |theme, status| {
             let style = quiet(theme, status);
             if !active {
-                return style;
+                return interaction_background(theme, style, status);
+            }
+            if is_light(theme) {
+                return interaction_background(theme, selected(theme, status), status);
             }
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            let background = match (is_light(theme), hovered) {
-                (false, false) => color!(0x303135),
-                (false, true) => color!(0x37383c),
-                (true, false) => color!(0xe5e6e9),
-                (true, true) => color!(0xdfe0e3),
+            let background = if hovered {
+                color!(0x37383c)
+            } else {
+                color!(0x303135)
             };
-            style.with_background(background)
+            interaction_background(theme, style.with_background(background), status)
         })
         .on_press(action);
     if expanded {
@@ -402,8 +422,17 @@ pub(super) fn footer(
     sessions: usize,
     light: bool,
     elapsed: f32,
+    z2: bool,
 ) -> Element<'static, Message> {
     let (total, online) = hosts;
+    let padding = if z2 {
+        iced::Padding::new(2.0)
+    } else {
+        iced::Padding {
+            left: 10.0,
+            ..iced::Padding::ZERO
+        }
+    };
     container(
         row![
             Light::aggregate(total, online).dot(elapsed),
@@ -415,14 +444,16 @@ pub(super) fn footer(
             icon(Icon::Terminal, MUTED, 14),
             caption(format!("{sessions} 个活动会话")),
             Space::new().width(Fill),
-            theme_button(light),
+            theme_button(light, false),
         ]
         .spacing(8)
         .align_y(iced::Center),
     )
-    .padding(iced::Padding {
-        left: 10.0,
-        ..iced::Padding::ZERO
+    .padding(padding)
+    .height(if z2 {
+        Length::Fixed(22.0)
+    } else {
+        Length::Shrink
     })
     .width(Fill)
     .into()
@@ -433,26 +464,38 @@ pub(super) fn footer(
 pub(super) fn workspace_footer_separator() -> Element<'static, Message> {
     column![
         Space::new().height(2),
-        container(Space::new()).width(Fill).height(1)
+        container(Space::new())
+            .width(Fill)
+            .height(1)
             .style(|theme| surface(theme, BORDER, 0)),
-    ].width(Fill).into()
+    ]
+    .width(Fill)
+    .into()
 }
 
-fn theme_button(light: bool) -> Element<'static, Message> {
+fn theme_button(light: bool, recover_settings: bool) -> Element<'static, Message> {
     let (glyph, color, label) = if light {
-        (Icon::BulbLit, GOLD, "切换到深色模式")
+        (Icon::BulbLit, GOLD, "深色")
     } else {
-        (Icon::Bulb, MUTED, "切换到浅色模式")
+        (Icon::Bulb, MUTED, "浅色")
+    };
+    let button = button(icon(glyph, color, 18))
+        .padding(iced::Padding {
+            left: 7.0,
+            right: 4.0,
+            ..iced::Padding::ZERO
+        })
+        .style(quiet)
+        .on_press(Message::ToggleTheme);
+    let control: Element<'static, Message> = if recover_settings {
+        mouse_area(button)
+            .on_right_press(Message::OpenHiddenSettings)
+            .into()
+    } else {
+        button.into()
     };
     tooltip(
-        button(icon(glyph, color, 18))
-            .padding(iced::Padding {
-                left: 7.0,
-                right: 4.0,
-                ..iced::Padding::ZERO
-            })
-            .style(quiet)
-            .on_press(Message::ToggleTheme),
+        control,
         container(caption(label))
             .padding(6)
             .style(|theme| card(theme, SIDEBAR, 5)),
@@ -461,31 +504,60 @@ fn theme_button(light: bool) -> Element<'static, Message> {
     .into()
 }
 
+pub(super) fn hidden_footer(light: bool) -> Element<'static, Message> {
+    container(theme_button(light, true))
+        .align_x(iced::alignment::Horizontal::Right)
+        .width(Fill)
+        .into()
+}
+
+pub(super) fn hidden_frame(
+    light: bool,
+    navigation: Element<'static, Message>,
+    footer: Element<'static, Message>,
+) -> Element<'static, Message> {
+    let content = column![
+        titlebar(Page::Settings, None),
+        row![navigation, drag_region(Space::new().into())].height(Fill),
+        container(Space::new().height(1))
+            .width(Fill)
+            .style(|theme| surface(theme, BORDER, 0)),
+        footer,
+    ]
+    .width(Fill)
+    .height(Fill);
+    window_frame(content.into(), light, None)
+}
+
+fn window_backdrop(light: bool) -> Element<'static, Message> {
+    let asset = if light {
+        include_bytes!("../../assets/window-frost.svg").as_slice()
+    } else {
+        include_bytes!("../../assets/window-glow.svg").as_slice()
+    };
+    svg(svg::Handle::from_memory(asset))
+        .width(Fill)
+        .height(Fill)
+        .content_fit(ContentFit::Fill)
+        .into()
+}
+
 pub(super) fn window_frame(
     content: Element<'_, Message>,
     light: bool,
     wallpaper: Option<super::settings::BackgroundRaster>,
 ) -> Element<'_, Message> {
-    let glow = svg(svg::Handle::from_memory(
-        include_bytes!("../../assets/window-glow.svg").as_slice(),
-    ))
-    .width(Fill)
-    .height(Fill)
-    .content_fit(ContentFit::Fill)
-    .opacity(if light { 0.3_f32 } else { 1.0 });
-    let content = container(content).padding(1).width(Fill).height(Fill);
-    let frame = stack![content, window_controls()];
-    let mut layers = stack![glow];
+    let mut layers = stack![window_backdrop(light)];
     if let Some(wallpaper) = wallpaper {
         layers = layers.push(Element::new(wallpaper));
     }
-    layers.push(resizable(frame.into())).into()
+    layers.push(resizable(content)).into()
 }
 
 fn resizable(content: Element<'_, Message>) -> Element<'_, Message> {
     use Direction::{East, North, NorthEast, NorthWest, South, SouthEast, SouthWest, West};
     use mouse::Interaction as Cursor;
-    const HANDLE: Length = Length::Fixed(5.0);
+    const HANDLE: Length = Length::Fixed(4.0);
 
     // AppKit handles its resizable borderless window edges directly.
     if cfg!(target_os = "macos") {
@@ -502,19 +574,19 @@ fn resizable(content: Element<'_, Message>) -> Element<'_, Message> {
         edge(South, Cursor::ResizingVertically, Fill, HANDLE),
         edge(SouthEast, Cursor::ResizingDiagonallyDown, HANDLE, HANDLE),
     ];
-    container(column![
+    let edges = column![
         top,
         row![
             edge(West, Cursor::ResizingHorizontally, HANDLE, Fill),
-            content,
+            Space::new().width(Fill).height(Fill),
             edge(East, Cursor::ResizingHorizontally, HANDLE, Fill)
         ]
         .height(Fill),
         bottom,
-    ])
+    ]
     .width(Fill)
-    .height(Fill)
-    .into()
+    .height(Fill);
+    stack![content, edges].into()
 }
 
 fn edge(

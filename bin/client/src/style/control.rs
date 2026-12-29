@@ -2,19 +2,17 @@
 use std::rc::Rc;
 
 use iced::{
-    Background, Element, Event, Length, Padding, Rectangle, Renderer, Size, Theme, Vector,
+    Element, Event, Length, Padding, Rectangle, Renderer, Size, Theme, Vector,
     advanced::{
-        Clipboard, Layout, Shell, Widget,
-        graphics::geometry::Renderer as _,
-        layout, overlay, renderer,
+        Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
         renderer::Renderer as _,
         widget::{Operation, Tree},
     },
     mouse,
-    widget::{button as native, canvas},
+    widget::button as native,
 };
 
-use super::{panel, secondary};
+use super::secondary;
 
 type Skin<'a> = Rc<dyn Fn(&Theme, native::Status) -> native::Style + 'a>;
 
@@ -159,27 +157,19 @@ impl<Message> Widget<Message, Theme, Renderer> for Painted<'_, Message> {
             native::Status::Active
         };
         let skin = (self.skin)(theme, status);
-        let background = match skin.background {
-            Some(Background::Color(color)) => Some(color),
-            _ => None,
-        };
-        if bounds.width >= 1.0
-            && bounds.height >= 1.0
-            && (background.is_some() || skin.border.width > 0.0)
-        {
-            let radius = if self.minimum <= 24.0 { 6.0 } else { 8.0 };
-            renderer.with_translation(Vector::new(bounds.x, bounds.y), |renderer| {
-                let mut frame = canvas::Frame::new(renderer, bounds.size());
-                panel::paint(
-                    &mut frame,
-                    bounds.size(),
-                    radius,
+        if bounds.width >= 1.0 && bounds.height >= 1.0 {
+            if let Some(background) = skin.background {
+                let radius = if self.minimum <= 24.0 { 7.0 } else { 9.0 };
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds,
+                        border: skin.border.rounded(radius),
+                        shadow: skin.shadow,
+                        snap: false,
+                    },
                     background,
-                    skin.border.color,
-                    skin.border.width,
                 );
-                renderer.draw_geometry(frame.into_geometry());
-            });
+            }
         }
         self.content.as_widget().draw(
             &tree.children[0],

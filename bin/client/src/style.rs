@@ -39,9 +39,13 @@ impl UiColor {
             accent
         } else if self.dark == ACCENT_SURFACE.dark
             && self.light == ACCENT_SURFACE.light
-            && accent != ACCENT.for_mode(light)
+            && (light || accent != ACCENT.for_mode(light))
         {
-            mix(FIELD.for_mode(light), accent, 0.25)
+            mix(
+                FIELD.resolve(theme),
+                accent,
+                if light { 0.11 } else { 0.25 },
+            )
         } else {
             let base = self.for_mode(light);
             let canvas = CANVAS.for_mode(light);
@@ -85,19 +89,19 @@ impl From<Color> for UiColor {
 }
 
 pub(crate) const CANVAS: UiColor = UiColor::new(color!(0x222326), color!(0xffffff));
-pub(crate) const SIDEBAR: UiColor = UiColor::new(color!(0x25262a), color!(0xf0f1f4));
+pub(crate) const SIDEBAR: UiColor = UiColor::new(color!(0x25262a), color!(0xffffff));
 const LARGE_PANEL_DARK: Color = color!(0x1c1d21);
-pub(crate) const HOSTS_PANEL: UiColor = UiColor::new(LARGE_PANEL_DARK, color!(0xf0f1f4));
-pub(crate) const TERMINAL_CANVAS: UiColor = UiColor::new(LARGE_PANEL_DARK, color!(0xf4f6f9));
+pub(crate) const HOSTS_PANEL: UiColor = UiColor::new(LARGE_PANEL_DARK, color!(0xffffff));
+pub(crate) const TERMINAL_CANVAS: UiColor = UiColor::new(LARGE_PANEL_DARK, color!(0xffffff));
 pub(crate) const LARGE_PANEL: UiColor = UiColor::new(LARGE_PANEL_DARK, color!(0xffffff));
-pub(crate) const TERMINAL_MONITOR_PANEL: UiColor = UiColor::new(color!(0x222326), color!(0xf8f9fb));
-pub(crate) const PANEL: UiColor = UiColor::new(color!(0x2b2d30), color!(0xf8f9fb));
+pub(crate) const TERMINAL_MONITOR_PANEL: UiColor = UiColor::new(color!(0x222326), color!(0xf5f7fb));
+pub(crate) const PANEL: UiColor = UiColor::new(color!(0x2b2d30), color!(0xf9fafd));
 pub(crate) const FIELD: UiColor = UiColor::new(color!(0x303237), color!(0xffffff));
-pub(crate) const BORDER: UiColor = UiColor::new(color!(0x3d4046), color!(0xd4d8e0));
-pub(crate) const MUTED: UiColor = UiColor::new(color!(0xb8bbc4), color!(0x555c68));
-pub(crate) const TEXT: UiColor = UiColor::new(color!(0xeceef2), color!(0x24272e));
-pub(crate) const ACCENT: UiColor = UiColor::new(color!(0x7bb2ff), color!(0x2459b4));
-pub(crate) const ACCENT_SURFACE: UiColor = UiColor::new(color!(0x263955), color!(0xe3edff));
+pub(crate) const BORDER: UiColor = UiColor::new(color!(0x3d4046), color!(0xdde3ec));
+pub(crate) const MUTED: UiColor = UiColor::new(color!(0xb8bbc4), color!(0x58667b));
+pub(crate) const TEXT: UiColor = UiColor::new(color!(0xeceef2), color!(0x202c40));
+pub(crate) const ACCENT: UiColor = UiColor::new(color!(0x7bb2ff), color!(0x315cc6));
+pub(crate) const ACCENT_SURFACE: UiColor = UiColor::new(color!(0x263955), color!(0xe5edff));
 pub(crate) const RED: UiColor = UiColor::new(color!(0xf48c8c), color!(0xa82a35));
 pub(crate) const GOLD: UiColor = UiColor::new(color!(0xdcbe84), color!(0x875509));
 pub(crate) const SUCCESS: UiColor = UiColor::new(color!(0x70d694), color!(0x217a46));
@@ -167,6 +171,14 @@ fn ensure_contrast(color: Color, against: Color, toward: Color, minimum: f32) ->
     mix(color, toward, high)
 }
 
+pub(crate) fn default_accent(tone: config::PaletteTone, light: bool) -> Color {
+    match tone {
+        config::PaletteTone::Fog => color!(0x176691),
+        config::PaletteTone::Warm => color!(0x99502e),
+        _ => ACCENT.for_mode(light),
+    }
+}
+
 pub(crate) fn accent_swatch(accent: config::Accent) -> Color {
     Color::from_rgb8(accent.0, accent.1, accent.2)
 }
@@ -182,8 +194,7 @@ fn tone_surface(base: Color, neutral: Color, toned: Color) -> Color {
     }
 }
 
-#[cfg(test)]
-pub(super) fn theme(appearance: config::Appearance) -> Theme {
+pub(crate) fn theme(appearance: config::Appearance) -> Theme {
     theme_with_panel_opacity(appearance, 100)
 }
 
@@ -193,12 +204,12 @@ pub(super) fn theme_with_panel_opacity(appearance: config::Appearance, panel_opa
     let background = match appearance.tone {
         config::PaletteTone::Neutral => canvas,
         config::PaletteTone::Ocean => color!(0x172239),
-        config::PaletteTone::Fog => color!(0xeaf4ff),
-        config::PaletteTone::Warm => color!(0xfff7ed),
+        config::PaletteTone::Fog => color!(0xf1f7fd),
+        config::PaletteTone::Warm => color!(0xfcfaf6),
     };
     let field = tone_surface(FIELD.for_mode(light), canvas, background);
     let primary = appearance.accent.map_or_else(
-        || ACCENT.for_mode(light),
+        || default_accent(appearance.tone, light),
         |accent| {
             let accent = accent_swatch(accent);
             let endpoint = if light { Color::BLACK } else { Color::WHITE };
@@ -462,7 +473,7 @@ fn painted(
         background: background.map(Into::into),
         text_color,
         border: Border {
-            radius: 6.0.into(),
+            radius: 8.0.into(),
             ..Border::default()
         },
         ..button::Style::default()
@@ -477,7 +488,7 @@ fn painted(
 pub(crate) fn primary(theme: &Theme, status: button::Status) -> button::Style {
     let accent = ACCENT.resolve(theme);
     let (base, highlight) = if accent == ACCENT.for_mode(is_light(theme)) {
-        (color!(0x245db8), color!(0x1d52a8))
+        (color!(0x315cc6), color!(0x264eaf))
     } else {
         let base = ensure_contrast(accent, ON_PRIMARY, Color::BLACK, 4.6);
         (base, mix(base, Color::BLACK, 0.12))
@@ -485,18 +496,22 @@ pub(crate) fn primary(theme: &Theme, status: button::Status) -> button::Style {
     painted(theme, status, Some(base), highlight, ON_PRIMARY)
 }
 pub(crate) fn secondary(theme: &Theme, status: button::Status) -> button::Style {
-    painted(
-        theme,
-        status,
-        Some(FIELD.resolve(theme)),
-        BORDER.resolve(theme),
-        TEXT.resolve(theme),
-    )
+    let field = FIELD.resolve(theme);
+    let border = BORDER.resolve(theme);
+    let mut style = painted(theme, status, Some(field), border, TEXT.resolve(theme));
+    if is_light(theme) && status != button::Status::Disabled {
+        style.border.color = border;
+        style.border.width = 1.0;
+        if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+            style = style.with_background(mix(field, border, 0.48));
+        }
+    }
+    style
 }
 pub(crate) fn selected(theme: &Theme, status: button::Status) -> button::Style {
     let light = is_light(theme);
     let accent = ACCENT.resolve(theme);
-    let hover = if accent == ACCENT.for_mode(light) {
+    let hover = if !light && accent == ACCENT.for_mode(light) {
         UiColor::new(color!(0x354b69), color!(0xd6e5ff)).resolve(theme)
     } else {
         mix(ACCENT_SURFACE.resolve(theme), accent, 0.10)
@@ -506,11 +521,15 @@ pub(crate) fn selected(theme: &Theme, status: button::Status) -> button::Style {
         status,
         Some(ACCENT_SURFACE.resolve(theme)),
         hover,
-        TEXT.resolve(theme),
+        if light {
+            ensure_contrast(accent, hover, Color::BLACK, 4.5)
+        } else {
+            TEXT.resolve(theme)
+        },
     )
 }
 pub(crate) fn quiet(theme: &Theme, status: button::Status) -> button::Style {
-    let hover = UiColor::new(color!(0x34373d), color!(0xe2e5eb));
+    let hover = UiColor::new(color!(0x34373d), color!(0xe8edf5));
     painted(
         theme,
         status,
@@ -677,6 +696,46 @@ pub(crate) fn icon<'a, M: 'a>(kind: Icon, color: impl Into<UiColor>, size: u32) 
 #[cfg(test)]
 mod appearance_tests {
     use super::*;
+
+    #[test]
+    fn light_workspace_matches_monitor_background() {
+        let light = theme(config::Appearance {
+            light: true,
+            tone: config::PaletteTone::Neutral,
+            accent: None,
+        });
+        for role in [CANVAS, SIDEBAR, HOSTS_PANEL, TERMINAL_CANVAS, LARGE_PANEL] {
+            assert_eq!(role.resolve(&light), Color::WHITE);
+        }
+    }
+
+    #[test]
+    fn light_presets_keep_controls_legible_on_tinted_surfaces() {
+        for tone in [
+            config::PaletteTone::Neutral,
+            config::PaletteTone::Fog,
+            config::PaletteTone::Warm,
+        ] {
+            let theme = theme(config::Appearance {
+                light: true,
+                tone,
+                accent: None,
+            });
+            assert!(contrast(MUTED.resolve(&theme), SIDEBAR.resolve(&theme)) >= 4.5);
+            assert!(contrast(ACCENT.resolve(&theme), FIELD.resolve(&theme)) >= 4.5);
+            for status in [button::Status::Active, button::Status::Hovered] {
+                let selected = selected(&theme, status);
+                let Some(iced::Background::Color(fill)) = selected.background else {
+                    panic!("selection needs a solid fill");
+                };
+                assert!(contrast(selected.text_color, fill) >= 4.5);
+                assert_eq!(
+                    secondary(&theme, status).border.color,
+                    BORDER.resolve(&theme)
+                );
+            }
+        }
+    }
 
     #[test]
     fn picker_uses_rounded_themed_surfaces() {

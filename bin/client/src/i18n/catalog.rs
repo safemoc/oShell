@@ -1,4 +1,10 @@
 pub(super) static STRINGS: &[(&str, &str)] = &[
+    ("搜索", "Search"),
+    ("显示应用内容", "Show application content"),
+    (
+        "关闭后只保留右下角灯泡，左键切换深浅；右键灯泡或使用搜索快捷键可重新打开设置，关闭弹层快捷键可再次隐藏设置。现有会话会继续运行。",
+        "When off, only the bottom-right light bulb remains. Left-click it to change the theme; right-click it or use the search shortcut to reopen settings. Use the dismiss shortcut to hide settings again. Existing sessions keep running.",
+    ),
     ("模型接口 · OpenAI 兼容", "Model API · OpenAI-compatible"),
     ("Base URL", "Base URL"),
     ("可使用任意 OpenAI Chat Completions 兼容服务。保留服务商要求的路径前缀（如 /v1）；远程接口使用 HTTPS。", "Use any OpenAI Chat Completions-compatible service. Include the provider path prefix (such as /v1). Use HTTPS for remote endpoints."),
@@ -647,8 +653,8 @@ pub(super) static STRINGS: &[(&str, &str)] = &[
         "Select an image in \"Background media\" first, then adjust this option.",
     ),
     (
-        "先检查 TOML 是否有效，再替换主题、字体、多行粘贴和关闭窗口规则。不导入凭据或业务数据。",
-        "Validates the TOML first, then replaces theme, font, multiline paste, and close-window rules. Does not import credentials or business data.",
+        "先检查 TOML 是否有效，再替换主题、字体、多行粘贴、界面显示等设置。不导入凭据或业务数据。",
+        "Validates the TOML first, then replaces settings such as theme, font, multiline paste, and application content visibility. Does not import credentials or business data.",
     ),
     ("全选", "Select all"),
     ("全部主机", "All hosts"),
@@ -866,12 +872,12 @@ pub(super) static STRINGS: &[(&str, &str)] = &[
         "TLS can be disabled only for local loopback connections",
     ),
     (
-        "只导出主题、字体、多行粘贴和关闭窗口规则，不含凭据或业务数据；不会覆盖已有文件。",
-        "Exports only theme, font, multiline paste, and close-window rules, without credentials or business data; existing files are not overwritten.",
+        "导出主题、字体、多行粘贴、界面显示等设置，不含凭据或业务数据；不会覆盖已有文件。",
+        "Exports settings such as theme, font, multiline paste, and application content visibility, without credentials or business data; existing files are not overwritten.",
     ),
     (
-        "只恢复主题、背景、字体、多行粘贴和关闭窗口规则，不删除原始图片、主机、笔记或凭据。",
-        "Restores only theme, background, font, multiline paste, and close-window rules; does not delete original images, hosts, notes, or credentials.",
+        "恢复主题、背景、字体、多行粘贴、界面显示等应用设置，不删除原始图片、主机、笔记或凭据。",
+        "Restores application settings such as theme, background, font, multiline paste, and content visibility; does not delete original images, hosts, notes, or credentials.",
     ),
     (
         "只支持不超过 1 GiB 的普通文件",

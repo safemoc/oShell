@@ -7,17 +7,17 @@ use iced::{
 use crate::{
     config::{self, Accent, Appearance, PaletteTone, Typography},
     style::{
-        self, ACCENT, FIELD, PANEL, RED, caption, heading, input, secondary, selected, surface,
-        ui_input, ui_text,
+        self, ACCENT, FIELD, PANEL, RED, SIDEBAR, caption, heading, input, secondary, selected,
+        surface, ui_input, ui_text,
     },
 };
 
 const PALETTES: [(&str, Option<Accent>); 5] = [
     ("默认蓝", None),
-    ("紫罗兰", Some(Accent(144, 108, 235))),
-    ("青绿", Some(Accent(33, 166, 149))),
-    ("珊瑚", Some(Accent(219, 110, 111))),
-    ("琥珀", Some(Accent(205, 143, 56))),
+    ("紫罗兰", Some(Accent(124, 88, 210))),
+    ("青绿", Some(Accent(16, 132, 122))),
+    ("珊瑚", Some(Accent(205, 80, 88))),
+    ("琥珀", Some(Accent(176, 108, 24))),
 ];
 
 #[derive(Debug, Clone)]
@@ -198,11 +198,38 @@ impl Preferences {
 
     pub(super) fn theme_view(&self) -> Element<'_, Edit> {
         let mode = |label, tone, light| {
-            choice(
-                label,
-                self.palette.tone == tone && self.palette.light == light,
-                Edit::Theme(tone, light),
+            let appearance = Appearance {
+                tone,
+                light,
+                ..self.palette
+            };
+            let preview = style::theme(appearance);
+            let active = self.palette.tone == tone && self.palette.light == light;
+            let strip = row([SIDEBAR, FIELD, ACCENT].into_iter().map(|role| {
+                let color = role.resolve(&preview);
+                container(iced::widget::Space::new())
+                    .width(16)
+                    .height(16)
+                    .style(move |_| container::Style {
+                        background: Some(color.into()),
+                        border: iced::Border {
+                            radius: 5.0.into(),
+                            width: 1.0,
+                            color: iced::Color::from_rgba8(100, 116, 139, 0.18),
+                        },
+                        ..Default::default()
+                    })
+                    .into()
+            }))
+            .spacing(3);
+            button(
+                column![strip, ui_text(label)]
+                    .align_x(iced::Center)
+                    .spacing(6),
             )
+            .padding([8, 8])
+            .on_press(Edit::Theme(tone, light))
+            .style(if active { selected } else { secondary })
         };
         column![
             heading("应用主题"),
@@ -214,7 +241,8 @@ impl Preferences {
                 mode("雾蓝", PaletteTone::Fog, true),
                 mode("暖灰", PaletteTone::Warm, true),
             ]
-            .spacing(8),
+            .spacing(8)
+            .wrap(),
             notice(&self.palette_status),
         ]
         .spacing(12)
@@ -229,9 +257,9 @@ impl Preferences {
                 .style(move |theme| {
                     surface(
                         theme,
-                        accent
-                            .map(style::accent_swatch)
-                            .unwrap_or(ACCENT.resolve(theme)),
+                        accent.map(style::accent_swatch).unwrap_or_else(|| {
+                            style::default_accent(self.palette.tone, style::is_light(theme))
+                        }),
                         7,
                     )
                 });
@@ -255,7 +283,9 @@ impl Preferences {
                 form_input("#4285D7", &self.hex, Edit::Hex)
                     .width(112)
                     .on_submit(Edit::ApplyHex),
-                choice("应用颜色", false, Edit::ApplyHex),
+                button(ui_text("应用颜色"))
+                    .style(style::primary)
+                    .on_press(Edit::ApplyHex),
             ]
             .spacing(8),
             caption("颜色会按当前主题调整明暗，保证可读。选「默认蓝」即可重置。"),

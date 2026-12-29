@@ -127,7 +127,7 @@ pub(super) fn open(
 pub(crate) fn color_palette(light: bool) -> ColorPalette {
     if light {
         ColorPalette {
-            background: "#f4f6f9".into(),
+            background: "#ffffff".into(),
             foreground: "#27364a".into(),
             black: "#24272e".into(),
             red: "#a82a35".into(),
