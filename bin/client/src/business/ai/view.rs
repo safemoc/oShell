@@ -37,7 +37,7 @@ fn dim(theme: &Theme) -> Color {
 impl Assistant {
     pub(crate) fn view<'a, M: 'a>(
         &'a self,
-        space_for_history: bool,
+        history_available: bool,
         map: fn(Message) -> M,
         terminal: Option<TerminalContext>,
         sql_target: Option<tools::SqlTarget>,
@@ -48,19 +48,26 @@ impl Assistant {
             .width(Fill)
             .height(Fill);
         let mut chat_width = self.width;
-        if self.history && space_for_history {
+        if self.history && history_available {
             let width = if compact { 212 } else { 280 };
             chat_width -= (width + style::panel::PAGE_GAP) as f32;
             layout = layout.push(style::panel::pane(sidebar(self, compact, width).map(map)));
         }
         let tight = chat_width < 400.0;
-        let header = row![toolbar(self, tight).map(map)]
+        let header = row![toolbar(self, tight, history_available).map(map)]
             .spacing(if tight { 4 } else { 8 })
             .padding([8, if tight { 8 } else { 16 }])
             .align_y(Center);
         let chat = column![
             header,
-            conversation(self, compact, terminal.as_ref(), sql_target.as_ref()).map(map)
+            conversation(
+                self,
+                compact,
+                !history_available,
+                terminal.as_ref(),
+                sql_target.as_ref(),
+            )
+            .map(map)
         ]
         .width(Fill)
         .height(Fill);
@@ -182,38 +189,40 @@ fn sidebar(ai: &Assistant, compact: bool, width: u32) -> Element<'_, Message> {
         .into()
 }
 
-fn toolbar(ai: &Assistant, tight: bool) -> Element<'_, Message> {
-    let history = action_icon(
-        Icon::Clock,
-        if ai.history {
-            "隐藏会话"
-        } else {
-            "显示会话"
-        },
-        Some(Message::ToggleHistory),
-    );
+fn toolbar(ai: &Assistant, tight: bool, history_available: bool) -> Element<'_, Message> {
     let new = action_icon(
         Icon::Plus,
         "新对话",
         (!ai.operation_running()).then_some(Message::New),
     );
-    if tight {
-        return row![history, new].spacing(2).width(Fill).wrap().into();
+    let mut controls = row![];
+    if !tight {
+        controls = controls
+            .push(icon(Icon::Sparkles, MUTED, 17))
+            .push(heading("AI 助手").size(style::type_size(style::Type::Body)));
     }
-    row![
-        icon(Icon::Sparkles, MUTED, 17),
-        heading("AI 助手").size(style::type_size(style::Type::Body)),
-        history,
-        new,
-    ]
-    .spacing(7)
-    .align_y(Center)
-    .into()
+    if history_available {
+        controls = controls.push(action_icon(
+            Icon::Clock,
+            if ai.history {
+                "隐藏会话"
+            } else {
+                "显示会话"
+            },
+            Some(Message::ToggleHistory),
+        ));
+    }
+    controls = controls.push(new);
+    if tight {
+        return controls.spacing(2).width(Fill).wrap().into();
+    }
+    controls.spacing(7).align_y(Center).into()
 }
 
 fn conversation<'a>(
     ai: &'a Assistant,
     compact: bool,
+    terminal_drawer: bool,
     terminal: Option<&TerminalContext>,
     sql_target: Option<&tools::SqlTarget>,
 ) -> Element<'a, Message> {
@@ -268,6 +277,19 @@ fn conversation<'a>(
     let middle = scrollable(centered(thread.into(), 848, [7, 16]))
         .height(Fill)
         .id("ai-preview-thread");
+    let composer = centered(composer(ai, compact, terminal, sql_target), 848, [0, 16]);
+    let composer: Element<'a, Message> = if terminal_drawer && ai.width < 240.0 {
+        container(scrollable(composer).height(iced::Shrink).direction(
+            scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new().width(4).scroller_width(4),
+            ),
+        ))
+        .max_height(320)
+        .width(Fill)
+        .into()
+    } else {
+        composer
+    };
     column![
         centered(dialog(ai), 848, [0, 16]),
         middle,
@@ -280,7 +302,7 @@ fn conversation<'a>(
             848,
             [0, 16]
         ),
-        centered(composer(ai, compact, terminal, sql_target), 848, [0, 16])
+        composer
     ]
     .height(Fill)
     .width(Fill)

@@ -525,8 +525,8 @@ impl Commands {
         self.select(None);
     }
 
-    pub(crate) fn picker_view(&self) -> Element<'_, Message> {
-        view::picker(self)
+    pub(crate) fn picker_view(&self, width: f32) -> Element<'_, Message> {
+        view::picker(self, width)
     }
 
     pub(crate) fn picker_value(&mut self, execute: bool) -> Option<String> {

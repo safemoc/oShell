@@ -3574,6 +3574,8 @@ pub(super) static STRINGS: &[(&str, &str)] = &[
     ("关闭标签页", "Close Tab"),
     ("关闭其他标签页", "Close Other Tabs"),
     ("关闭所有标签页", "Close All Tabs"),
+    ("只保留组内此标签", "Keep Only Tab in Group"),
+    ("关闭组标签", "Close Tab Group"),
     ("重命名标签", "Rename Tab"),
     ("未知系统", "Unknown system"),
     ("逻辑核心", "Logical cores"),

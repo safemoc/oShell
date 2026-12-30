@@ -1,10 +1,36 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 760" width="1120" height="760" preserveAspectRatio="none">
     <defs>
-        <linearGradient id="frost" x1="0" y1="0" x2="1" y2="1">
-            <stop stop-color="#d8d0df" stop-opacity=".05"/>
-            <stop offset=".5" stop-color="#eeeaf1" stop-opacity=".03"/>
-            <stop offset="1" stop-color="#e3dfe8" stop-opacity=".05"/>
-        </linearGradient>
+        <radialGradient id="frost-violet" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
+                        gradientTransform="translate(60 40) scale(1320 960)">
+            <stop offset="0" stop-color="#9D6BF8" stop-opacity=".36"/>
+            <stop offset=".32" stop-color="#B084F6" stop-opacity=".22"/>
+            <stop offset=".68" stop-color="#C4A5F4" stop-opacity=".08"/>
+            <stop offset="1" stop-color="#C4A5F4" stop-opacity="0"/>
+        </radialGradient>
+        <radialGradient id="frost-sky" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
+                        gradientTransform="translate(1040 80) scale(1160 860)">
+            <stop offset="0" stop-color="#54AEFA" stop-opacity=".34"/>
+            <stop offset=".38" stop-color="#7ABFF8" stop-opacity=".20"/>
+            <stop offset=".72" stop-color="#A6D2F6" stop-opacity=".07"/>
+            <stop offset="1" stop-color="#A6D2F6" stop-opacity="0"/>
+        </radialGradient>
+        <radialGradient id="frost-rose" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
+                        gradientTransform="translate(160 720) scale(1080 820)">
+            <stop offset="0" stop-color="#F07AC0" stop-opacity=".30"/>
+            <stop offset=".4" stop-color="#F09CCE" stop-opacity=".17"/>
+            <stop offset=".75" stop-color="#F0BEDB" stop-opacity=".06"/>
+            <stop offset="1" stop-color="#F0BEDB" stop-opacity="0"/>
+        </radialGradient>
+        <radialGradient id="frost-teal" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
+                        gradientTransform="translate(1060 720) scale(1140 840)">
+            <stop offset="0" stop-color="#4AD0C0" stop-opacity=".30"/>
+            <stop offset=".42" stop-color="#78DAD0" stop-opacity=".17"/>
+            <stop offset=".75" stop-color="#A8E5DF" stop-opacity=".06"/>
+            <stop offset="1" stop-color="#A8E5DF" stop-opacity="0"/>
+        </radialGradient>
     </defs>
-    <rect width="1120" height="760" fill="url(#frost)"/>
+    <rect width="1120" height="760" fill="url(#frost-violet)"/>
+    <rect width="1120" height="760" fill="url(#frost-sky)"/>
+    <rect width="1120" height="760" fill="url(#frost-rose)"/>
+    <rect width="1120" height="760" fill="url(#frost-teal)"/>
 </svg>

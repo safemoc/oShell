@@ -34,12 +34,11 @@ use crate::{
     system::{credentials::Secret, storage::hosts::SavedCredential},
 };
 
-const CONTENT_INSET: u32 = 26;
-const HEADER_TOP: u32 = 24;
+const CONTENT_INSET: u32 = 20;
+const HEADER_TOP: u32 = 20;
 const ACTION_TOP: u32 = 6;
 const ACTION_HEIGHT: u32 = 38;
-const HOST_SELECTION: Color = color!(0x24588d);
-const FAVORITE_BLUE: UiColor = UiColor::new(color!(0x82b7ff), color!(0x285ca8));
+const FAVORITE_BLUE: UiColor = UiColor::new(color!(0x60a5fa), color!(0x2563eb));
 const CHECKBOX_SIZE: u32 = 16;
 const CONTEXT_MENU_WIDTH: u32 = 224;
 const CONTEXT_MENU_MAX_HEIGHT: u32 = 350;
@@ -242,15 +241,15 @@ impl Library {
             )
         };
         let library = column![
-            container(section_heading("主机库")).padding([5, 10]),
+            container(section_heading("主机库")).padding([4, 10]),
             collection_row(Icon::Server, Collection::All),
             collection_row(Icon::Star, Collection::Favorites),
             collection_row(Icon::Clock, Collection::Recent),
             collection_row(Icon::Offline, Collection::Offline),
         ]
-        .spacing(3);
+        .spacing(4);
         let mut groups =
-            column![section_title("分组", Category::Group, self.store.is_some())].spacing(3);
+            column![section_title("分组", Category::Group, self.store.is_some())].spacing(4);
         let ungrouped = Group::ungrouped();
         for (group, depth) in self
             .inventory
@@ -269,7 +268,7 @@ impl Library {
             groups = groups.push(self.group_row(group, depth, compact));
         }
         let mut tags =
-            column![section_title("标签", Category::Tag, self.store.is_some())].spacing(3);
+            column![section_title("标签", Category::Tag, self.store.is_some())].spacing(4);
         for tag in &self.inventory.tags {
             let count = all.iter().filter(|host| host.tags.contains(tag)).count();
             let scope = Scope::Tag(tag.clone());
@@ -293,10 +292,10 @@ impl Library {
             Event::ShowCredentials,
             compact,
         );
-        let navigation = panel_scroll(column![library, groups, tags].spacing(15), compact);
+        let navigation = panel_scroll(column![library, groups, tags].spacing(16), compact);
         container(panel::view(
-            container(column![navigation, credentials].spacing(15))
-                .padding([10, if compact { 4 } else { 10 }])
+            container(column![navigation, credentials].spacing(12))
+                .padding([12, if compact { 4 } else { 12 }])
                 .width(Fill)
                 .height(Fill)
                 .into(),
@@ -314,19 +313,38 @@ impl Library {
         event: Event,
         compact: bool,
     ) -> View<'a> {
-        let mut content = row![
-            icon(glyph, ACCENT, 15),
+        let label_text = if active {
+            heading(label)
+                .width(Fill)
+                .wrapping(text::Wrapping::WordOrGlyph)
+        } else {
             caption(label)
                 .width(Fill)
-                .wrapping(text::Wrapping::WordOrGlyph),
+                .wrapping(text::Wrapping::WordOrGlyph)
+        };
+        let mut content = row![
+            icon(glyph, if active { ACCENT } else { MUTED }, 15),
+            label_text,
         ]
-        .spacing(if compact { 5 } else { 8 })
+        .spacing(if compact { 6 } else { 8 })
         .align_y(iced::Center);
         if let Some(count) = count {
-            content = content.push(caption(count.to_string()));
+            content = content.push(
+                container(
+                    caption(count.to_string())
+                        .size(crate::style::type_size(crate::style::Type::Small))
+                        .style(if active {
+                            ACCENT.text_style()
+                        } else {
+                            MUTED.text_style()
+                        }),
+                )
+                .padding([1, 6])
+                .style(move |theme| surface(theme, if active { ACCENT_SURFACE } else { PANEL }, 6)),
+            );
         }
         button(content)
-            .padding([8, if compact { 5 } else { 11 }])
+            .padding([8, if compact { 6 } else { 10 }])
             .width(Fill)
             .style(if active { selected } else { quiet })
             .on_press(Message(event))
@@ -620,10 +638,10 @@ impl Library {
             .align_y(iced::Center)
             .spacing(4);
             let search = container(find)
-                .padding([0, 7])
+                .padding([0, 8])
                 .width(Fill)
-                .max_width(265)
-                .style(|theme| surface(theme, FIELD, 7));
+                .max_width(280)
+                .style(|theme| card(theme, FIELD, 8));
             let mut controls = row![].spacing(6).align_y(iced::Center);
             if self.collection == Collection::All
                 && self.scope == Scope::All
@@ -896,12 +914,25 @@ impl Library {
 }
 
 fn pane_widths(page: f32, progress: f32) -> (f32, f32, f32) {
-    let available = page - page_padding().x() - PAGE_GAP as f32;
-    let details = (page * 0.25).clamp(168.0, 268.0);
-    let sidebar = if page < 510.0 { 174.0_f32 } else { 204.0 };
-    let compact_sidebar = sidebar.min((available - details - PAGE_GAP as f32 - 194.0).max(114.0));
-    let sidebar = sidebar + (compact_sidebar - sidebar) * progress;
-    let workspace = available - sidebar - (details + PAGE_GAP as f32) * progress;
+    const SIDEBAR_MAX: f32 = 256.0;
+    const SIDEBAR_MIN: f32 = 160.0;
+    const WORKSPACE_MIN: f32 = 192.0;
+    const DETAILS_MAX: f32 = 288.0;
+    const DETAILS_MIN: f32 = 192.0;
+
+    let gap = PAGE_GAP as f32;
+    let available = page - page_padding().x() - gap;
+    let open_total = available - gap;
+    // Shrink details once workspace would dip below details; keep details >= 192.
+    let details = ((open_total - SIDEBAR_MAX) / 2.0)
+        .max(open_total / 3.0)
+        .clamp(DETAILS_MIN, DETAILS_MAX);
+    let remaining = available - (details + gap) * progress;
+    // Shrink sidebar once workspace would dip below sidebar or its 192px minimum.
+    let sidebar = (remaining / 2.0)
+        .min(remaining - WORKSPACE_MIN)
+        .clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+    let workspace = (remaining - sidebar).max(0.0);
     (sidebar, workspace, details)
 }
 
@@ -1183,7 +1214,8 @@ fn selection_checkbox<'a>(
         .on_toggle(on_toggle)
         .style(move |theme, status| {
             let (background, border) = if checked {
-                (HOST_SELECTION, HOST_SELECTION)
+                let accent = ACCENT.resolve(theme);
+                (accent, accent)
             } else if matches!(status, checkbox::Status::Hovered { .. }) {
                 (FIELD.resolve(theme), MUTED.resolve(theme))
             } else {
@@ -1431,62 +1463,95 @@ fn host_selection_bar(
 
 fn host_card(host: &Host, active: bool, checked: bool, status_elapsed: f32) -> View<'_> {
     let id = host.id;
-    let content = container(
-        column![
-            row![
-                container(icon(Icon::Server, MUTED, 16))
-                    .padding(9)
-                    .style(|theme| surface(theme, FIELD, 9)),
-                Space::new().width(Fill),
-                control_icon(
-                    favorite_icon(host.favorite),
-                    favorite_action(host.favorite),
-                    Event::ToggleFavorite(id),
-                    false,
-                ),
-                control_icon(Icon::Sliders, "编辑主机", Event::OpenHost(Some(id)), false),
-                Space::new().width(CHECKBOX_SIZE),
-            ]
-            .spacing(6)
-            .align_y(iced::Center),
-            column![
-                raw_heading(host.name.as_str())
-                    .font(iced::Font {
-                        weight: iced::font::Weight::Bold,
-                        ..config::typography().font()
-                    })
-                    .wrapping(text::Wrapping::WordOrGlyph),
-                raw_caption(host_address(host, false)).wrapping(text::Wrapping::WordOrGlyph),
-            ]
-            .spacing(2),
-            row![
-                status_light(host.status).dot(status_elapsed),
-                caption(host.status.label()),
-                Space::new().width(Fill),
-                button(caption("连接").style(ACCENT.text_style()))
-                    .padding([3, 10])
-                    .style(|theme, status| {
-                        let mut style = secondary(theme, status);
-                        style.border.radius = 12.0.into();
-                        style
-                    })
-                    .on_press(Message(Event::Connect(id))),
-            ]
-            .spacing(6)
-            .align_y(iced::Center),
+    let online = host.status == Status::Online;
+    let mut card_body = column![
+        row![
+            container(icon(
+                Icon::Server,
+                if online || active { ACCENT } else { MUTED },
+                16,
+            ))
+            .padding(8)
+            .style(move |theme| surface(
+                theme,
+                if online || active {
+                    ACCENT_SURFACE
+                } else {
+                    FIELD
+                },
+                8,
+            )),
+            Space::new().width(Fill),
+            control_icon(
+                favorite_icon(host.favorite),
+                favorite_action(host.favorite),
+                Event::ToggleFavorite(id),
+                false,
+            ),
+            control_icon(Icon::Sliders, "编辑主机", Event::OpenHost(Some(id)), false),
+            Space::new().width(CHECKBOX_SIZE),
         ]
-        .spacing(8),
-    )
-    .padding(13)
-    .width(Fill)
-    .style(move |theme| {
-        let mut style = card(theme, PANEL, 10);
-        if active || checked {
-            style.border.color = HOST_SELECTION;
-            style.border.width = 2.0;
+        .spacing(4)
+        .align_y(iced::Center),
+        column![
+            raw_heading(host.name.as_str())
+                .font(iced::Font {
+                    weight: iced::font::Weight::Semibold,
+                    ..config::typography().font()
+                })
+                .wrapping(text::Wrapping::WordOrGlyph),
+            raw_caption(host_address(host, false)).wrapping(text::Wrapping::WordOrGlyph),
+        ]
+        .spacing(4),
+    ]
+    .spacing(10);
+    if !host.tags.is_empty() {
+        let mut tags = row![].spacing(4);
+        for tag in host.tags.iter().take(3) {
+            tags = tags.push(
+                container(
+                    raw_caption(tag.as_str())
+                        .size(crate::style::type_size(crate::style::Type::Small)),
+                )
+                .padding([2, 6])
+                .style(|theme| surface(theme, FIELD, 6)),
+            );
         }
-        style
-    });
+        card_body = card_body.push(tags.wrap());
+    }
+    card_body = card_body.push(
+        row![
+            status_light(host.status).dot(status_elapsed),
+            caption(host.status.label())
+                .size(crate::style::type_size(crate::style::Type::Small)),
+            Space::new().width(Fill),
+            button(
+                caption("连接")
+                    .size(crate::style::type_size(crate::style::Type::Small))
+                    .style(ACCENT.text_style()),
+            )
+            .padding([4, 12])
+            .style(|theme, status| {
+                let mut style = selected(theme, status);
+                style.border.radius = 8.0.into();
+                style
+            })
+            .on_press(Message(Event::Connect(id))),
+        ]
+        .spacing(6)
+        .align_y(iced::Center),
+    );
+    let content = container(card_body)
+        .padding(12)
+        .width(Fill)
+        .style(move |theme| {
+            let mut style = card(theme, PANEL, 12);
+            if active || checked {
+                style.border.color = ACCENT.resolve(theme);
+                style.border.width = 1.5;
+            }
+            style
+        });
     let select = selection_checkbox(checked, move |value| {
         Message(Event::SetHostSelected(id, value))
     });
@@ -1495,7 +1560,7 @@ fn host_card(host: &Host, active: bool, checked: bool, status_elapsed: f32) -> V
         content.into(),
         container(select)
             .align_right(Fill)
-            .padding(Padding::ZERO.top(22).right(13))
+            .padding(Padding::ZERO.top(18).right(12))
             .into(),
     )
 }
@@ -2052,4 +2117,26 @@ fn host_status_uses_the_shared_indicator_states() {
     assert_eq!(status_light(Status::Unknown), Light::Neutral);
     assert_eq!(status_light(Status::Online), Light::Online);
     assert_eq!(status_light(Status::Offline), Light::Offline);
+}
+
+#[cfg(test)]
+#[test]
+fn pane_widths_shrink_details_then_sidebar_against_workspace() {
+    let overhead_open = page_padding().x() + 2.0 * PAGE_GAP as f32;
+    // Wide: all panes keep preferred widths.
+    let (s, w, d) = pane_widths(overhead_open + 900.0, 1.0);
+    assert_eq!((s, w, d), (256.0, 356.0, 288.0));
+    // Workspace dips below details (288) while still above sidebar (256): only details shrinks.
+    let (s, w, d) = pane_widths(overhead_open + 800.0, 1.0);
+    assert_eq!((s, w, d), (256.0, 272.0, 272.0));
+    // Workspace dips below 256: sidebar, workspace, and details shrink equally down to 192.
+    let (s, w, d) = pane_widths(overhead_open + 720.0, 1.0);
+    assert_eq!((s, w, d), (240.0, 240.0, 240.0));
+    let (s, w, d) = pane_widths(overhead_open + 576.0, 1.0);
+    assert_eq!((s, w, d), (192.0, 192.0, 192.0));
+    // Below 576: details and workspace hold at 192 while sidebar gives up space down to 160.
+    let (s, w, d) = pane_widths(overhead_open + 560.0, 1.0);
+    assert_eq!((s, w, d), (176.0, 192.0, 192.0));
+    let (s, w, d) = pane_widths(overhead_open + 544.0, 1.0);
+    assert_eq!((s, w, d), (160.0, 192.0, 192.0));
 }

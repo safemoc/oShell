@@ -55,21 +55,6 @@ pub(crate) enum Drawer {
     Ai,
 }
 
-impl Drawer {
-    fn width(self, available: f32) -> f32 {
-        let preferred = match self {
-            Self::Monitor => monitor::PANEL_WIDTH,
-            Self::Ai => 620.0,
-            Self::Notes => 380.0,
-            Self::Commands => 420.0,
-            Self::Files => 520.0,
-        };
-        // Keep a usable terminal even with a narrow window; retain the fixed
-        // content width during animation and only reveal the viewport.
-        preferred.min((available - 280.0).max(200.0))
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SplitDirection {
     Right,
@@ -98,6 +83,103 @@ fn pane_order(state: &pane_grid::State<PaneState>) -> Vec<pane_grid::Pane> {
     walk_panes(state.layout(), &mut order);
     order.retain(|pane| state.get(*pane).is_some());
     order
+}
+
+fn collect_top_panes(node: &pane_grid::Node, panes: &mut Vec<pane_grid::Pane>) {
+    match node {
+        pane_grid::Node::Pane(pane) => panes.push(*pane),
+        pane_grid::Node::Split { axis, a, b, .. } => match axis {
+            pane_grid::Axis::Vertical => {
+                collect_top_panes(a, panes);
+                collect_top_panes(b, panes);
+            }
+            pane_grid::Axis::Horizontal => collect_top_panes(a, panes),
+        },
+    }
+}
+
+fn top_pane_order(state: &pane_grid::State<PaneState>) -> Vec<pane_grid::Pane> {
+    let mut panes = Vec::new();
+    collect_top_panes(state.layout(), &mut panes);
+    panes.retain(|pane| state.get(*pane).is_some());
+    panes
+}
+
+const PANE_GRID_MIN_SIZE: f32 = 50.0;
+const DRAWER_MAX_WIDTH: f32 = 384.0;
+const DRAWER_MIN_WIDTH: f32 = 192.0;
+const DRAWER_GAP: f32 = 8.0;
+const HEADER_SPACING: f32 = 8.0;
+// Seven 27px buttons separated by the toolbar's 8px gaps.
+const TOOLBAR_WIDTH: f32 = 7.0 * 27.0 + 6.0 * HEADER_SPACING;
+const MIN_TAB_VIEWPORT: f32 = 56.0;
+
+fn shortcut_drawer_width(state: &pane_grid::State<PaneState>, workspace_width: f32) -> f32 {
+    let available = (workspace_width - style::panel::page_padding().x() - DRAWER_GAP).max(0.0);
+    let fits = |drawer_width: f32| {
+        let grid_width = (available - drawer_width).max(0.0);
+        state
+            .layout()
+            .pane_regions(
+                style::panel::PAGE_GAP as f32,
+                PANE_GRID_MIN_SIZE,
+                Size::new(grid_width, 10_000.0),
+            )
+            .values()
+            .all(|pane| pane.width >= drawer_width)
+    };
+
+    if fits(DRAWER_MAX_WIDTH) {
+        return DRAWER_MAX_WIDTH;
+    }
+    if !fits(DRAWER_MIN_WIDTH) {
+        return DRAWER_MIN_WIDTH;
+    }
+
+    // Find the widest drawer that does not exceed any terminal card.
+    let (mut min, mut max) = (DRAWER_MIN_WIDTH, DRAWER_MAX_WIDTH);
+    for _ in 0..12 {
+        let width = (min + max) / 2.0;
+        if fits(width) {
+            min = width;
+        } else {
+            max = width;
+        }
+    }
+    min
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TopTabSlot {
+    pane: pane_grid::Pane,
+    x: f32,
+    width: f32,
+}
+
+fn top_tab_slots(
+    state: &pane_grid::State<PaneState>,
+    header_width: f32,
+    drawer_width: f32,
+) -> Option<Vec<TopTabSlot>> {
+    let tabs_width = (header_width - TOOLBAR_WIDTH - HEADER_SPACING).max(0.0);
+    let grid_width = (header_width - drawer_width).max(0.0);
+    let regions = state.layout().pane_regions(
+        style::panel::PAGE_GAP as f32,
+        PANE_GRID_MIN_SIZE,
+        Size::new(grid_width, 10_000.0),
+    );
+    top_pane_order(state)
+        .into_iter()
+        .map(|pane| {
+            let region = regions.get(&pane)?;
+            let width = ((region.x + region.width).min(tabs_width) - region.x).max(0.0);
+            (width >= MIN_TAB_VIEWPORT).then_some(TopTabSlot {
+                pane,
+                x: region.x,
+                width,
+            })
+        })
+        .collect()
 }
 
 fn split_pane_state(
@@ -140,6 +222,8 @@ pub(crate) enum TabMenuAction {
     Close,
     CloseOthers,
     CloseAll,
+    KeepInGroup,
+    CloseGroup,
 }
 
 struct PaneState {
@@ -998,7 +1082,9 @@ impl Terminals {
                     }
                     TabMenuAction::Close => self.close_terminal(id, true, active, hosts),
                     TabMenuAction::CloseOthers => self.close_other_tabs(id, hosts),
-                    TabMenuAction::CloseAll => self.close_all_tabs(id, hosts),
+                    TabMenuAction::CloseAll => self.close_all_tabs(hosts),
+                    TabMenuAction::KeepInGroup => self.keep_tab_in_group(id, hosts),
+                    TabMenuAction::CloseGroup => self.close_group_tabs(id, active, hosts),
                 };
                 if matches!(navigation, Navigation::Stay) {
                     return (
@@ -1405,25 +1491,61 @@ impl Terminals {
     }
 
     fn close_other_tabs(&mut self, id: u64, hosts: &mut Library) -> Navigation {
+        let scope = self
+            .sessions
+            .iter()
+            .map(|session| session.terminal.id)
+            .collect();
+        self.close_tabs_except(id, scope, hosts)
+    }
+
+    fn close_all_tabs(&mut self, hosts: &mut Library) -> Navigation {
+        let scope: Vec<_> = self
+            .sessions
+            .iter()
+            .map(|session| session.terminal.id)
+            .collect();
+        for target in scope {
+            let _ = self.close_terminal(target, true, Some(target), hosts);
+        }
+        Navigation::Hosts
+    }
+
+    fn keep_tab_in_group(&mut self, id: u64, hosts: &mut Library) -> Navigation {
+        if self.panes.len() <= 1 {
+            return Navigation::Stay;
+        }
         let Some(scope) = self.tab_scope(id) else {
             return Navigation::Stay;
         };
+        self.close_tabs_except(id, scope, hosts)
+    }
+
+    fn close_tabs_except(&mut self, id: u64, scope: Vec<u64>, hosts: &mut Library) -> Navigation {
+        if !scope.contains(&id) || !self.has_session(id) {
+            return Navigation::Stay;
+        }
         for target in scope.into_iter().filter(|target| *target != id) {
             let _ = self.close_terminal(target, true, Some(target), hosts);
         }
-        if self.has_session(id) {
-            self.last_selected = Some(id);
-            self.set_pane_active(id);
-            Navigation::Select(id)
-        } else {
-            Navigation::Stay
-        }
+        self.last_selected = Some(id);
+        self.set_pane_active(id);
+        Navigation::Select(id)
     }
 
-    fn close_all_tabs(&mut self, id: u64, hosts: &mut Library) -> Navigation {
+    fn close_group_tabs(
+        &mut self,
+        id: u64,
+        active: Option<u64>,
+        hosts: &mut Library,
+    ) -> Navigation {
+        if self.panes.len() <= 1 {
+            return Navigation::Stay;
+        }
         let Some(scope) = self.tab_scope(id) else {
             return Navigation::Stay;
         };
+        let active_outside_group = active.filter(|active| !scope.contains(active));
         let source = self.pane_of(id);
         let fallback = pane_order(&self.panes)
             .into_iter()
@@ -1436,7 +1558,9 @@ impl Terminals {
         for target in scope {
             let _ = self.close_terminal(target, true, Some(target), hosts);
         }
-        let next = fallback
+        let next = active_outside_group
+            .filter(|id| self.has_session(*id))
+            .or(fallback)
             .filter(|id| self.has_session(*id))
             .or_else(|| self.sessions.first().map(|session| session.terminal.id));
         if let Some(next) = next {
@@ -1978,8 +2102,8 @@ impl Terminals {
         self.drawer
     }
 
-    pub(crate) fn width_for(&self, drawer: Drawer) -> f32 {
-        drawer.width(self.workspace_width)
+    pub(crate) fn drawer_width(&self) -> f32 {
+        shortcut_drawer_width(&self.panes, self.workspace_width)
     }
 
     pub(crate) fn monitor_animating(&self) -> bool {
@@ -2138,14 +2262,20 @@ impl Terminals {
             bounds.retain(|pane, _| self.panes.get(*pane).is_some());
         }
         let single = self.panes.len() == 1;
+        let top_panes = top_pane_order(&self.panes);
         let panes: Element<'_, Message> =
             pane_grid::PaneGrid::new(&self.panes, |pane, content, _maximized| {
-                pane_grid::Content::new(
-                    self.pane_view(pane, content, id, commands, shortcuts, !single),
-                )
+                pane_grid::Content::new(self.pane_view(
+                    pane,
+                    content,
+                    id,
+                    commands,
+                    shortcuts,
+                    !top_panes.contains(&pane),
+                ))
             })
-            .spacing(6)
-            .on_click(Message::FocusPane)
+            .spacing(style::panel::PAGE_GAP)
+            .min_size(PANE_GRID_MIN_SIZE)
             .on_resize(4.0, Message::PaneResized)
             .into();
         let progress = self
@@ -2153,6 +2283,8 @@ impl Terminals {
             .interpolate(0.0_f32, 1.0, self.monitor_frame)
             .clamp(0.0, 1.0);
         let mut workspace = row![panes.map(map)].height(Fill);
+        let mut drawer_occupied = 0.0;
+        let drawer_width = self.drawer_width();
         let incoming = self
             .transition
             .interpolate(0.0_f32, 1.0, self.monitor_frame);
@@ -2181,73 +2313,62 @@ impl Terminals {
                     } else {
                         session.title.as_str()
                     };
-                    Some(self.monitor.view(target, label).map(map))
+                    Some(self.monitor.view(target, label, drawer_width).map(map))
                 }),
                 _ => shortcut,
             };
             if let Some(content) = content {
-                let width = drawer.width(self.workspace_width);
-                let content_width = if drawer == Drawer::Monitor {
-                    monitor::PANEL_WIDTH
-                } else {
-                    width
-                };
-                let drawer = scrollable(container(content).width(content_width).height(Fill))
+                drawer_occupied += (drawer_width + DRAWER_GAP) * reveal;
+                let drawer = scrollable(container(content).width(drawer_width).height(Fill))
                     .direction(scrollable::Direction::Horizontal(
                         scrollable::Scrollbar::hidden(),
                     ))
-                    .width(width * reveal)
+                    .width(drawer_width * reveal)
                     .height(Fill);
                 workspace = workspace
-                    .push(Space::new().width(8.0 * reveal))
+                    .push(Space::new().width(DRAWER_GAP * reveal))
                     .push(drawer);
             }
         }
-        let tabs: Element<'_, Message> = if single {
-            pane_order(&self.panes)
-                .first()
-                .and_then(|pane| {
-                    self.panes
-                        .get(*pane)
-                        .map(|content| self.pane_tabs(*pane, content))
-                })
-                .unwrap_or_else(|| Space::new().width(Fill).into())
-        } else {
-            Space::new().width(Fill).into()
-        };
-        let mut toolbar = row![
-            tabs,
-            self.split_controls(),
-            terminal_icon_button(
-                Icon::ArrowDownToLine,
-                "回到底部",
-                Message::Latest(id),
-                false
-            ),
-        ]
-        .align_y(iced::Center)
-        .spacing(8);
-        for (drawer, symbol, label) in [
-            (Drawer::Monitor, Icon::Activity, "系统监控"),
-            (Drawer::Notes, Icon::Notebook, "笔记"),
-            (Drawer::Commands, Icon::Code, "命令库"),
-            (Drawer::Files, Icon::Folder, "文件"),
-            (Drawer::Ai, Icon::Sparkles, "AI 助手"),
-        ] {
-            toolbar = toolbar.push(terminal_icon_button(
-                symbol,
-                label,
-                Message::ToggleDrawer(drawer),
-                self.open_drawer() == Some(drawer),
-            ));
-        }
-        let toolbar: Element<'_, Message> = toolbar.into();
+        let toolbar = iced::widget::responsive(move |size| {
+            let tabs: Element<'_, Message> = if let Some(slots) =
+                top_tab_slots(&self.panes, size.width, drawer_occupied)
+            {
+                let mut tabs = row![].width(Fill);
+                let mut cursor = 0.0;
+                for slot in slots {
+                    if slot.x > cursor {
+                        tabs = tabs.push(Space::new().width(slot.x - cursor));
+                    }
+                    if let Some(content) = self.panes.get(slot.pane) {
+                        tabs = tabs
+                            .push(container(self.pane_tabs(slot.pane, content)).width(slot.width));
+                    }
+                    cursor = slot.x + slot.width;
+                }
+                tabs.into()
+            } else {
+                // If many very narrow panes leave no room for an aligned
+                // strip, keep every tab reachable in one scrollable row.
+                let tabs = top_panes.iter().fold(row![].spacing(12), |tabs, pane| {
+                    match self.panes.get(*pane) {
+                        Some(content) => tabs.push(self.pane_tab_strip(*pane, content)),
+                        None => tabs,
+                    }
+                });
+                scroll_tabs(tabs.into())
+            };
+            terminal_header(tabs, self.toolbar_controls(id))
+        })
+        .height(iced::Shrink);
         Some(
             sensor(
-                column![
-                    container(toolbar.map(map)).padding([2, 12]),
+                container(column![
+                    container(Element::from(toolbar).map(map))
+                        .padding(iced::Padding::ZERO.bottom(4)),
                     self.process_layer(workspace.into(), id, map)
-                ]
+                ])
+                .padding(style::panel::page_padding())
                 .width(Fill)
                 .height(Fill),
             )
@@ -2331,8 +2452,16 @@ impl Terminals {
             body = body.push(self.pane_tabs(pane, content));
         }
         let body: Element<'a, Message> = body
-            .push(self.render_pane(session, content.active == focused_id, commands, shortcuts))
-            .spacing(6)
+            .push(
+                mouse_area(self.render_pane(
+                    session,
+                    content.active == focused_id,
+                    commands,
+                    shortcuts,
+                ))
+                .on_press(Message::FocusPane(pane)),
+            )
+            .spacing(4)
             .height(Fill)
             .width(Fill)
             .into();
@@ -2340,6 +2469,10 @@ impl Terminals {
     }
 
     fn pane_tabs(&self, pane: pane_grid::Pane, content: &PaneState) -> Element<'_, Message> {
+        scroll_tabs(self.pane_tab_strip(pane, content))
+    }
+
+    fn pane_tab_strip(&self, pane: pane_grid::Pane, content: &PaneState) -> Element<'_, Message> {
         let active = content.active;
         let renaming = self.renaming.as_ref();
         let items = content.tabs.iter().fold(row![].spacing(6), |tabs, id| {
@@ -2350,7 +2483,7 @@ impl Terminals {
             else {
                 return tabs;
             };
-            let tab_style = if *id == active { selected } else { quiet };
+            let is_active = *id == active;
             let mut label = session.title.chars().take(24).collect::<String>();
             if session.title.chars().count() > 24 {
                 label.push('…');
@@ -2367,23 +2500,35 @@ impl Terminals {
                     .width(180);
                 click_outside::marker(input, self.rename_click_flag())
             } else {
-                button(ui_text(label))
-                    .style(tab_style)
-                    .on_press(Message::Select(*id))
-                    .into()
+                button(if is_active {
+                    style::raw_heading(label)
+                } else {
+                    style::raw_caption(label)
+                })
+                .style(quiet)
+                .padding([4, 8])
+                .on_press(Message::Select(*id))
+                .into()
             };
+            let close = button(icon(Icon::Close, MUTED, 12))
+                .style(quiet)
+                .padding(4)
+                .on_press(Message::Close(*id));
             tabs.push(
-                row![
-                    title,
-                    button(ui_text("×"))
-                        .style(button::text)
-                        .padding([4, 6])
-                        .on_press(Message::Close(*id)),
-                ]
-                .align_y(iced::Center),
+                container(row![title, close].spacing(2).align_y(iced::Center))
+                    .padding([2, 4])
+                    .style(move |theme| {
+                        if is_active {
+                            let mut look = style::card(theme, style::ACCENT_SURFACE, 8);
+                            look.border.color = style::ACCENT.resolve(theme).scale_alpha(0.45);
+                            look
+                        } else {
+                            style::card(theme, style::PANEL, 8)
+                        }
+                    }),
             )
         });
-        scrollable(tab_strip::view(
+        tab_strip::view(
             items.push(terminal_icon_button(
                 Icon::Plus,
                 "新建终端",
@@ -2394,12 +2539,37 @@ impl Terminals {
             pane,
             Arc::clone(&self.pane_bounds),
             renaming.map(|rename| rename.id),
-        ))
-        .direction(scrollable::Direction::Horizontal(
-            scrollable::Scrollbar::new().width(3).scroller_width(3),
-        ))
-        .width(Fill)
-        .into()
+            self.panes.len() > 1,
+        )
+    }
+
+    fn toolbar_controls(&self, id: u64) -> Element<'_, Message> {
+        let mut toolbar = row![
+            self.split_controls(),
+            terminal_icon_button(
+                Icon::ArrowDownToLine,
+                "回到底部",
+                Message::Latest(id),
+                false
+            ),
+        ]
+        .align_y(iced::Center)
+        .spacing(8);
+        for (drawer, symbol, label) in [
+            (Drawer::Monitor, Icon::Activity, "系统监控"),
+            (Drawer::Notes, Icon::Notebook, "笔记"),
+            (Drawer::Commands, Icon::Code, "命令库"),
+            (Drawer::Files, Icon::Folder, "文件"),
+            (Drawer::Ai, Icon::Sparkles, "AI 助手"),
+        ] {
+            toolbar = toolbar.push(terminal_icon_button(
+                symbol,
+                label,
+                Message::ToggleDrawer(drawer),
+                self.open_drawer() == Some(drawer),
+            ));
+        }
+        toolbar.into()
     }
 
     fn split_controls(&self) -> Element<'static, Message> {
@@ -2576,6 +2746,27 @@ impl Terminals {
     }
 }
 
+fn scroll_tabs<'a>(tabs: Element<'a, Message>) -> Element<'a, Message> {
+    tab_strip::horizontal_wheel(
+        scrollable(tabs)
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(3).scroller_width(3),
+            ))
+            .width(Fill),
+    )
+}
+
+fn terminal_header<'a>(
+    tabs: Element<'a, Message>,
+    actions: Element<'a, Message>,
+) -> Element<'a, Message> {
+    row![tabs, actions]
+        .spacing(HEADER_SPACING)
+        .align_y(iced::Center)
+        .width(Fill)
+        .into()
+}
+
 fn terminal_icon_button(
     symbol: Icon,
     label: &'static str,
@@ -2674,6 +2865,44 @@ fn completion_popup_and_terminal_input_share_exact_ai_lock() {
 
 #[cfg(test)]
 #[test]
+fn shortcut_drawer_shrinks_with_the_terminal_card_and_restores_its_width() {
+    let (state, _) = pane_grid::State::new(PaneState::new(1));
+
+    assert_eq!(shortcut_drawer_width(&state, 1000.0), 384.0);
+    assert_eq!(shortcut_drawer_width(&state, 784.0), 384.0);
+    assert!((shortcut_drawer_width(&state, 616.0) - 300.0).abs() < 0.1);
+    assert_eq!(shortcut_drawer_width(&state, 400.0), 192.0);
+    assert_eq!(shortcut_drawer_width(&state, 320.0), 192.0);
+    assert_eq!(shortcut_drawer_width(&state, 1000.0), 384.0);
+}
+
+#[cfg(test)]
+#[test]
+fn shortcut_drawer_respects_individual_split_terminal_cards() {
+    let (mut state, left) = pane_grid::State::new(PaneState::new(1));
+    let (_, split) = state
+        .split(pane_grid::Axis::Vertical, left, PaneState::new(2))
+        .expect("split right");
+
+    assert_eq!(shortcut_drawer_width(&state, 1500.0), 384.0);
+    let drawer = shortcut_drawer_width(&state, 1000.0);
+    assert!((drawer - 325.3).abs() < 1.0);
+
+    state.resize(split, 0.3);
+    let drawer = shortcut_drawer_width(&state, 1000.0);
+    let grid_width = 1000.0 - style::panel::page_padding().x() - DRAWER_GAP - drawer;
+    let regions = state.layout().pane_regions(
+        style::panel::PAGE_GAP as f32,
+        PANE_GRID_MIN_SIZE,
+        Size::new(grid_width, 10_000.0),
+    );
+    assert!(drawer >= DRAWER_MIN_WIDTH && drawer < DRAWER_MAX_WIDTH);
+    assert!(regions.values().all(|pane| pane.width >= drawer));
+    assert_eq!(shortcut_drawer_width(&state, 500.0), 192.0);
+}
+
+#[cfg(test)]
+#[test]
 fn shortcut_drawers_are_exclusive_and_stop_monitor_when_switched() {
     let mut terminals = Terminals::new();
     let _ = terminals.toggle_drawer(Drawer::Monitor, Some(1));
@@ -2713,6 +2942,7 @@ fn splitting_right_then_down_nests_both_axes_in_one_grid() {
     let down = split_pane_state(&mut state, right, SplitDirection::Down, PaneState::new(3))
         .expect("split down");
     assert_eq!(pane_order(&state), [root, right, down]);
+    assert_eq!(top_pane_order(&state), [root, right]);
     assert_eq!(state.len(), 3);
     match state.layout() {
         pane_grid::Node::Split { axis, a, b, .. } => {
@@ -2732,6 +2962,53 @@ fn splitting_right_then_down_nests_both_axes_in_one_grid() {
     let merged = flush_panes(&state, Some(3));
     assert_eq!(merged.tabs, [1, 2, 3]);
     assert_eq!(merged.active, 3);
+}
+
+#[cfg(test)]
+#[test]
+fn top_tab_strip_uses_only_panes_on_the_upper_edge() {
+    let (mut state, root) = pane_grid::State::new(PaneState::new(1));
+    let down = split_pane_state(&mut state, root, SplitDirection::Down, PaneState::new(2))
+        .expect("split down");
+    let _ = split_pane_state(&mut state, down, SplitDirection::Right, PaneState::new(3))
+        .expect("split lower pane right");
+    assert_eq!(top_pane_order(&state), [root]);
+}
+
+#[cfg(test)]
+#[test]
+fn top_tab_slots_follow_split_geometry_and_reserve_the_toolbar() {
+    let (mut state, left) = pane_grid::State::new(PaneState::new(1));
+    let (right, split) = state
+        .split(pane_grid::Axis::Vertical, left, PaneState::new(2))
+        .expect("split right");
+    for (ratio, drawer_width) in [(0.5, 0.0), (0.35, 0.0), (0.5, 320.0)] {
+        state.resize(split, ratio);
+        let header_width = 1350.0;
+        let slots = top_tab_slots(&state, header_width, drawer_width).expect("aligned tabs");
+        let regions = state.layout().pane_regions(
+            style::panel::PAGE_GAP as f32,
+            PANE_GRID_MIN_SIZE,
+            Size::new(header_width - drawer_width, 10_000.0),
+        );
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[0].pane, left);
+        assert_eq!(slots[0].x, regions[&left].x);
+        assert_eq!(slots[1].pane, right);
+        assert_eq!(slots[1].x, regions[&right].x);
+        assert!(slots[1].x + slots[1].width <= header_width - TOOLBAR_WIDTH - HEADER_SPACING);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn very_narrow_split_headers_use_the_scrollable_fallback() {
+    let (mut state, left) = pane_grid::State::new(PaneState::new(1));
+    let right = split_pane_state(&mut state, left, SplitDirection::Right, PaneState::new(2))
+        .expect("split right");
+    let _ = split_pane_state(&mut state, right, SplitDirection::Right, PaneState::new(3))
+        .expect("split right again");
+    assert!(top_tab_slots(&state, 600.0, 0.0).is_none());
 }
 
 #[cfg(test)]
@@ -2847,4 +3124,142 @@ fn split_workspace_keeps_real_sessions_and_monitors_first_tab() {
     assert!(matches!(nav, Navigation::Select(id) if id == third));
     assert_eq!(terminals.count(), sessions);
     assert_eq!(terminals.visible_ids(third), [third]);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+#[ignore = "requires isolated HOME and real local PTYs"]
+fn tab_menu_closing_actions_distinguish_global_and_group_scope() {
+    assert!(
+        std::env::var("HOME")
+            .unwrap_or_default()
+            .starts_with("/tmp/oshell-split-pty.")
+    );
+    fn selected(nav: Navigation) -> u64 {
+        match nav {
+            Navigation::Select(id) => id,
+            _ => panic!("expected a selected session"),
+        }
+    }
+    fn action(
+        terminals: &mut Terminals,
+        hosts: &mut Library,
+        commands: &Commands,
+        id: u64,
+        active: u64,
+        action: TabMenuAction,
+    ) -> Navigation {
+        terminals
+            .update(
+                Message::TabMenuAction { id, action },
+                Some(active),
+                false,
+                hosts,
+                commands,
+            )
+            .0
+    }
+    let mut terminals = Terminals::new();
+    let mut hosts = Library::new();
+    let commands = Commands::new();
+
+    let left_a = selected(terminals.open_local(false));
+    let left = terminals.pane_of(left_a).unwrap();
+    let left_b = selected(terminals.open_local_in(false, Some(left)));
+    let right_a = selected(terminals.split_pane(left_b, SplitDirection::Right, false, &mut hosts));
+    let right = terminals.pane_of(right_a).unwrap();
+    let right_b = selected(terminals.open_local_in(false, Some(right)));
+    let token = terminals
+        .visible_commands
+        .begin(right_a, Instant::now())
+        .unwrap();
+
+    // Keep a background tab in its group without closing another pane or AI-owned PTY.
+    assert_eq!(
+        selected(action(
+            &mut terminals,
+            &mut hosts,
+            &commands,
+            left_a,
+            right_b,
+            TabMenuAction::KeepInGroup
+        )),
+        left_a
+    );
+    assert!(!terminals.has_session(left_b));
+    assert_eq!(terminals.tab_scope(left_a).unwrap(), [left_a]);
+    assert_eq!(terminals.tab_scope(right_b).unwrap(), [right_a, right_b]);
+    assert_eq!(terminals.panes.len(), 2);
+    assert!(terminals.visible_commands.lock_for(right_a).is_some());
+
+    // Closing the right group collapses its pane, preserves the active left tab,
+    // and reports the closed AI session instead of leaving an orphaned lock.
+    assert_eq!(
+        selected(action(
+            &mut terminals,
+            &mut hosts,
+            &commands,
+            right_b,
+            left_a,
+            TabMenuAction::CloseGroup
+        )),
+        left_a
+    );
+    assert_eq!(terminals.count(), 1);
+    assert_eq!(terminals.panes.len(), 1);
+    assert!(terminals.visible_commands.poll(token).unwrap().is_err());
+    assert!(!terminals.visible_commands.active());
+
+    // The split-only commands cannot close the final single group via a stale menu.
+    assert!(matches!(
+        action(
+            &mut terminals,
+            &mut hosts,
+            &commands,
+            left_a,
+            left_a,
+            TabMenuAction::CloseGroup
+        ),
+        Navigation::Stay
+    ));
+    assert!(terminals.has_session(left_a));
+
+    let right_a = selected(terminals.split_pane(left_a, SplitDirection::Right, false, &mut hosts));
+    let right = terminals.pane_of(right_a).unwrap();
+    let right_b = selected(terminals.open_local_in(false, Some(right)));
+    let down = selected(terminals.split_pane(right_b, SplitDirection::Down, false, &mut hosts));
+    // Close other tabs globally, not only in the selected tab's pane.
+    assert_eq!(
+        selected(action(
+            &mut terminals,
+            &mut hosts,
+            &commands,
+            right_a,
+            down,
+            TabMenuAction::CloseOthers
+        )),
+        right_a
+    );
+    assert_eq!(terminals.count(), 1);
+    assert_eq!(terminals.panes.len(), 1);
+    assert_eq!(terminals.tab_scope(right_a).unwrap(), [right_a]);
+    assert_eq!(terminals.last_selected, Some(right_a));
+
+    // Close all continues to be a global action across split groups.
+    let new_pane =
+        selected(terminals.split_pane(right_a, SplitDirection::Right, false, &mut hosts));
+    assert!(matches!(
+        action(
+            &mut terminals,
+            &mut hosts,
+            &commands,
+            right_a,
+            new_pane,
+            TabMenuAction::CloseAll
+        ),
+        Navigation::Hosts
+    ));
+    assert_eq!(terminals.count(), 0);
+    assert_eq!(terminals.panes.len(), 1);
+    assert!(terminals.panes.iter().all(|(_, pane)| pane.tabs.is_empty()));
 }

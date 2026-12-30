@@ -1,13 +1,36 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 760" width="1120" height="760" preserveAspectRatio="none">
     <defs>
-        <radialGradient id="glow" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
-                        gradientTransform="translate(34 21) scale(1050 770)">
-            <stop stop-color="#A775FF" stop-opacity=".51"/>
-            <stop offset=".12" stop-color="#9864F4" stop-opacity=".35"/>
-            <stop offset=".35" stop-color="#8958DB" stop-opacity=".20"/>
-            <stop offset=".64" stop-color="#7E4FCC" stop-opacity=".08"/>
-            <stop offset="1" stop-color="#7E4FCC" stop-opacity="0"/>
+        <radialGradient id="glow-violet" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
+                        gradientTransform="translate(60 40) scale(1320 960)">
+            <stop offset="0" stop-color="#A872FF" stop-opacity=".42"/>
+            <stop offset=".32" stop-color="#8C58EA" stop-opacity=".26"/>
+            <stop offset=".68" stop-color="#7044C8" stop-opacity=".10"/>
+            <stop offset="1" stop-color="#7044C8" stop-opacity="0"/>
+        </radialGradient>
+        <radialGradient id="glow-sky" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
+                        gradientTransform="translate(1040 80) scale(1160 860)">
+            <stop offset="0" stop-color="#45A4FF" stop-opacity=".34"/>
+            <stop offset=".38" stop-color="#3E86E8" stop-opacity=".20"/>
+            <stop offset=".72" stop-color="#3D6BC0" stop-opacity=".07"/>
+            <stop offset="1" stop-color="#3D6BC0" stop-opacity="0"/>
+        </radialGradient>
+        <radialGradient id="glow-rose" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
+                        gradientTransform="translate(160 720) scale(1080 820)">
+            <stop offset="0" stop-color="#E868B8" stop-opacity=".30"/>
+            <stop offset=".4" stop-color="#C256A8" stop-opacity=".17"/>
+            <stop offset=".75" stop-color="#964894" stop-opacity=".06"/>
+            <stop offset="1" stop-color="#964894" stop-opacity="0"/>
+        </radialGradient>
+        <radialGradient id="glow-teal" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
+                        gradientTransform="translate(1060 720) scale(1140 840)">
+            <stop offset="0" stop-color="#32C4D4" stop-opacity=".26"/>
+            <stop offset=".42" stop-color="#389EC0" stop-opacity=".14"/>
+            <stop offset=".75" stop-color="#3D7AA6" stop-opacity=".05"/>
+            <stop offset="1" stop-color="#3D7AA6" stop-opacity="0"/>
         </radialGradient>
     </defs>
-    <rect width="1120" height="760" fill="url(#glow)"/>
+    <rect width="1120" height="760" fill="url(#glow-violet)"/>
+    <rect width="1120" height="760" fill="url(#glow-sky)"/>
+    <rect width="1120" height="760" fill="url(#glow-rose)"/>
+    <rect width="1120" height="760" fill="url(#glow-teal)"/>
 </svg>

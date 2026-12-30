@@ -24,7 +24,6 @@ use crate::{
     system::terminal::metrics::{Cpu, Sample, Target, collect},
 };
 
-pub(super) const PANEL_WIDTH: f32 = 344.0;
 pub(super) const SAMPLE_INTERVAL: Duration = Duration::from_secs(3);
 const NETWORK_HISTORY_POINTS: usize = (5 * 60 / SAMPLE_INTERVAL.as_secs()) as usize;
 const CHART_FRAME_INTERVAL: Duration = Duration::from_millis(16);
@@ -331,7 +330,8 @@ impl Monitor {
         Ok(out)
     }
 
-    pub(super) fn view(&self, id: u64, label: &str) -> Element<'static, Message> {
+    pub(super) fn view(&self, id: u64, label: &str, width: f32) -> Element<'static, Message> {
+        let compact = width < 220.0;
         let current = self.active == Some(id);
         let data = if current {
             self.snapshot.as_ref().map(|(s, _)| s)
@@ -354,6 +354,39 @@ impl Monitor {
         ]
         .align_y(iced::Center)
         .spacing(4);
+        let uptime = data
+            .and_then(|s| s.uptime)
+            .map_or_else(|| "—".into(), format_uptime);
+        let cores = data
+            .and_then(|s| s.cores)
+            .map_or_else(|| "—".into(), |n| format!("{n} 核"));
+        let processes = data.map_or_else(
+            || "—".into(),
+            |s| {
+                if s.processes_limited {
+                    "5000+".into()
+                } else {
+                    s.process_count
+                        .map_or_else(|| "—".into(), |n| n.to_string())
+                }
+            },
+        );
+        let stats: Element<'static, Message> = if compact {
+            column![
+                row![stat_tile("运行时间", uptime), stat_tile("逻辑核心", cores)].spacing(4),
+                stat_tile("进程数", processes),
+            ]
+            .spacing(4)
+            .into()
+        } else {
+            row![
+                stat_tile("运行时间", uptime),
+                stat_tile("逻辑核心", cores),
+                stat_tile("进程数", processes),
+            ]
+            .spacing(4)
+            .into()
+        };
         let hero = card(
             column![
                 row![
@@ -372,31 +405,7 @@ impl Monitor {
                 ]
                 .align_y(iced::Center)
                 .spacing(10),
-                row![
-                    stat_tile(
-                        "运行时间",
-                        data.and_then(|s| s.uptime)
-                            .map_or_else(|| "—".into(), format_uptime)
-                    ),
-                    stat_tile(
-                        "逻辑核心",
-                        data.and_then(|s| s.cores)
-                            .map_or_else(|| "—".into(), |n| format!("{n} 核"))
-                    ),
-                    stat_tile(
-                        "进程数",
-                        data.map_or_else(
-                            || "—".into(),
-                            |s| if s.processes_limited {
-                                "5000+".into()
-                            } else {
-                                s.process_count
-                                    .map_or_else(|| "—".into(), |n| n.to_string())
-                            }
-                        )
-                    ),
-                ]
-                .spacing(4),
+                stats,
             ]
             .spacing(10),
         );
@@ -436,7 +445,7 @@ impl Monitor {
                 let cpu_parts = self.cpu_parts.filter(|_| current);
                 let load = data.and_then(|s| s.load);
                 let ranges = row(CpuRange::ALL.into_iter().enumerate().map(|(i, range)| {
-                    load_button(range, self.cpu_range, load.map(|values| values[i]))
+                    load_button(range, self.cpu_range, load.map(|values| values[i]), compact)
                 }))
                 .spacing(6);
                 content = content
@@ -449,12 +458,12 @@ impl Monitor {
                             ),
                             chart(cpu_history, Vec::new(), 100.0, 82, ACCENT),
                             breakdown_bar(cpu_parts),
-                            breakdown_legend(cpu_parts),
+                            breakdown_legend(cpu_parts, compact),
                             ranges,
                         ]
                         .spacing(8),
                     ))
-                    .push(memory_card(data))
+                    .push(memory_card(data, compact))
                     .push(
                         row![
                             rate_card("网络下行", download, rx, ACCENT),
@@ -533,7 +542,7 @@ impl Monitor {
             container(body).padding(10).into(),
             LARGE_PANEL,
         ))
-        .width(PANEL_WIDTH)
+        .width(width)
         .height(Fill)
         .into()
     }
@@ -881,10 +890,24 @@ fn stat_tile(label: &'static str, value: String) -> Element<'static, Message> {
     .into()
 }
 
-fn load_button(range: CpuRange, active: CpuRange, value: Option<f32>) -> Element<'static, Message> {
+fn load_button(
+    range: CpuRange,
+    active: CpuRange,
+    value: Option<f32>,
+    compact: bool,
+) -> Element<'static, Message> {
+    let label = if compact {
+        match range {
+            CpuRange::One => "1分",
+            CpuRange::Five => "5分",
+            CpuRange::Fifteen => "15分",
+        }
+    } else {
+        range.label()
+    };
     button(
         column![
-            caption(range.label()).size(11),
+            caption(label).size(11),
             ui_text(value.map_or_else(|| "—".into(), |v| format!("{v:.2}"))).size(12),
         ]
         .spacing(2),
@@ -1013,14 +1036,17 @@ impl<const N: usize> canvas::Program<Message> for StackedBar<N> {
     }
 }
 
-fn breakdown_legend(parts: Option<[f32; 3]>) -> Element<'static, Message> {
-    row![
-        legend_item("用户", parts.map(|values| values[0]), ACCENT),
-        legend_item("系统", parts.map(|values| values[1]), GOLD),
-        legend_item("I/O 等待", parts.map(|values| values[2]), RED),
-    ]
-    .spacing(10)
-    .into()
+fn breakdown_legend(parts: Option<[f32; 3]>, compact: bool) -> Element<'static, Message> {
+    let user = legend_item("用户", parts.map(|values| values[0]), ACCENT);
+    let system = legend_item("系统", parts.map(|values| values[1]), GOLD);
+    let io = legend_item("I/O 等待", parts.map(|values| values[2]), RED);
+    if compact {
+        column![row![user, system].spacing(10), io]
+            .spacing(4)
+            .into()
+    } else {
+        row![user, system, io].spacing(10).into()
+    }
 }
 
 fn legend_item(
@@ -1040,7 +1066,7 @@ fn legend_item(
     .into()
 }
 
-fn memory_card(data: Option<&Sample>) -> Element<'static, Message> {
+fn memory_card(data: Option<&Sample>, compact: bool) -> Element<'static, Message> {
     let memory_parts = data.and_then(memory_breakdown);
     let memory = memory_parts
         .map(|(total, parts)| (parts[0], total))
@@ -1068,11 +1094,21 @@ fn memory_card(data: Option<&Sample>) -> Element<'static, Message> {
     ]
     .spacing(7);
     if let Some((_, parts)) = memory_parts {
-        let tiles = MEMORY_PARTS
-            .into_iter()
-            .zip(parts)
-            .map(|((label, color), bytes)| detail_tile(label, size(bytes as f64), color));
-        block = block.push(row(tiles).spacing(5));
+        let tile = |i: usize| {
+            let (label, color) = MEMORY_PARTS[i];
+            detail_tile(label, size(parts[i] as f64), color)
+        };
+        if compact {
+            block = block.push(
+                column![
+                    row![tile(0), tile(1)].spacing(5),
+                    row![tile(2), tile(3)].spacing(5),
+                ]
+                .spacing(5),
+            );
+        } else {
+            block = block.push(row((0..MEMORY_PARTS.len()).map(tile)).spacing(5));
+        }
     }
     if let Some((used, total)) = data.and_then(|s| s.swap) {
         block = block.push(caption("交换空间").size(11));

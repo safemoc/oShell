@@ -1,19 +1,30 @@
-use iced::{
-    Color, Element, Fill, Point, Rectangle, Renderer, Size, Theme, mouse,
-    widget::{Row, canvas, stack},
+use std::{
+    marker::PhantomData,
+    sync::atomic::{AtomicU32, Ordering},
 };
 
-use super::{HOSTS_PANEL, UiColor};
+use iced::{
+    Color, Element, Fill, Length, Point, Rectangle, Renderer, Size, Theme,
+    advanced::{
+        Layout, Widget,
+        graphics::{self, geometry::Renderer as _},
+        layout,
+        renderer::{self, Renderer as _},
+        widget::{Tree, tree},
+    },
+    mouse, wgpu,
+    widget::{Row, canvas, shader, stack},
+};
 
-pub(crate) const PAGE_INSET: u32 = 10;
+use super::{HOSTS_PANEL, UiColor, is_light};
+
+pub(crate) const PAGE_INSET: u32 = 4;
 pub(crate) const PAGE_TOP_INSET: u32 = 4;
 pub(crate) const PAGE_GAP: u32 = 8;
 const PANEL_RADIUS: f32 = 12.0;
 
 pub(crate) fn page_padding() -> iced::Padding {
     iced::padding::all(PAGE_INSET)
-        .vertical(PAGE_TOP_INSET)
-        .left(2)
 }
 
 pub(crate) fn workspace<'a, Message: 'a>(panes: Row<'a, Message>) -> Element<'a, Message> {
@@ -35,68 +46,448 @@ pub(crate) fn continuous<'a, Message: 'a>(
     content: Element<'a, Message>,
     color: UiColor,
 ) -> Element<'a, Message> {
-    stack![canvas(PanelPaint(color)).width(Fill).height(Fill), content]
-        .width(Fill)
-        .height(Fill)
-        .into()
+    stack![
+        Element::new(PanelBackdrop::new(color, PANEL_RADIUS, true)),
+        content
+    ]
+    .width(Fill)
+    .height(Fill)
+    .into()
 }
 
-// Size the backing canvas from the actual content, including shrink-wrapped cards.
+// Size the backing surface from the actual content, including shrink-wrapped cards.
 pub(crate) fn card<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     color: UiColor,
     radius: f32,
 ) -> Element<'a, Message> {
     stack![content.into()]
-        .push_under(canvas(CardPaint { color, radius }).width(Fill).height(Fill))
+        .push_under(Element::new(PanelBackdrop::new(color, radius, false)))
         .into()
 }
 
-struct CardPaint {
+struct PanelBackdrop<Message> {
     color: UiColor,
     radius: f32,
+    continuous: bool,
+    _message: PhantomData<Message>,
 }
 
-impl<Message> canvas::Program<Message> for CardPaint {
-    type State = ();
-
-    fn draw(
-        &self,
-        _: &(),
-        renderer: &Renderer,
-        theme: &Theme,
-        bounds: Rectangle,
-        _: mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        frame.fill(
-            &panel_path(bounds.size(), self.radius),
-            content_fill(self.color, theme, false),
-        );
-        vec![frame.into_geometry()]
+impl<Message> PanelBackdrop<Message> {
+    fn new(color: UiColor, radius: f32, continuous: bool) -> Self {
+        Self {
+            color,
+            radius,
+            continuous,
+            _message: PhantomData,
+        }
     }
 }
 
-struct PanelPaint(UiColor);
+impl<Message> Widget<Message, Theme, Renderer> for PanelBackdrop<Message> {
+    fn tag(&self) -> tree::Tag {
+        struct Tag;
+        tree::Tag::of::<Tag>()
+    }
 
-impl<Message> canvas::Program<Message> for PanelPaint {
-    type State = ();
+    fn state(&self) -> tree::State {
+        tree::State::new(())
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Fill, Fill)
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut Tree,
+        _renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::atomic(limits, Fill, Fill)
+    }
 
     fn draw(
         &self,
-        _: &Self::State,
-        renderer: &Renderer,
+        tree: &Tree,
+        renderer: &mut Renderer,
         theme: &Theme,
-        bounds: Rectangle,
-        _: mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        frame.fill(
-            &panel_path(bounds.size(), PANEL_RADIUS),
-            content_fill(self.0, theme, true),
-        );
-        vec![frame.into_geometry()]
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        if bounds.width <= 0.0 || bounds.height <= 0.0 {
+            return;
+        }
+        let fill = content_fill(self.color, theme, self.continuous);
+        let rim_alpha = if self.continuous {
+            theme.palette().background.a
+        } else if self.radius >= PANEL_RADIUS {
+            1.0
+        } else {
+            0.0
+        };
+        let rim = if bounds.width > 2.0 && bounds.height > 2.0 {
+            panel_rim_color(theme, rim_alpha)
+        } else {
+            Color::TRANSPARENT
+        };
+        let rim_width = if rim.a > 0.0 { 1.0 } else { 0.0 };
+
+        match renderer {
+            Renderer::Primary(_) => {
+                // Render the quartic superellipse via an analytical SDF shader so wgpu
+                // blends directly onto the main target without MSAA offscreen fringe.
+                let widget = shader(SuperellipseProgram {
+                    fill,
+                    rim,
+                    radius: self.radius,
+                    rim_width,
+                })
+                .width(Fill)
+                .height(Fill);
+                <shader::Shader<Message, SuperellipseProgram> as Widget<
+                    Message,
+                    Theme,
+                    Renderer,
+                >>::draw(&widget, tree, renderer, theme, style, layout, cursor, viewport);
+            }
+            Renderer::Secondary(_) => {
+                let mut frame = canvas::Frame::new(renderer, bounds.size());
+                frame.fill(&panel_path(bounds.size(), self.radius), fill);
+                if rim_width > 0.0 {
+                    stroke_panel_rim(&mut frame, bounds.size(), self.radius, rim);
+                }
+                renderer.with_translation(iced::Vector::new(bounds.x, bounds.y), |renderer| {
+                    renderer.draw_geometry(frame.into_geometry());
+                });
+            }
+        }
     }
+}
+
+struct SuperellipseProgram {
+    fill: Color,
+    rim: Color,
+    radius: f32,
+    rim_width: f32,
+}
+
+impl<Message> shader::Program<Message> for SuperellipseProgram {
+    type State = ();
+    type Primitive = SuperellipsePrimitive;
+
+    fn draw(&self, _state: &(), _cursor: mouse::Cursor, _bounds: Rectangle) -> Self::Primitive {
+        SuperellipsePrimitive {
+            fill: graphics::color::pack(self.fill).components(),
+            rim: graphics::color::pack(self.rim).components(),
+            radius: self.radius,
+            rim_width: self.rim_width,
+            slot: AtomicU32::new(0),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SuperellipsePrimitive {
+    fill: [f32; 4],
+    rim: [f32; 4],
+    radius: f32,
+    rim_width: f32,
+    slot: AtomicU32,
+}
+
+#[derive(Clone, Copy)]
+struct SuperellipseInstance {
+    rect: [f32; 4],
+    fill: [f32; 4],
+    rim: [f32; 4],
+    params: [f32; 4], // [radius_phys, rim_width_phys, 0.0, 0.0]
+}
+
+impl SuperellipseInstance {
+    const STRIDE: u64 = 64;
+
+    fn to_bytes(self) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        let words = [
+            self.rect[0],
+            self.rect[1],
+            self.rect[2],
+            self.rect[3],
+            self.fill[0],
+            self.fill[1],
+            self.fill[2],
+            self.fill[3],
+            self.rim[0],
+            self.rim[1],
+            self.rim[2],
+            self.rim[3],
+            self.params[0],
+            self.params[1],
+            self.params[2],
+            self.params[3],
+        ];
+        for (i, word) in words.into_iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_ne_bytes());
+        }
+        out
+    }
+}
+
+struct SuperellipsePipeline {
+    pipeline: wgpu::RenderPipeline,
+    instances: Vec<SuperellipseInstance>,
+    buffer: wgpu::Buffer,
+    capacity: usize,
+}
+
+const SUPERELLIPSE_WGSL: &str = r#"
+struct InstanceInput {
+    @location(0) rect: vec4<f32>,
+    @location(1) fill: vec4<f32>,
+    @location(2) rim: vec4<f32>,
+    @location(3) params: vec4<f32>,
+}
+
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) rect: vec4<f32>,
+    @location(1) @interpolate(flat) fill: vec4<f32>,
+    @location(2) @interpolate(flat) rim: vec4<f32>,
+    @location(3) @interpolate(flat) params: vec4<f32>,
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex_index: u32, inst: InstanceInput) -> VertexOutput {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 1.0, -1.0),
+        vec2<f32>( 1.0,  1.0),
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 1.0,  1.0),
+        vec2<f32>(-1.0,  1.0),
+    );
+    var out: VertexOutput;
+    out.position = vec4<f32>(corners[vertex_index], 0.0, 1.0);
+    out.rect = inst.rect;
+    out.fill = inst.fill;
+    out.rim = inst.rim;
+    out.params = inst.params;
+    return out;
+}
+
+fn premultiply(c: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(c.rgb * c.a, c.a);
+}
+
+// Analytical Euclidean SDF for a rounded rectangle with n=4 superellipse corners,
+// matching the continuous-curvature Bézier contour in `panel_path`.
+fn superellipse_sdf(p: vec2<f32>, half_size: vec2<f32>, requested_r: f32) -> f32 {
+    let r = clamp(requested_r, 0.0, min(half_size.x, half_size.y));
+    let q = abs(p) - (half_size - vec2<f32>(r, r));
+    if (r <= 0.0 || q.x <= 0.0 || q.y <= 0.0) {
+        return max(q.x, q.y) - r;
+    }
+    let u = q.x / r;
+    let v = q.y / r;
+    let u2 = u * u;
+    let v2 = v * v;
+    let s4 = u2 * u2 + v2 * v2;
+    if (s4 < 1e-12) {
+        return -r;
+    }
+    let s4_14 = sqrt(sqrt(s4));
+    let s4_34 = s4_14 * s4_14 * s4_14;
+    let grad = sqrt(u2 * u2 * u2 + v2 * v2 * v2);
+    return r * (s4_14 - 1.0) * s4_34 / grad;
+}
+
+@fragment
+fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    let half_size = input.rect.zw * 0.5;
+    let p = input.position.xy - (input.rect.xy + half_size);
+    let dist = superellipse_sdf(p, half_size, input.params.x);
+
+    let fill_premul = premultiply(input.fill);
+    var color = fill_premul;
+
+    let rim_width = input.params.y;
+    if (rim_width > 0.0) {
+        let rim_premul = premultiply(input.rim);
+        let rim_over_fill = rim_premul + fill_premul * (1.0 - rim_premul.a);
+        let rim_factor = clamp(0.5 + dist + rim_width, 0.0, 1.0);
+        color = mix(fill_premul, rim_over_fill, rim_factor);
+    }
+
+    let outer_alpha = clamp(0.5 - dist, 0.0, 1.0);
+    return color * outer_alpha;
+}
+"#;
+
+impl shader::Pipeline for SuperellipsePipeline {
+    fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("oshell.superellipse_panel.shader"),
+            source: wgpu::ShaderSource::Wgsl(SUPERELLIPSE_WGSL.into()),
+        });
+
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("oshell.superellipse_panel.layout"),
+            bind_group_layouts: &[],
+            push_constant_ranges: &[],
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("oshell.superellipse_panel.pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_main"),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: SuperellipseInstance::STRIDE,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x4,
+                        1 => Float32x4,
+                        2 => Float32x4,
+                        3 => Float32x4,
+                    ],
+                }],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Cw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        const INITIAL_CAPACITY: usize = 32;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("oshell.superellipse_panel.instances"),
+            size: INITIAL_CAPACITY as u64 * SuperellipseInstance::STRIDE,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        Self {
+            pipeline,
+            instances: Vec::with_capacity(INITIAL_CAPACITY),
+            buffer,
+            capacity: INITIAL_CAPACITY,
+        }
+    }
+
+    fn trim(&mut self) {
+        self.instances.clear();
+    }
+}
+
+impl shader::Primitive for SuperellipsePrimitive {
+    type Pipeline = SuperellipsePipeline;
+
+    fn prepare(
+        &self,
+        pipeline: &mut Self::Pipeline,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bounds: &Rectangle,
+        viewport: &shader::Viewport,
+    ) {
+        let scale = viewport.scale_factor();
+        let instance = SuperellipseInstance {
+            rect: [
+                bounds.x * scale,
+                bounds.y * scale,
+                bounds.width * scale,
+                bounds.height * scale,
+            ],
+            fill: self.fill,
+            rim: self.rim,
+            params: [self.radius * scale, self.rim_width * scale, 0.0, 0.0],
+        };
+
+        let slot = pipeline.instances.len();
+        pipeline.instances.push(instance);
+        self.slot.store(slot as u32, Ordering::Relaxed);
+
+        if pipeline.instances.len() > pipeline.capacity {
+            let new_capacity = (pipeline.capacity * 2).max(pipeline.instances.len());
+            pipeline.buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("oshell.superellipse_panel.instances"),
+                size: new_capacity as u64 * SuperellipseInstance::STRIDE,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            pipeline.capacity = new_capacity;
+            let mut all =
+                Vec::with_capacity(pipeline.instances.len() * SuperellipseInstance::STRIDE as usize);
+            for item in &pipeline.instances {
+                all.extend_from_slice(&item.to_bytes());
+            }
+            queue.write_buffer(&pipeline.buffer, 0, &all);
+        } else {
+            queue.write_buffer(
+                &pipeline.buffer,
+                slot as u64 * SuperellipseInstance::STRIDE,
+                &instance.to_bytes(),
+            );
+        }
+    }
+
+    fn draw(&self, pipeline: &Self::Pipeline, render_pass: &mut wgpu::RenderPass<'_>) -> bool {
+        let slot = self.slot.load(Ordering::Relaxed);
+        if (slot as usize) >= pipeline.instances.len() {
+            return true;
+        }
+        render_pass.set_pipeline(&pipeline.pipeline);
+        render_pass.set_vertex_buffer(0, pipeline.buffer.slice(..));
+        render_pass.draw(0..6, slot..slot + 1);
+        true
+    }
+}
+
+fn panel_rim_color(theme: &Theme, alpha: f32) -> Color {
+    if alpha <= 0.0 {
+        return Color::TRANSPARENT;
+    }
+    if is_light(theme) {
+        Color::from_rgba8(15, 23, 42, 0.08 * alpha)
+    } else {
+        Color::from_rgba8(148, 163, 184, 0.16 * alpha)
+    }
+}
+
+fn stroke_panel_rim(frame: &mut canvas::Frame, size: Size, radius: f32, rim: Color) {
+    if rim.a <= 0.0 || size.width <= 2.0 || size.height <= 2.0 {
+        return;
+    }
+    let inset = Size::new(size.width - 1.0, size.height - 1.0);
+    frame.with_save(|frame| {
+        frame.translate(iced::Vector::new(0.5, 0.5));
+        frame.stroke(
+            &panel_path(inset, (radius - 0.5).max(0.0)),
+            canvas::Stroke::default().with_color(rim).with_width(1.0),
+        );
+    });
 }
 
 fn content_fill(role: UiColor, theme: &Theme, continuous: bool) -> Color {

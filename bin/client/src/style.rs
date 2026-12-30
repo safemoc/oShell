@@ -88,24 +88,24 @@ impl From<Color> for UiColor {
     }
 }
 
-pub(crate) const CANVAS: UiColor = UiColor::new(color!(0x222326), color!(0xffffff));
-pub(crate) const SIDEBAR: UiColor = UiColor::new(color!(0x25262a), color!(0xffffff));
-const LARGE_PANEL_DARK: Color = color!(0x1c1d21);
+pub(crate) const CANVAS: UiColor = UiColor::new(color!(0x101726), color!(0xffffff));
+pub(crate) const SIDEBAR: UiColor = UiColor::new(color!(0x141d30), color!(0xffffff));
+const LARGE_PANEL_DARK: Color = color!(0x131b2e);
 pub(crate) const HOSTS_PANEL: UiColor = UiColor::new(LARGE_PANEL_DARK, color!(0xffffff));
 pub(crate) const TERMINAL_CANVAS: UiColor = UiColor::new(LARGE_PANEL_DARK, color!(0xffffff));
 pub(crate) const LARGE_PANEL: UiColor = UiColor::new(LARGE_PANEL_DARK, color!(0xffffff));
-pub(crate) const TERMINAL_MONITOR_PANEL: UiColor = UiColor::new(color!(0x222326), color!(0xf5f7fb));
-pub(crate) const PANEL: UiColor = UiColor::new(color!(0x2b2d30), color!(0xf9fafd));
-pub(crate) const FIELD: UiColor = UiColor::new(color!(0x303237), color!(0xffffff));
-pub(crate) const BORDER: UiColor = UiColor::new(color!(0x3d4046), color!(0xdde3ec));
-pub(crate) const MUTED: UiColor = UiColor::new(color!(0xb8bbc4), color!(0x58667b));
-pub(crate) const TEXT: UiColor = UiColor::new(color!(0xeceef2), color!(0x202c40));
-pub(crate) const ACCENT: UiColor = UiColor::new(color!(0x7bb2ff), color!(0x315cc6));
-pub(crate) const ACCENT_SURFACE: UiColor = UiColor::new(color!(0x263955), color!(0xe5edff));
-pub(crate) const RED: UiColor = UiColor::new(color!(0xf48c8c), color!(0xa82a35));
-pub(crate) const GOLD: UiColor = UiColor::new(color!(0xdcbe84), color!(0x875509));
-pub(crate) const SUCCESS: UiColor = UiColor::new(color!(0x70d694), color!(0x217a46));
-pub(super) const CLOSE_HOVER: UiColor = UiColor::new(color!(0x63383a), color!(0xffdce0));
+pub(crate) const TERMINAL_MONITOR_PANEL: UiColor = UiColor::new(color!(0x162036), color!(0xf4f7fb));
+pub(crate) const PANEL: UiColor = UiColor::new(color!(0x1b253b), color!(0xf8fafc));
+pub(crate) const FIELD: UiColor = UiColor::new(color!(0x222e47), color!(0xffffff));
+pub(crate) const BORDER: UiColor = UiColor::new(color!(0x2e3d59), color!(0xdce4ee));
+pub(crate) const MUTED: UiColor = UiColor::new(color!(0x94a3b8), color!(0x475569));
+pub(crate) const TEXT: UiColor = UiColor::new(color!(0xf1f5f9), color!(0x0f172a));
+pub(crate) const ACCENT: UiColor = UiColor::new(color!(0x60a5fa), color!(0x2563eb));
+pub(crate) const ACCENT_SURFACE: UiColor = UiColor::new(color!(0x1e3356), color!(0xe8f0fe));
+pub(crate) const RED: UiColor = UiColor::new(color!(0xf87171), color!(0xdc2626));
+pub(crate) const GOLD: UiColor = UiColor::new(color!(0xfbbf24), color!(0xb45309));
+pub(crate) const SUCCESS: UiColor = UiColor::new(color!(0x34d399), color!(0x15803d));
+pub(super) const CLOSE_HOVER: UiColor = UiColor::new(color!(0x7f2632), color!(0xfee2e2));
 pub(crate) const ON_PRIMARY: Color = color!(0xffffff);
 pub(crate) const SCRIM: UiColor = UiColor::new(
     Color {
@@ -463,10 +463,12 @@ fn painted(
     status: button::Status,
     background: Option<Color>,
     hover: Color,
+    pressed: Color,
     text_color: Color,
 ) -> button::Style {
     let background = match status {
-        button::Status::Hovered | button::Status::Pressed => Some(hover),
+        button::Status::Hovered => Some(hover),
+        button::Status::Pressed => Some(pressed),
         _ => background,
     };
     let mut style = button::Style {
@@ -487,56 +489,74 @@ fn painted(
 
 pub(crate) fn primary(theme: &Theme, status: button::Status) -> button::Style {
     let accent = ACCENT.resolve(theme);
-    let (base, highlight) = if accent == ACCENT.for_mode(is_light(theme)) {
-        (color!(0x315cc6), color!(0x264eaf))
+    let (base, hover, pressed) = if accent == ACCENT.for_mode(is_light(theme)) {
+        (color!(0x2563eb), color!(0x1d4ed8), color!(0x1e40af))
     } else {
         let base = ensure_contrast(accent, ON_PRIMARY, Color::BLACK, 4.6);
-        (base, mix(base, Color::BLACK, 0.12))
+        (
+            base,
+            mix(base, Color::BLACK, 0.12),
+            mix(base, Color::BLACK, 0.22),
+        )
     };
-    painted(theme, status, Some(base), highlight, ON_PRIMARY)
+    painted(theme, status, Some(base), hover, pressed, ON_PRIMARY)
 }
 pub(crate) fn secondary(theme: &Theme, status: button::Status) -> button::Style {
     let field = FIELD.resolve(theme);
     let border = BORDER.resolve(theme);
-    let mut style = painted(theme, status, Some(field), border, TEXT.resolve(theme));
-    if is_light(theme) && status != button::Status::Disabled {
+    let light = is_light(theme);
+    let (hover, pressed) = if light {
+        (mix(field, border, 0.42), mix(field, border, 0.72))
+    } else {
+        (mix(field, border, 0.55), mix(field, border, 0.85))
+    };
+    let mut style = painted(theme, status, Some(field), hover, pressed, TEXT.resolve(theme));
+    if status != button::Status::Disabled {
         style.border.color = border;
         style.border.width = 1.0;
-        if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-            style = style.with_background(mix(field, border, 0.48));
-        }
     }
     style
 }
 pub(crate) fn selected(theme: &Theme, status: button::Status) -> button::Style {
     let light = is_light(theme);
     let accent = ACCENT.resolve(theme);
+    let base = ACCENT_SURFACE.resolve(theme);
     let hover = if !light && accent == ACCENT.for_mode(light) {
-        UiColor::new(color!(0x354b69), color!(0xd6e5ff)).resolve(theme)
+        color!(0x253e68)
     } else {
-        mix(ACCENT_SURFACE.resolve(theme), accent, 0.10)
+        mix(base, accent, 0.12)
     };
-    painted(
+    let pressed = mix(hover, accent, 0.12);
+    let mut style = painted(
         theme,
         status,
-        Some(ACCENT_SURFACE.resolve(theme)),
+        Some(base),
         hover,
+        pressed,
         if light {
             ensure_contrast(accent, hover, Color::BLACK, 4.5)
         } else {
             TEXT.resolve(theme)
         },
-    )
+    );
+    if status != button::Status::Disabled {
+        style.border.color = mix(BORDER.resolve(theme), accent, if light { 0.28 } else { 0.36 });
+        style.border.width = 1.0;
+    }
+    style
 }
 pub(crate) fn quiet(theme: &Theme, status: button::Status) -> button::Style {
-    let hover = UiColor::new(color!(0x34373d), color!(0xe8edf5));
-    painted(
-        theme,
-        status,
-        None,
-        hover.resolve(theme),
-        MUTED.resolve(theme),
-    )
+    let light = is_light(theme);
+    let hover = UiColor::new(color!(0x222e47), color!(0xe8eef6)).resolve(theme);
+    let pressed = UiColor::new(color!(0x2b3a59), color!(0xdce5f2)).resolve(theme);
+    let text_color = if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+        TEXT.resolve(theme)
+    } else if light {
+        MUTED.resolve(theme)
+    } else {
+        MUTED.resolve(theme)
+    };
+    painted(theme, status, None, hover, pressed, text_color)
 }
 
 #[derive(Clone, Copy)]

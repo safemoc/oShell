@@ -25,6 +25,7 @@ use crate::{
 
 const DRAG_THRESHOLD: f32 = 6.0;
 const MENU_WIDTH: f32 = 176.0;
+const SPLIT_MENU_WIDTH: f32 = 216.0;
 const MENU_PADDING: f32 = 4.0;
 const MENU_ITEM_HEIGHT: f32 = 30.0;
 
@@ -40,7 +41,7 @@ struct MenuItem {
     action: TabMenuAction,
 }
 
-const MENU_ITEMS: [MenuItem; 6] = [
+const MENU_ITEMS: [MenuItem; 8] = [
     MenuItem {
         label: "重命名",
         action: TabMenuAction::Rename,
@@ -65,18 +66,36 @@ const MENU_ITEMS: [MenuItem; 6] = [
         label: "关闭所有标签页",
         action: TabMenuAction::CloseAll,
     },
+    MenuItem {
+        label: "只保留组内此标签",
+        action: TabMenuAction::KeepInGroup,
+    },
+    MenuItem {
+        label: "关闭组标签",
+        action: TabMenuAction::CloseGroup,
+    },
 ];
 
-const MENU_HEIGHT: f32 = MENU_PADDING * 2.0 + MENU_ITEM_HEIGHT * MENU_ITEMS.len() as f32;
+fn menu_items(split: bool) -> &'static [MenuItem] {
+    &MENU_ITEMS[..if split { MENU_ITEMS.len() } else { 6 }]
+}
 
-fn menu_item_at(local: Point) -> Option<usize> {
+fn menu_width(split: bool) -> f32 {
+    if split { SPLIT_MENU_WIDTH } else { MENU_WIDTH }
+}
+
+fn menu_height(split: bool) -> f32 {
+    MENU_PADDING * 2.0 + MENU_ITEM_HEIGHT * menu_items(split).len() as f32
+}
+
+fn menu_item_at(local: Point, split: bool) -> Option<usize> {
     let x = local.x - MENU_PADDING;
     let y = local.y - MENU_PADDING;
-    if x < 0.0 || x > MENU_WIDTH - MENU_PADDING * 2.0 || y < 0.0 {
+    if x < 0.0 || x >= menu_width(split) - MENU_PADDING * 2.0 || y < 0.0 {
         return None;
     }
     let index = (y / MENU_ITEM_HEIGHT) as usize;
-    (index < MENU_ITEMS.len()).then_some(index)
+    (index < menu_items(split).len()).then_some(index)
 }
 
 pub(super) fn view<'a>(
@@ -85,6 +104,7 @@ pub(super) fn view<'a>(
     pane: pane_grid::Pane,
     pane_bounds: PaneBounds,
     editing: Option<u64>,
+    split: bool,
 ) -> Element<'a, Message> {
     Element::new(TabStrip {
         content: content.into(),
@@ -92,7 +112,155 @@ pub(super) fn view<'a>(
         pane,
         pane_bounds,
         editing,
+        split,
     })
+}
+
+/// Let a regular mouse wheel scroll a horizontal tab strip as well as a
+/// trackpad's horizontal gesture. Keep the event inside the scrollable so its
+/// normal clipping, scrollbar, and scroll limits continue to apply.
+pub(super) fn horizontal_wheel<'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Element::new(HorizontalWheel {
+        content: content.into(),
+    })
+}
+
+struct HorizontalWheel<'a> {
+    content: Element<'a, Message>,
+}
+
+fn horizontal_wheel_event(event: &Event) -> Option<Event> {
+    let Event::Mouse(mouse::Event::WheelScrolled { delta }) = event else {
+        return None;
+    };
+    let delta = match *delta {
+        mouse::ScrollDelta::Lines { x: 0.0, y } if y != 0.0 => {
+            mouse::ScrollDelta::Lines { x: y, y }
+        }
+        mouse::ScrollDelta::Pixels { x: 0.0, y } if y != 0.0 => {
+            mouse::ScrollDelta::Pixels { x: y, y }
+        }
+        _ => return None,
+    };
+    Some(Event::Mouse(mouse::Event::WheelScrolled { delta }))
+}
+
+impl Widget<Message, Theme, Renderer> for HorizontalWheel<'_> {
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(&[&self.content]);
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let translated = horizontal_wheel_event(event);
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            translated.as_ref().unwrap_or(event),
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'a>(
+        &'a mut self,
+        tree: &'a mut Tree,
+        layout: Layout<'a>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'a, Message, Theme, Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
 }
 
 struct TabStrip<'a> {
@@ -101,6 +269,7 @@ struct TabStrip<'a> {
     pane: pane_grid::Pane,
     pane_bounds: PaneBounds,
     editing: Option<u64>,
+    split: bool,
 }
 
 fn drop_target_in(
@@ -155,7 +324,10 @@ impl TabStrip<'_> {
             .zip(row.children())
             .find_map(|(id, tab)| {
                 tab.bounds().contains(point).then(|| {
-                    let over_title = tab.child(0).bounds().contains(point);
+                    // Each tab is a styled container around a row. Only the
+                    // row's title starts a drag; the close button must receive
+                    // its own press and release events.
+                    let over_title = tab.child(0).child(0).bounds().contains(point);
                     (id, over_title)
                 })
             })
@@ -493,6 +665,7 @@ impl Widget<Message, Theme, Renderer> for TabStrip<'_> {
             Some(overlay::Element::new(Box::new(TabMenuOverlay {
                 menu: &mut state.menu,
                 anchor,
+                split: self.split,
             })))
         } else {
             self.content.as_widget_mut().overlay(
@@ -509,21 +682,24 @@ impl Widget<Message, Theme, Renderer> for TabStrip<'_> {
 struct TabMenuOverlay<'a> {
     menu: &'a mut Option<MenuState>,
     anchor: Point,
+    split: bool,
 }
 
 impl overlay::Overlay<Message, Theme, Renderer> for TabMenuOverlay<'_> {
     fn layout(&mut self, _renderer: &Renderer, bounds: Size) -> layout::Node {
+        let width = menu_width(self.split);
+        let height = menu_height(self.split);
         let x = self
             .anchor
             .x
-            .min((bounds.width - MENU_WIDTH - MENU_PADDING).max(0.0))
+            .min((bounds.width - width - MENU_PADDING).max(0.0))
             .max(MENU_PADDING);
         let y = self
             .anchor
             .y
-            .min((bounds.height - MENU_HEIGHT - MENU_PADDING).max(0.0))
+            .min((bounds.height - height - MENU_PADDING).max(0.0))
             .max(MENU_PADDING);
-        layout::Node::new(Size::new(MENU_WIDTH, MENU_HEIGHT)).move_to(Point::new(x, y))
+        layout::Node::new(Size::new(width, height)).move_to(Point::new(x, y))
     }
 
     fn draw(
@@ -554,11 +730,11 @@ impl overlay::Overlay<Message, Theme, Renderer> for TabMenuOverlay<'_> {
         );
         let hovered = self.menu.as_ref().and_then(|menu| menu.hovered);
         let font = config::typography().font();
-        for (index, item) in MENU_ITEMS.iter().enumerate() {
+        for (index, item) in menu_items(self.split).iter().enumerate() {
             let item_bounds = Rectangle {
                 x: bounds.x + MENU_PADDING,
                 y: bounds.y + MENU_PADDING + index as f32 * MENU_ITEM_HEIGHT,
-                width: MENU_WIDTH - MENU_PADDING * 2.0,
+                width: menu_width(self.split) - MENU_PADDING * 2.0,
                 height: MENU_ITEM_HEIGHT,
             };
             if hovered == Some(index) {
@@ -610,12 +786,12 @@ impl overlay::Overlay<Message, Theme, Renderer> for TabMenuOverlay<'_> {
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if let Some(local) = cursor.position_in(bounds) {
-                    if let Some(index) = menu_item_at(local)
+                    if let Some(index) = menu_item_at(local, self.split)
                         && let Some(menu) = self.menu.as_ref()
                     {
                         shell.publish(Message::TabMenuAction {
                             id: menu.id,
-                            action: MENU_ITEMS[index].action,
+                            action: menu_items(self.split)[index].action,
                         });
                     }
                     *self.menu = None;
@@ -637,7 +813,9 @@ impl overlay::Overlay<Message, Theme, Renderer> for TabMenuOverlay<'_> {
                 shell.request_redraw();
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                let hovered = cursor.position_in(bounds).and_then(menu_item_at);
+                let hovered = cursor
+                    .position_in(bounds)
+                    .and_then(|local| menu_item_at(local, self.split));
                 if let Some(menu) = self.menu.as_mut()
                     && menu.hovered != hovered
                 {
@@ -834,9 +1012,457 @@ pub(super) fn move_tab<T>(items: &mut [T], id: u64, before: Option<u64>, key: im
 
 #[cfg(test)]
 mod tests {
-    use super::{drop_target_in, move_tab};
-    use iced::{Point, Rectangle, widget::pane_grid};
+    use super::{drop_target_in, horizontal_wheel, move_tab, pane_bounds, view};
+    use crate::business::terminal::{
+        Message, SplitDirection, Terminals, scroll_tabs, terminal_header,
+    };
+    use iced::{
+        Element, Event, Font, Pixels, Point, Rectangle, Renderer, Size,
+        advanced::{
+            Layout, Shell, clipboard,
+            layout::{self, Limits},
+            renderer::Headless,
+            widget::Tree,
+        },
+        mouse,
+        widget::{Space, button, container, pane_grid, row, scrollable},
+    };
     use std::collections::HashMap;
+
+    fn renderer() -> Renderer {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(Renderer::new(
+                Font::DEFAULT,
+                Pixels(13.0),
+                Some("tiny-skia"),
+            ))
+            .expect("headless software renderer")
+    }
+
+    fn tab(id: u64) -> Element<'static, Message> {
+        container(
+            row![
+                button(Space::new().width(60).height(20)).on_press(Message::Select(id)),
+                button(Space::new().width(16).height(20)).on_press(Message::Close(id)),
+            ]
+            .spacing(2),
+        )
+        .padding([2, 4])
+        .into()
+    }
+
+    fn dispatch(
+        element: &mut Element<'_, Message>,
+        tree: &mut Tree,
+        node: &layout::Node,
+        renderer: &Renderer,
+        cursor: Point,
+        event: Event,
+    ) -> Vec<Message> {
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        element.as_widget_mut().update(
+            tree,
+            &event,
+            Layout::new(node),
+            mouse::Cursor::Available(cursor),
+            renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &Layout::new(node).bounds(),
+        );
+        messages
+    }
+
+    #[test]
+    fn tab_menu_exposes_global_actions_and_adds_group_actions_only_when_split() {
+        use super::{
+            MENU_ITEM_HEIGHT, MENU_PADDING, MenuState, TabMenuAction, TabMenuOverlay, menu_height,
+            menu_items,
+        };
+        use iced::advanced::overlay::Overlay;
+
+        let renderer = renderer();
+        let base_actions = [
+            TabMenuAction::Rename,
+            TabMenuAction::SplitRight,
+            TabMenuAction::SplitDown,
+            TabMenuAction::Close,
+            TabMenuAction::CloseOthers,
+            TabMenuAction::CloseAll,
+        ];
+        for split in [false, true] {
+            let mut expected = base_actions.to_vec();
+            if split {
+                expected.extend([TabMenuAction::KeepInGroup, TabMenuAction::CloseGroup]);
+            }
+            assert_eq!(
+                menu_items(split)
+                    .iter()
+                    .map(|item| item.action)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            for (index, action) in expected.into_iter().enumerate() {
+                let mut menu = Some(MenuState {
+                    id: 42,
+                    point: Point::ORIGIN,
+                    hovered: None,
+                });
+                let mut overlay = TabMenuOverlay {
+                    menu: &mut menu,
+                    anchor: Point::new(480.0, 300.0),
+                    split,
+                };
+                let node = overlay.layout(&renderer, Size::new(500.0, 350.0));
+                let layout = Layout::new(&node);
+                let bounds = layout.bounds();
+                assert_eq!(bounds.height, menu_height(split));
+                assert!(bounds.y + bounds.height <= 350.0);
+                assert!(bounds.x + bounds.width <= 500.0);
+                let cursor = Point::new(
+                    bounds.x + MENU_PADDING + 10.0,
+                    bounds.y + MENU_PADDING + MENU_ITEM_HEIGHT * (index as f32 + 0.5),
+                );
+                let mut messages = Vec::new();
+                let mut shell = Shell::new(&mut messages);
+                overlay.update(
+                    &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    layout,
+                    mouse::Cursor::Available(cursor),
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut shell,
+                );
+                assert!(
+                    matches!(messages.as_slice(), [Message::TabMenuAction { id: 42, action: actual }] if *actual == action)
+                );
+                assert!(menu.is_none());
+            }
+            assert_eq!(
+                super::menu_item_at(Point::new(12.0, menu_height(split) - 1.0), split),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn close_button_receives_clicks_while_title_remains_draggable() {
+        let renderer = renderer();
+        let (_, pane) = pane_grid::State::new(());
+        let mut element = view(
+            row![tab(1), Space::new().width(20)],
+            vec![1],
+            pane,
+            pane_bounds(),
+            None,
+            false,
+        );
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &Limits::new(Size::ZERO, Size::new(300.0, 50.0)),
+        );
+        let tab_row = Layout::new(&node).child(0).child(0).child(0);
+        let title = tab_row.child(0).bounds().center();
+        let close = tab_row.child(1).bounds().center();
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+
+        dispatch(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            close,
+            press.clone(),
+        );
+        let messages = dispatch(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            close,
+            release.clone(),
+        );
+        assert!(matches!(messages.as_slice(), [Message::Close(1)]));
+
+        dispatch(&mut element, &mut tree, &node, &renderer, title, press);
+        let messages = dispatch(&mut element, &mut tree, &node, &renderer, title, release);
+        assert!(matches!(messages.as_slice(), [Message::Select(1)]));
+    }
+
+    #[test]
+    fn dragging_a_title_still_reorders_the_tabs() {
+        let renderer = renderer();
+        let (_, pane) = pane_grid::State::new(());
+        let mut element = view(
+            row![tab(1), tab(2), Space::new().width(20)].spacing(6),
+            vec![1, 2],
+            pane,
+            pane_bounds(),
+            None,
+            false,
+        );
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &Limits::new(Size::ZERO, Size::new(400.0, 50.0)),
+        );
+        let row = Layout::new(&node).child(0);
+        let start = row.child(0).child(0).child(0).bounds().center();
+        let end = row.child(1).bounds().center() + iced::Vector::new(10.0, 0.0);
+        dispatch(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            start,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        );
+        dispatch(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            end,
+            Event::Mouse(mouse::Event::CursorMoved { position: end }),
+        );
+        let messages = dispatch(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            end,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        );
+        assert!(matches!(
+            messages.as_slice(),
+            [Message::MoveTab {
+                id: 1,
+                before: None
+            }]
+        ));
+    }
+
+    #[test]
+    fn overflowing_tabs_scroll_with_the_mouse_wheel_and_close_after_scrolling() {
+        let renderer = renderer();
+        let (_, pane) = pane_grid::State::new(());
+        let ids: Vec<_> = (1..=10).collect();
+        let items = ids
+            .iter()
+            .fold(row![].spacing(6), |items, &id| items.push(tab(id)));
+        let strip = view(
+            items.push(Space::new().width(20)),
+            ids,
+            pane,
+            pane_bounds(),
+            None,
+            false,
+        );
+        let mut element = horizontal_wheel(
+            scrollable(strip)
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::new(),
+                ))
+                .width(220)
+                .on_scroll(|viewport| {
+                    Message::TabRenameInput(viewport.absolute_offset().x.to_string())
+                }),
+        );
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &Limits::new(Size::ZERO, Size::new(220.0, 50.0)),
+        );
+        let layout = Layout::new(&node);
+        assert_eq!(layout.bounds().width, 220.0);
+        assert!(layout.child(0).bounds().width > layout.bounds().width);
+
+        let messages = dispatch(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            Point::new(100.0, 10.0),
+            Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Lines { x: 0.0, y: -4.0 },
+            }),
+        );
+        let Some(Message::TabRenameInput(offset)) = messages.last() else {
+            panic!("the wheel should scroll the tab strip");
+        };
+        let offset: f32 = offset.parse().unwrap();
+        assert!(offset > 0.0);
+
+        let messages = dispatch(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            Point::new(100.0, 10.0),
+            Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Lines { x: -1.0, y: 0.0 },
+            }),
+        );
+        let Some(Message::TabRenameInput(horizontal_offset)) = messages.last() else {
+            panic!("a horizontal wheel gesture should still scroll");
+        };
+        let horizontal_offset: f32 = horizontal_offset.parse().unwrap();
+        assert!(horizontal_offset > offset);
+        let offset = horizontal_offset;
+
+        let row = layout.child(0).child(0);
+        let (id, close) = (0..10)
+            .find_map(|index| {
+                let point = row.child(index).child(0).child(1).bounds().center()
+                    - iced::Vector::new(offset, 0.0);
+                layout
+                    .bounds()
+                    .contains(point)
+                    .then_some((index as u64 + 1, point))
+            })
+            .expect("a close button should be visible after scrolling");
+        dispatch(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            close,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        );
+        let messages = dispatch(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            close,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        );
+        assert!(matches!(messages.as_slice(), [Message::Close(actual)] if *actual == id));
+    }
+
+    #[test]
+    fn overflowing_split_tabs_never_squeeze_the_fixed_toolbar() {
+        let renderer = renderer();
+        let terminals = Terminals::new();
+        for width in [600.0, 800.0, 1100.0] {
+            let tabs = (1..=20).fold(row![].spacing(6), |tabs, id| tabs.push(tab(id)));
+            let mut header =
+                terminal_header(scroll_tabs(tabs.into()), terminals.toolbar_controls(1));
+            let mut tree = Tree::new(&header);
+            let node = header.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &Limits::new(Size::ZERO, Size::new(width, 50.0)),
+            );
+            let layout = Layout::new(&node);
+            let tabs = layout.child(0);
+            let actions = layout.child(1);
+            assert!(tabs.child(0).bounds().width > tabs.bounds().width);
+            assert_eq!(actions.bounds().width, 237.0);
+            assert_eq!(actions.bounds().x + actions.bounds().width, width);
+            assert!(tabs.bounds().x + tabs.bounds().width <= actions.bounds().x);
+        }
+    }
+
+    #[test]
+    fn split_tabs_scroll_without_shift_and_do_not_block_toolbar_actions() {
+        let renderer = renderer();
+        let terminals = Terminals::new();
+        let (mut panes, first) = pane_grid::State::new(());
+        let (second, _) = panes.split(pane_grid::Axis::Vertical, first, ()).unwrap();
+        let group = |pane, ids: Vec<u64>| {
+            let items = ids
+                .iter()
+                .fold(row![].spacing(6), |items, &id| items.push(tab(id)));
+            view(
+                items.push(Space::new().width(20)),
+                ids,
+                pane,
+                pane_bounds(),
+                None,
+                true,
+            )
+        };
+        let tabs = row![
+            group(first, (1..=4).collect()),
+            group(second, (5..=8).collect())
+        ]
+        .spacing(12);
+        let mut header = terminal_header(scroll_tabs(tabs.into()), terminals.toolbar_controls(1));
+        let mut tree = Tree::new(&header);
+        let node = header.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &Limits::new(Size::ZERO, Size::new(600.0, 50.0)),
+        );
+        let layout = Layout::new(&node);
+        let tabs = layout.child(0);
+        dispatch(
+            &mut header,
+            &mut tree,
+            &node,
+            &renderer,
+            Point::new(100.0, 10.0),
+            Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Lines { x: 0.0, y: -4.0 },
+            }),
+        );
+
+        // Four wheel lines scroll 240px; pick a close button now in view.
+        let groups = tabs.child(0);
+        let (id, close) = (0..2)
+            .flat_map(|group| (0..4).map(move |index| (group, index)))
+            .find_map(|(group, index)| {
+                let point = groups
+                    .child(group)
+                    .child(0)
+                    .child(index)
+                    .child(0)
+                    .child(1)
+                    .bounds()
+                    .center()
+                    - iced::Vector::new(240.0, 0.0);
+                tabs.bounds()
+                    .contains(point)
+                    .then_some(((group * 4 + index + 1) as u64, point))
+            })
+            .expect("a scrolled tab should be visible");
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+        dispatch(
+            &mut header,
+            &mut tree,
+            &node,
+            &renderer,
+            close,
+            press.clone(),
+        );
+        let messages = dispatch(
+            &mut header,
+            &mut tree,
+            &node,
+            &renderer,
+            close,
+            release.clone(),
+        );
+        assert!(matches!(messages.as_slice(), [Message::Close(actual)] if *actual == id));
+
+        let split = layout.child(1).child(0).bounds().center();
+        dispatch(&mut header, &mut tree, &node, &renderer, split, press);
+        let messages = dispatch(&mut header, &mut tree, &node, &renderer, split, release);
+        assert!(matches!(
+            messages.as_slice(),
+            [Message::Split(SplitDirection::Right)]
+        ));
+    }
 
     #[test]
     fn reorders_only_existing_items_and_preserves_their_contents() {

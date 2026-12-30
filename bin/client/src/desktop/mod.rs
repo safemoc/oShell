@@ -70,7 +70,7 @@ struct Desktop {
     search: search::Search,
     quick_items: Vec<search::Item>,
     page: Page,
-    z2_preview: bool,
+    z3_preview: bool,
     hidden_settings_open: bool,
     navigation: Animation<bool>,
     navigation_frame: Instant,
@@ -175,7 +175,7 @@ impl Desktop {
             search: search::Search::default(),
             quick_items: Vec::new(),
             page,
-            z2_preview: true,
+            z3_preview: true,
             hidden_settings_open: false,
             navigation: style::sidebar_animation(),
             navigation_frame: Instant::now(),
@@ -185,6 +185,17 @@ impl Desktop {
             tray_ready: false,
             hidden_to_tray: false,
             close_prompt: None,
+        }
+    }
+
+    fn in_z3_preview(&self) -> bool {
+        self.z3_preview || (!self.settings.show_content() && !self.hidden_settings_open)
+    }
+
+    fn z3_preview_page(&self) -> Page {
+        match self.page {
+            Page::Terminal(id) if self.terminals.has_session(id) => Page::Terminal(id),
+            _ => Page::Hosts,
         }
     }
 
@@ -351,7 +362,10 @@ impl Desktop {
                     }
                 };
             }
-            Message::ShowPage(page) if !page.allowed(self.settings.show_content()) => {}
+            Message::ShowPage(page)
+                if !page.allowed(self.settings.show_content())
+                    && !(self.in_z3_preview()
+                        && matches!(page, Page::Hosts | Page::Terminal(_))) => {}
             Message::ShowPage(page) => {
                 if page != Page::Hosts {
                     self.hosts.cancel_new_host_animation();
@@ -754,8 +768,8 @@ impl Desktop {
                     self.refresh_file_connection(),
                 ]);
             }
-            Message::FocusSearch if self.z2_preview && self.close_prompt.is_none() => {
-                self.z2_preview = false;
+            Message::FocusSearch if self.z3_preview && self.close_prompt.is_none() => {
+                self.z3_preview = false;
                 if !self.settings.show_content() {
                     self.open_hidden_settings();
                 } else {
@@ -785,6 +799,21 @@ impl Desktop {
                     self.settings.leave();
                     self.assistant.reset_connection_editor();
                     self.hidden_settings_open = false;
+                } else if self.page.terminal().is_some() {
+                    if self.terminals.dismiss_process_menu() {
+                    } else if self.terminals.renaming() {
+                        return self.update(Message::Terminal(terminal::Message::TabRenameCancel));
+                    } else if self.terminals.has_paste_prompt() {
+                        self.terminals.discard_paste();
+                    } else if self.terminals.has_prompt() {
+                        return self.update(Message::Terminal(terminal::Message::CancelSshPrompt));
+                    } else if self.terminals.open_drawer() == Some(terminal::Drawer::Files)
+                        && self.drawer_files.has_independent()
+                    {
+                        self.drawer_files.cancel_independent();
+                    }
+                } else {
+                    self.hosts.dismiss();
                 }
             }
             Message::Escape if self.search.is_open() => self.search.close(),
@@ -1181,7 +1210,10 @@ impl Desktop {
     }
 
     fn navigate_terminal(&mut self, navigation: Navigation) -> Task<Message> {
-        if !self.settings.show_content() && !matches!(navigation, Navigation::Stay) {
+        if !self.settings.show_content()
+            && !self.in_z3_preview()
+            && !matches!(navigation, Navigation::Stay)
+        {
             return Task::none();
         }
         if self.page == Page::Settings && !matches!(navigation, Navigation::Stay) {
@@ -1270,8 +1302,10 @@ impl Desktop {
             subscriptions
                 .push(iced::time::every(Duration::from_millis(64)).map(Message::FooterPulse));
         }
+        let showing_hosts = self.page == Page::Hosts
+            || (self.in_z3_preview() && self.page.terminal().is_none());
         if self.navigation.is_animating(self.navigation_frame)
-            || (self.page == Page::Hosts && self.hosts.animations_running())
+            || (showing_hosts && self.hosts.animations_running())
             || (self.page.terminal().is_some() && self.terminals.monitor_animating())
         {
             subscriptions
@@ -1338,11 +1372,14 @@ impl Desktop {
         }
         Some(match drawer? {
             terminal::Drawer::Monitor => return None,
-            terminal::Drawer::Notes => self.notes.terminal_view().map(Message::Notes),
+            terminal::Drawer::Notes => self
+                .notes
+                .terminal_view(self.terminals.drawer_width())
+                .map(Message::Notes),
             terminal::Drawer::Commands => {
                 let id = self.page.terminal()?;
                 self.commands
-                    .picker_view()
+                    .picker_view(self.terminals.drawer_width())
                     .map(move |message| Message::DrawerCommand(id, message))
             }
             terminal::Drawer::Files => {
@@ -1361,18 +1398,18 @@ impl Desktop {
                                     .host_name(id)
                                     .unwrap_or_else(|| crate::i18n::localize("SSH 主机")),
                             },
-                            self.terminals.width_for(terminal::Drawer::Files),
+                            self.terminals.drawer_width(),
                         )
                         .map(Message::DrawerFiles),
                     None if self.file_session == self.page.terminal() => self
                         .drawer_files
-                        .terminal_local_view(self.terminals.width_for(terminal::Drawer::Files))
+                        .terminal_local_view(self.terminals.drawer_width())
                         .map(Message::DrawerFiles),
                     _ => iced::widget::Space::new().into(),
                 }
             }
             terminal::Drawer::Ai => self.assistant.view(
-                self.terminals.width_for(terminal::Drawer::Ai) >= 600.0,
+                false,
                 Message::Assistant,
                 self.ai_terminal_context(),
                 self.ai_sql_target(),
@@ -1652,27 +1689,66 @@ impl Desktop {
             .settings
             .shortcuts()
             .text(crate::shortcuts::Action::Search);
-        if self.z2_preview || (!self.settings.show_content() && !self.hidden_settings_open) {
+        let status_elapsed = self.footer_pulse.map_or(0.0, |(_, elapsed)| elapsed);
+        if self.in_z3_preview() {
+            let preview_page = self.z3_preview_page();
             let navigation = chrome::navigation(
-                self.page,
+                preview_page,
                 self.navigation.value(),
                 self.navigation.interpolate(0.0, 1.0, self.navigation_frame),
                 self.terminals.count(),
-                false,
+                true,
             );
+            let page = match preview_page {
+                Page::Terminal(id) => self
+                    .terminals
+                    .view(
+                        id,
+                        &self.commands,
+                        self.settings.shortcuts().terminal(),
+                        Message::Terminal,
+                        [
+                            self.terminal_drawer(self.terminals.outgoing_drawer()),
+                            self.terminal_drawer(Some(self.terminals.drawer())),
+                        ],
+                    )
+                    .unwrap_or_else(|| self.hosts.view(status_elapsed).map(Message::Hosts)),
+                _ => self.hosts.view(status_elapsed).map(Message::Hosts),
+            };
+            let body = if let Some(error) = self.terminals.error_view() {
+                column![error.map(Message::Terminal), page]
+                    .width(Fill)
+                    .height(Fill)
+                    .into()
+            } else {
+                page
+            };
             let footer = chrome::footer(
                 self.hosts.counts(),
                 self.terminals.count(),
                 light,
-                self.footer_pulse.map_or(0.0, |(_, elapsed)| elapsed),
+                status_elapsed,
             );
-            let shell = chrome::hidden_frame(light, navigation, footer);
+            let shell = chrome::hidden_frame(preview_page, light, navigation, body, footer);
+            let shell = if let Some(prompt) = self.terminals.prompt_view() {
+                stack![shell, prompt.map(Message::Terminal)].into()
+            } else if let Some(prompt) = self.terminals.paste_prompt_view() {
+                stack![shell, prompt.map(Message::Terminal)].into()
+            } else {
+                shell
+            };
             let shell = if let Some(prompt) = self.close_prompt {
                 stack![shell, prompt.view()].into()
             } else {
                 shell
             };
-            return chrome::window_surface(shell, self.maximized);
+            let surface = chrome::window_surface(shell, self.maximized);
+            return crate::business::terminal::click_outside::commit_on_outside(
+                surface,
+                self.terminals.renaming(),
+                self.terminals.rename_click_flag(),
+                Message::Terminal(terminal::Message::TabRenameCommit),
+            );
         }
         let mut layout = column![chrome::titlebar(
             self.page,
@@ -1702,7 +1778,6 @@ impl Desktop {
             };
             return chrome::window_surface(shell, self.maximized);
         }
-        let status_elapsed = self.footer_pulse.map_or(0.0, |(_, elapsed)| elapsed);
         let footer = chrome::footer(
             self.hosts.counts(),
             self.terminals.count(),

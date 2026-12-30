@@ -612,8 +612,8 @@ impl Notes {
         Task::none()
     }
 
-    pub(crate) fn terminal_view(&self) -> Element<'_, Message> {
-        view::terminal(self)
+    pub(crate) fn terminal_view(&self, width: f32) -> Element<'_, Message> {
+        view::terminal(self, width)
     }
 
     pub(crate) fn view(&self) -> Element<'_, Message> {

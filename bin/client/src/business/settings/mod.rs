@@ -224,15 +224,7 @@ impl Settings {
     }
 
     pub(crate) fn panel_opacity(&self) -> u8 {
-        self.background.panel_opacity().unwrap_or_else(|| {
-            let appearance = self.appearance();
-            if appearance.light && appearance.tone == crate::config::PaletteTone::Neutral {
-                // Reveal the single window-wide gradient behind workspace panes.
-                0
-            } else {
-                100
-            }
-        })
+        self.background.panel_opacity().unwrap_or(100)
     }
 
     pub(crate) fn import_background(&mut self, picker: bool) -> Task<Message> {
@@ -578,20 +570,15 @@ impl Settings {
         if self.entry == Some("高亮设置") {
             return self.highlights.view();
         }
-        row![
+        style::panel::workspace(row![
             self.sidebar(),
             container(style::panel::continuous(
                 self.workspace(paste, mcp, hosts, assistant),
                 HOSTS_PANEL,
             ))
-            .padding(iced::Padding { right: 8.0, ..iced::Padding::ZERO })
             .width(Fill)
             .height(Fill),
-        ]
-            .spacing(8)
-            .height(Fill)
-            .width(Fill)
-            .into()
+        ])
     }
 
     fn sidebar(&self) -> Element<'_, Message> {

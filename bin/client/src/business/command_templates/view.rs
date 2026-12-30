@@ -30,7 +30,8 @@ pub(super) fn render(state: &Commands) -> Element<'_, Message> {
         .into()
 }
 
-pub(super) fn picker(state: &Commands) -> Element<'_, Message> {
+pub(super) fn picker(state: &Commands, width: f32) -> Element<'_, Message> {
+    let compact = width < 300.0;
     let mut list = column![].spacing(3).width(Fill);
     let visible = state.visible();
     for snippet in &visible {
@@ -39,7 +40,20 @@ pub(super) fn picker(state: &Commands) -> Element<'_, Message> {
     if visible.is_empty() {
         list = list.push(caption("没有匹配的命令"));
     }
-    let mut body = column![
+    let heading: Element<'_, Message> = if compact {
+        column![
+            heading("命令库"),
+            row![
+                plain("收藏", Message::Filter(Filter::Favorites)),
+                plain("最近使用", Message::Filter(Filter::Recent)),
+                plain("全部命令", Message::Filter(Filter::Library)),
+            ]
+            .spacing(3)
+            .wrap(),
+        ]
+        .spacing(5)
+        .into()
+    } else {
         row![
             heading("命令库").width(Fill),
             plain("收藏", Message::Filter(Filter::Favorites)),
@@ -47,7 +61,11 @@ pub(super) fn picker(state: &Commands) -> Element<'_, Message> {
             plain("全部命令", Message::Filter(Filter::Library))
         ]
         .align_y(Center)
-        .spacing(3),
+        .spacing(3)
+        .into()
+    };
+    let mut body = column![
+        heading,
         field("搜索命令", &state.query, Message::Search),
         scrollable(list).height(Fill),
     ]
@@ -76,26 +94,28 @@ pub(super) fn picker(state: &Commands) -> Element<'_, Message> {
         if let Some(notice) = state.notice {
             body = body.push(caption(notice));
         }
-        body = body.push(
-            row![
-                action("复制", Message::Copy, state.ready(), false),
-                Space::new().width(Fill),
-                action(
-                    "粘贴到终端",
-                    Message::TerminalAction(false),
-                    state.ready(),
-                    false
-                ),
-                action(
-                    "直接执行",
-                    Message::TerminalAction(true),
-                    state.ready(),
-                    true
-                ),
-            ]
+        let actions = row![action("复制", Message::Copy, state.ready(), false)]
+            .extend((!compact).then(|| Space::new().width(Fill).into()))
+            .push(action(
+                "粘贴到终端",
+                Message::TerminalAction(false),
+                state.ready(),
+                false,
+            ))
+            .push(action(
+                "直接执行",
+                Message::TerminalAction(true),
+                state.ready(),
+                true,
+            ))
             .spacing(6)
-            .align_y(Center),
-        );
+            .align_y(Center);
+        let actions: Element<'_, Message> = if compact {
+            actions.wrap().into()
+        } else {
+            actions.into()
+        };
+        body = body.push(actions);
     }
     style::panel::pane(container(body).padding(12))
 }

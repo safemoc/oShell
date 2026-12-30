@@ -1,7 +1,7 @@
 use iced::{
     Border, ContentFit, Element, Fill, Length, Pixels, Size, Task, Theme, color, mouse,
     widget::{
-        Space, button, column, container, image, mouse_area, row, scrollable, stack, svg, tooltip,
+        Space, button, column, container, image, mouse_area, row, scrollable, stack, tooltip,
     },
     window::{self, Direction},
 };
@@ -9,7 +9,7 @@ use iced::{
 use super::{
     APP_NAME, Message, Page,
     style::{
-        ACCENT, ACCENT_SURFACE, BORDER, CLOSE_HOVER, FIELD, GOLD, Icon, MUTED, SIDEBAR,
+        ACCENT, ACCENT_SURFACE, BORDER, CLOSE_HOVER, FIELD, GOLD, Icon, MUTED, SIDEBAR, TEXT,
         caption, card, heading, icon, is_light, quiet, selected, status_dot::Light, surface,
     },
 };
@@ -22,7 +22,7 @@ pub(super) fn window_settings() -> window::Settings {
     let (width, height) = pixels.dimensions();
     window::Settings {
         size: Size::new(1400.0 + extra, 900.0 + extra),
-        min_size: Some(Size::new(720.0 + extra, 460.0 + extra)),
+        min_size: Some(Size::new(592.0 + extra, 364.0 + extra)),
         decorations: false,
         transparent: true,
         blur: true,
@@ -40,19 +40,22 @@ pub(super) fn window_settings() -> window::Settings {
 pub(super) fn application_style(theme: &Theme) -> iced::theme::Style {
     let palette = theme.palette();
     let background = if is_light(theme) {
-        // Keep z0 nearly white with just a hint of soft gray-violet.
-        // A little of the selected palette is retained for light presets.
-        let frost = color!(0xf1eff4);
+        // Cool frosted slate Z0 so pure-white Z3 cards lift crisply.
+        let frost = color!(0xedf2f7);
         iced::Color {
             r: frost.r * 0.85 + palette.background.r * 0.15,
             g: frost.g * 0.85 + palette.background.g * 0.15,
             b: frost.b * 0.85 + palette.background.b * 0.15,
-            a: 0.92,
+            a: 0.94,
         }
     } else {
+        // Deep midnight slate Z0 (#090e1a) so Z3 cards (#131b2e) elevate clearly.
+        let base = color!(0x090e1a);
         iced::Color {
+            r: base.r * 0.85 + palette.background.r * 0.15,
+            g: base.g * 0.85 + palette.background.g * 0.15,
+            b: base.b * 0.85 + palette.background.b * 0.15,
             a: 1.0,
-            ..palette.background
         }
     };
     iced::theme::Style {
@@ -228,8 +231,8 @@ fn interaction_background(
         return style;
     }
     match status {
-        button::Status::Hovered => style.with_background(color!(0xe3e3e3)),
-        button::Status::Pressed => style.with_background(color!(0xdddddd)),
+        button::Status::Hovered => style.with_background(color!(0xe2e8f0)),
+        button::Status::Pressed => style.with_background(color!(0xcbd5e1)),
         _ => style,
     }
 }
@@ -357,8 +360,9 @@ fn navigation_button(
     badge: usize,
 ) -> Element<'static, Message> {
     let expanded = progress > 0.0;
+    let icon_tint = if active { ACCENT } else { MUTED };
     let glyph: Element<'static, Message> = if badge == 0 {
-        icon(glyph, MUTED, NAVIGATION_ICON_SIZE).into()
+        icon(glyph, icon_tint, NAVIGATION_ICON_SIZE).into()
     } else {
         let badge = container(
             caption(badge.to_string())
@@ -368,7 +372,7 @@ fn navigation_button(
         .padding([0, 2])
         .style(|theme| surface(theme, ACCENT_SURFACE, 5));
         stack![
-            container(icon(glyph, MUTED, NAVIGATION_ICON_SIZE))
+            container(icon(glyph, icon_tint, NAVIGATION_ICON_SIZE))
                 .height(NAVIGATION_ICON_SIZE)
                 .center_y(NAVIGATION_ICON_SIZE),
             container(badge).width(Fill).align_x(iced::Right),
@@ -382,26 +386,20 @@ fn navigation_button(
         .align_y(iced::Center)
         .spacing(8);
     if progress == 1.0 {
-        content = content.push(caption(label));
+        content = content.push(if active {
+            heading(label)
+        } else {
+            caption(label).style(TEXT.text_style())
+        });
     }
     let entry = button(content)
         .width(Fill)
         .padding(padding)
         .style(move |theme, status| {
-            let style = quiet(theme, status);
-            if !active {
-                return interaction_background(theme, style, status);
+            if active {
+                return selected(theme, status);
             }
-            if is_light(theme) {
-                return interaction_background(theme, selected(theme, status), status);
-            }
-            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            let background = if hovered {
-                color!(0x37383c)
-            } else {
-                color!(0x303135)
-            };
-            interaction_background(theme, style.with_background(background), status)
+            interaction_background(theme, quiet(theme, status), status)
         })
         .on_press(action);
     if expanded {
@@ -475,15 +473,11 @@ fn footer_caption(value: String) -> Element<'static, Message> {
 /// Leave navigation and footer heights untouched; only the workspace ends
 /// above this separator, so navigation button coordinates remain stable.
 pub(super) fn workspace_footer_separator() -> Element<'static, Message> {
-    column![
-        Space::new().height(2),
-        container(Space::new())
-            .width(Fill)
-            .height(1)
-            .style(|theme| surface(theme, BORDER, 0)),
-    ]
-    .width(Fill)
-    .into()
+    container(Space::new())
+        .width(Fill)
+        .height(1)
+        .style(|theme| surface(theme, BORDER, 0))
+        .into()
 }
 
 fn theme_button(light: bool, recover_settings: bool) -> Element<'static, Message> {
@@ -524,14 +518,16 @@ pub(super) fn hidden_footer(light: bool) -> Element<'static, Message> {
         .into()
 }
 
-pub(super) fn hidden_frame(
+pub(super) fn hidden_frame<'a>(
+    page: Page,
     light: bool,
     navigation: Element<'static, Message>,
+    body: Element<'a, Message>,
     footer: Element<'static, Message>,
-) -> Element<'static, Message> {
+) -> Element<'a, Message> {
     let content = column![
-        titlebar(Page::Settings, None),
-        row![navigation, drag_region(Space::new().into())].height(Fill),
+        titlebar(page, None),
+        row![navigation, body].height(Fill),
         container(Space::new().height(1))
             .width(Fill)
             .style(|theme| surface(theme, BORDER, 0)),
@@ -542,13 +538,188 @@ pub(super) fn hidden_frame(
     window_frame(content.into(), light, None)
 }
 
+struct GlowStop {
+    offset: f32,
+    rgb: [f32; 3],
+    alpha: f32,
+}
+
+struct RadialGlow {
+    center: (f32, f32),
+    radius: (f32, f32),
+    stops: &'static [GlowStop],
+}
+
+impl RadialGlow {
+    fn sample(&self, x: f32, y: f32) -> ([f32; 3], f32) {
+        let dx = (x - self.center.0) / self.radius.0;
+        let dy = (y - self.center.1) / self.radius.1;
+        let t = (dx * dx + dy * dy).sqrt().min(1.0);
+        for pair in self.stops.windows(2) {
+            let [a, b] = pair else { continue };
+            if t <= b.offset {
+                let span = (b.offset - a.offset).max(f32::EPSILON);
+                let factor = ((t - a.offset) / span).clamp(0.0, 1.0);
+                let lerp = |u: f32, v: f32| u + (v - u) * factor;
+                return (
+                    [
+                        lerp(a.rgb[0], b.rgb[0]),
+                        lerp(a.rgb[1], b.rgb[1]),
+                        lerp(a.rgb[2], b.rgb[2]),
+                    ],
+                    lerp(a.alpha, b.alpha),
+                );
+            }
+        }
+        let last = self.stops.last().expect("radial glow stops");
+        (last.rgb, last.alpha)
+    }
+}
+
+const fn stop(offset: f32, hex: u32, alpha: f32) -> GlowStop {
+    GlowStop {
+        offset,
+        rgb: [
+            ((hex >> 16) & 0xff) as f32 / 255.0,
+            ((hex >> 8) & 0xff) as f32 / 255.0,
+            (hex & 0xff) as f32 / 255.0,
+        ],
+        alpha,
+    }
+}
+
+const DARK_GLOWS: &[RadialGlow] = &[
+    RadialGlow {
+        center: (60.0, 40.0),
+        radius: (1320.0, 960.0),
+        stops: &[
+            stop(0.0, 0x818cf8, 0.34),
+            stop(0.32, 0x6366f1, 0.20),
+            stop(0.68, 0x4f46e5, 0.08),
+            stop(1.0, 0x4f46e5, 0.0),
+        ],
+    },
+    RadialGlow {
+        center: (1040.0, 80.0),
+        radius: (1160.0, 860.0),
+        stops: &[
+            stop(0.0, 0x38bdf8, 0.28),
+            stop(0.38, 0x0ea5e9, 0.16),
+            stop(0.72, 0x0284c7, 0.05),
+            stop(1.0, 0x0284c7, 0.0),
+        ],
+    },
+    RadialGlow {
+        center: (160.0, 720.0),
+        radius: (1080.0, 820.0),
+        stops: &[
+            stop(0.0, 0xc084fc, 0.22),
+            stop(0.40, 0xa855f7, 0.12),
+            stop(0.75, 0x7e22ce, 0.04),
+            stop(1.0, 0x7e22ce, 0.0),
+        ],
+    },
+    RadialGlow {
+        center: (1060.0, 720.0),
+        radius: (1140.0, 840.0),
+        stops: &[
+            stop(0.0, 0x22c55e, 0.22),
+            stop(0.42, 0x14b8a6, 0.12),
+            stop(0.75, 0x0f766e, 0.04),
+            stop(1.0, 0x0f766e, 0.0),
+        ],
+    },
+];
+
+const LIGHT_GLOWS: &[RadialGlow] = &[
+    RadialGlow {
+        center: (60.0, 40.0),
+        radius: (1320.0, 960.0),
+        stops: &[
+            stop(0.0, 0x818cf8, 0.30),
+            stop(0.32, 0xa5b4fc, 0.18),
+            stop(0.68, 0xc7d2fe, 0.07),
+            stop(1.0, 0xc7d2fe, 0.0),
+        ],
+    },
+    RadialGlow {
+        center: (1040.0, 80.0),
+        radius: (1160.0, 860.0),
+        stops: &[
+            stop(0.0, 0x38bdf8, 0.28),
+            stop(0.38, 0x7dd3fc, 0.16),
+            stop(0.72, 0xbae6fd, 0.06),
+            stop(1.0, 0xbae6fd, 0.0),
+        ],
+    },
+    RadialGlow {
+        center: (160.0, 720.0),
+        radius: (1080.0, 820.0),
+        stops: &[
+            stop(0.0, 0xe879f9, 0.20),
+            stop(0.40, 0xf0abfc, 0.11),
+            stop(0.75, 0xf5d0fe, 0.04),
+            stop(1.0, 0xf5d0fe, 0.0),
+        ],
+    },
+    RadialGlow {
+        center: (1060.0, 720.0),
+        radius: (1140.0, 840.0),
+        stops: &[
+            stop(0.0, 0x2dd4bf, 0.24),
+            stop(0.42, 0x5eead4, 0.13),
+            stop(0.75, 0x99f6e4, 0.05),
+            stop(1.0, 0x99f6e4, 0.0),
+        ],
+    },
+];
+
+fn rasterize_backdrop(glows: &[RadialGlow]) -> image::Handle {
+    // A compact texture fits in a single GPU atlas slot and scales smoothly at any window size,
+    // avoiding full-window SVG re-rasterization and atlas fragmentation artifacts during resize.
+    const WIDTH: u32 = 256;
+    const HEIGHT: u32 = 192;
+    const BAYER: [[f32; 4]; 4] = [
+        [0.0, 8.0, 2.0, 10.0],
+        [12.0, 4.0, 14.0, 6.0],
+        [3.0, 11.0, 1.0, 9.0],
+        [15.0, 7.0, 13.0, 5.0],
+    ];
+
+    let mut rgba = Vec::with_capacity((WIDTH * HEIGHT * 4) as usize);
+    for y in 0..HEIGHT {
+        let vy = ((y as f32 + 0.5) / HEIGHT as f32) * 760.0;
+        for x in 0..WIDTH {
+            let vx = ((x as f32 + 0.5) / WIDTH as f32) * 1120.0;
+            let (mut pr, mut pg, mut pb, mut a) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+            for glow in glows {
+                let (rgb, ga) = glow.sample(vx, vy);
+                let inv = 1.0 - ga;
+                pr = rgb[0] * ga + pr * inv;
+                pg = rgb[1] * ga + pg * inv;
+                pb = rgb[2] * ga + pb * inv;
+                a = ga + a * inv;
+            }
+            let (r, g, b) = if a > 0.0 {
+                (pr / a, pg / a, pb / a)
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+            let dither = (BAYER[(y & 3) as usize][(x & 3) as usize] - 7.5) / 16.0;
+            let encode = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + dither).clamp(0.0, 255.0) as u8;
+            rgba.extend_from_slice(&[encode(r), encode(g), encode(b), encode(a)]);
+        }
+    }
+    image::Handle::from_rgba(WIDTH, HEIGHT, rgba)
+}
+
 fn window_backdrop(light: bool) -> Element<'static, Message> {
-    let asset = if light {
-        include_bytes!("../../assets/window-frost.svg").as_slice()
-    } else {
-        include_bytes!("../../assets/window-glow.svg").as_slice()
-    };
-    svg(svg::Handle::from_memory(asset))
+    static DARK: std::sync::LazyLock<image::Handle> =
+        std::sync::LazyLock::new(|| rasterize_backdrop(DARK_GLOWS));
+    static LIGHT: std::sync::LazyLock<image::Handle> =
+        std::sync::LazyLock::new(|| rasterize_backdrop(LIGHT_GLOWS));
+    let handle = if light { LIGHT.clone() } else { DARK.clone() };
+    image(handle)
         .width(Fill)
         .height(Fill)
         .content_fit(ContentFit::Fill)

@@ -44,7 +44,7 @@ pub(super) fn render(notes: &Notes) -> Element<'_, Message> {
         .into()
 }
 
-pub(super) fn terminal(notes: &Notes) -> Element<'_, Message> {
+pub(super) fn terminal(notes: &Notes, width: f32) -> Element<'_, Message> {
     let mut pane = column![].spacing(4).width(Fill).height(Fill);
     if let Some(message) = notes.storage_message {
         pane = pane.push(caption(message));
@@ -56,7 +56,7 @@ pub(super) fn terminal(notes: &Notes) -> Element<'_, Message> {
             .push(control("返回列表", Message::BackToList))
             .push(detail(notes));
     } else {
-        pane = pane.push(list(notes, &notes.visible(), 380.0));
+        pane = pane.push(list(notes, &notes.visible(), width));
     }
     style::panel::pane(container(pane).padding(6))
 }
