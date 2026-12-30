@@ -46,7 +46,7 @@ On Debian / Ubuntu, the application appears in the app menu as `oShell`, and its
 
 Under **Settings → General**, you can customize the light or dark theme, accent color, font, font size, and line height. Font-related changes take effect after restarting oShell.
 
-By default, the interface shows only the light bulb in the bottom-right corner. Left-click it to switch themes; right-click it or use the search shortcut (Ctrl+K by default, Cmd+K on macOS) to open settings and restore the rest of the interface under **General → Show application content**. Use the dismiss shortcut (Esc by default) to hide settings again. Existing terminal sessions keep running. The choice is saved in the configuration and included in system settings sync.
+The app opens to the host library. Use the left navigation to access its features, or open search with the search shortcut (Ctrl+K by default, Cmd+K on macOS). Click the light bulb in the bottom-right corner to switch themes.
 
 ## Where is your data stored?
 

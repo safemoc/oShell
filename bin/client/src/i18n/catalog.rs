@@ -1,10 +1,5 @@
 pub(super) static STRINGS: &[(&str, &str)] = &[
     ("搜索", "Search"),
-    ("显示应用内容", "Show application content"),
-    (
-        "关闭后只保留右下角灯泡，左键切换深浅；右键灯泡或使用搜索快捷键可重新打开设置，关闭弹层快捷键可再次隐藏设置。现有会话会继续运行。",
-        "When off, only the bottom-right light bulb remains. Left-click it to change the theme; right-click it or use the search shortcut to reopen settings. Use the dismiss shortcut to hide settings again. Existing sessions keep running.",
-    ),
     ("模型接口 · OpenAI 兼容", "Model API · OpenAI-compatible"),
     ("Base URL", "Base URL"),
     ("可使用任意 OpenAI Chat Completions 兼容服务。保留服务商要求的路径前缀（如 /v1）；远程接口使用 HTTPS。", "Use any OpenAI Chat Completions-compatible service. Include the provider path prefix (such as /v1). Use HTTPS for remote endpoints."),

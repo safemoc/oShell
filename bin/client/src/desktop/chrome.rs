@@ -9,8 +9,8 @@ use iced::{
 use super::{
     APP_NAME, Message, Page,
     style::{
-        ACCENT, ACCENT_SURFACE, BORDER, CLOSE_HOVER, FIELD, GOLD, Icon, MUTED, SIDEBAR, TEXT,
-        caption, card, heading, icon, is_light, quiet, selected, status_dot::Light, surface,
+        ACCENT, ACCENT_SURFACE, BORDER, CLOSE_HOVER, GOLD, Icon, MUTED, SIDEBAR, TEXT, caption,
+        card, heading, icon, is_light, quiet, selected, status_dot::Light, surface,
     },
 };
 
@@ -114,7 +114,7 @@ const TITLEBAR_HORIZONTAL_PADDING: f32 = 4.0;
 const TITLEBAR_LOGO_SIZE: u32 = 32;
 const TITLEBAR_HEIGHT: f32 = 32.0;
 
-pub(super) fn titlebar(page: Page, shortcut: Option<&str>) -> Element<'static, Message> {
+pub(super) fn titlebar() -> Element<'static, Message> {
     static LOGO: std::sync::LazyLock<image::Handle> = std::sync::LazyLock::new(|| {
         image::Handle::from_bytes(include_bytes!("../../assets/icons/32.png").as_slice())
     });
@@ -129,35 +129,11 @@ pub(super) fn titlebar(page: Page, shortcut: Option<&str>) -> Element<'static, M
     ]
     .align_y(iced::Center)
     .spacing(4);
-    let mut contents = row![drag_region(brand.into())];
-    if let Some(shortcut) = shortcut {
-        let search_label = match page {
-            Page::Settings => "搜索设置",
-            Page::CommandTemplates => "搜索命令",
-            Page::Notes => "搜索笔记",
-            Page::Ai => "搜索会话",
-            _ => "搜索主机",
-        };
-        let mut search_content = row![
-            icon(Icon::Search, MUTED, 15),
-            caption(search_label).width(Fill),
-        ];
-        if page.terminal().is_none() {
-            search_content = search_content.push(
-                container(caption(shortcut.to_owned()))
-                    .padding([1, 5])
-                    .style(|theme| surface(theme, SIDEBAR, 4)),
-            );
-        }
-        let search = button(search_content.align_y(iced::Center).spacing(8))
-            .padding([4, 8])
-            .width(308)
-            .style(|theme, status| interaction_background(theme, quiet(theme, status), status))
-            .on_press(Message::FocusSearch);
-        contents = contents.push(container(search).style(|theme| card(theme, FIELD, 7)));
-    }
-    contents = contents.push(drag_region(Space::new().into()));
-    contents = contents.push(window_controls());
+    let contents = row![
+        drag_region(brand.into()),
+        drag_region(Space::new().into()),
+        window_controls(),
+    ];
     let titlebar = container(contents.align_y(iced::Center))
         .height(TITLEBAR_HEIGHT)
         .width(Fill);
@@ -438,7 +414,7 @@ pub(super) fn footer(
         .push(footer_item(icon(Icon::Terminal, MUTED, 18)))
         .push(footer_item(footer_caption(format!("{sessions}会话活跃"))))
         .push(Space::new().width(Fill))
-        .push(theme_button(light, false))
+        .push(theme_button(light))
         .spacing(0)
         .align_y(iced::Center);
 
@@ -480,7 +456,7 @@ pub(super) fn workspace_footer_separator() -> Element<'static, Message> {
         .into()
 }
 
-fn theme_button(light: bool, recover_settings: bool) -> Element<'static, Message> {
+fn theme_button(light: bool) -> Element<'static, Message> {
     let (glyph, color, label) = if light {
         (Icon::BulbLit, GOLD, "深色")
     } else {
@@ -494,48 +470,14 @@ fn theme_button(light: bool, recover_settings: bool) -> Element<'static, Message
         })
         .style(quiet)
         .on_press(Message::ToggleTheme);
-    let control: Element<'static, Message> = if recover_settings {
-        mouse_area(button)
-            .on_right_press(Message::OpenHiddenSettings)
-            .into()
-    } else {
-        button.into()
-    };
     tooltip(
-        control,
+        button,
         container(caption(label))
             .padding(6)
             .style(|theme| card(theme, SIDEBAR, 5)),
         tooltip::Position::Top,
     )
     .into()
-}
-
-pub(super) fn hidden_footer(light: bool) -> Element<'static, Message> {
-    container(theme_button(light, true))
-        .align_x(iced::alignment::Horizontal::Right)
-        .width(Fill)
-        .into()
-}
-
-pub(super) fn hidden_frame<'a>(
-    page: Page,
-    light: bool,
-    navigation: Element<'static, Message>,
-    body: Element<'a, Message>,
-    footer: Element<'static, Message>,
-) -> Element<'a, Message> {
-    let content = column![
-        titlebar(page, None),
-        row![navigation, body].height(Fill),
-        container(Space::new().height(1))
-            .width(Fill)
-            .style(|theme| surface(theme, BORDER, 0)),
-        footer,
-    ]
-    .width(Fill)
-    .height(Fill);
-    window_frame(content.into(), light, None)
 }
 
 struct GlowStop {

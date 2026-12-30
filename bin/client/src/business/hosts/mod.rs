@@ -3,7 +3,7 @@ mod panel;
 mod route;
 mod view;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::system::credentials::identity::{self, PrivateKey};
 use iced::{
@@ -48,6 +48,7 @@ pub(crate) struct Library {
     refreshing_host_status: bool,
     probing_hosts: HashSet<i64>,
     collapsed: HashSet<i64>,
+    group_expansion: HashMap<i64, Animation<bool>>,
     collapsed_sections: HashSet<Option<i64>>,
     display: HostDisplay,
     selected_host: Option<i64>,
@@ -613,6 +614,7 @@ impl Library {
             refreshing_host_status: false,
             probing_hosts: HashSet::new(),
             collapsed: HashSet::new(),
+            group_expansion: HashMap::new(),
             collapsed_sections: HashSet::new(),
             display: HostDisplay::default(),
             selected_host: None,
@@ -1302,9 +1304,21 @@ impl Library {
                 }
             }
             Event::ToggleGroup(id) => {
-                if !self.collapsed.remove(&id) {
+                let was_collapsed = self.collapsed.contains(&id);
+                let expanded = if was_collapsed {
+                    self.collapsed.remove(&id);
+                    true
+                } else {
                     self.collapsed.insert(id);
-                }
+                    false
+                };
+                self.animation_frame = Instant::now();
+                let animation = self.group_expansion.entry(id).or_insert_with(|| {
+                    Animation::new(!was_collapsed)
+                        .duration(Duration::from_millis(200))
+                        .easing(Easing::EaseOutCubic)
+                });
+                animation.go_mut(expanded, self.animation_frame);
             }
             Event::ToggleSection(id) => {
                 if !self.collapsed_sections.remove(&id) {
@@ -1781,9 +1795,23 @@ impl Library {
             .map(|(_, started)| self.animation_frame.saturating_duration_since(started))
     }
 
+    pub(super) fn group_expand_progress(&self, id: i64) -> f32 {
+        if let Some(animation) = self.group_expansion.get(&id) {
+            animation.interpolate(0.0, 1.0, self.animation_frame)
+        } else if self.collapsed.contains(&id) {
+            0.0
+        } else {
+            1.0
+        }
+    }
+
     pub(crate) fn animations_running(&self) -> bool {
         self.new_host_animation.is_some()
             || self.details_visibility.is_animating(self.animation_frame)
+            || self
+                .group_expansion
+                .values()
+                .any(|animation| animation.is_animating(self.animation_frame))
             || (!self.checked_hosts.is_empty()
                 && self.batch_bar_entry.is_animating(self.animation_frame))
             || matches!(&self.dialog, Some(Dialog::Host(editor)) if
@@ -1795,6 +1823,8 @@ impl Library {
 
     pub(crate) fn advance_animations(&mut self, at: Instant) {
         self.animation_frame = self.animation_frame.max(at);
+        self.group_expansion
+            .retain(|_, animation| animation.is_animating(self.animation_frame));
         if self.new_host_animation.is_some_and(|(_, start)| {
             self.animation_frame.saturating_duration_since(start) >= NEW_HOST_ANIMATION
         }) {
@@ -2308,6 +2338,7 @@ impl Library {
                 if let Scope::Group(group) = &scope {
                     for id in self.inventory.ancestors(group).filter_map(|entry| entry.id) {
                         self.collapsed.remove(&id);
+                        self.group_expansion.remove(&id);
                     }
                 }
                 self.dialog = None;

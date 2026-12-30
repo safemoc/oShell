@@ -7,13 +7,24 @@ use crate::style::{
 use iced::{
     Center, Element, Fill, Length,
     widget::{
-        Space, checkbox, column, container, pick_list, row, rule, scrollable, text::Wrapping,
+        Space, checkbox, column, container, pick_list, responsive, row, rule, scrollable,
+        text::Wrapping,
     },
 };
 
 type View<'a> = Element<'a, Message>;
 
 pub(super) fn render(ws: &Workspace) -> View<'_> {
+    responsive(move |size| render_at_width(ws, size.width)).into()
+}
+
+fn render_at_width(ws: &Workspace, width: f32) -> View<'_> {
+    let sidebar_width = style::panel::sidebar_width(
+        width - style::panel::page_padding().x(),
+        192.0,
+        160.0,
+        192.0,
+    );
     let header = row![
         heading("连接")
             .size(style::type_size(style::Type::Section))
@@ -58,7 +69,7 @@ pub(super) fn render(ws: &Workspace) -> View<'_> {
     }
     let connections = style::panel::pane(
         container(column![header, scrollable(hosts).height(Fill)].spacing(8))
-            .width(192)
+            .width(sidebar_width)
             .padding(style::SPACE_MD)
             .height(Fill),
     );
@@ -108,6 +119,48 @@ pub(super) fn render(ws: &Workspace) -> View<'_> {
             .height(Fill),
     );
     style::panel::workspace(row![connections, main])
+}
+
+#[cfg(test)]
+#[test]
+fn connection_sidebar_shrinks_against_the_main_card() {
+    use iced::{
+        Font, Pixels, Renderer, Size,
+        advanced::{layout::Limits, renderer::Headless, widget::Tree},
+    };
+
+    let renderer = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(Renderer::new(
+            Font::DEFAULT,
+            Pixels(13.0),
+            Some("tiny-skia"),
+        ))
+        .unwrap();
+    let workspace = Workspace::default();
+    for (width, expected_sidebar) in [(1200.0, 192.0), (390.0, 182.0), (320.0, 160.0)] {
+        let mut view = render_at_width(&workspace, width);
+        let mut tree = Tree::new(view.as_widget());
+        let size = Size::new(width, 600.0);
+        let layout = view
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &Limits::new(size, size));
+        let [sidebar, main] = layout.children() else {
+            panic!("expected connection and workspace cards");
+        };
+        let (sidebar, main) = (sidebar.bounds(), main.bounds());
+        assert_eq!(sidebar.width, expected_sidebar);
+        assert_eq!(sidebar.x, style::panel::PAGE_INSET as f32);
+        assert_eq!(
+            main.x - sidebar.x - sidebar.width,
+            style::panel::PAGE_GAP as f32
+        );
+        assert_eq!(width - main.x - main.width, style::panel::PAGE_INSET as f32);
+        if width >= 368.0 {
+            assert!(main.width >= sidebar.width);
+        }
+    }
 }
 
 fn profile_form(edit: &Edit, enabled: bool) -> View<'_> {

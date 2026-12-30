@@ -70,8 +70,6 @@ struct Desktop {
     search: search::Search,
     quick_items: Vec<search::Item>,
     page: Page,
-    z3_preview: bool,
-    hidden_settings_open: bool,
     navigation: Animation<bool>,
     navigation_frame: Instant,
     footer_pulse: Option<(Instant, f32)>,
@@ -101,10 +99,6 @@ impl Page {
             Self::Terminal(id) => Some(id),
             _ => None,
         }
-    }
-
-    fn allowed(self, show_content: bool) -> bool {
-        show_content || self == Self::Settings
     }
 }
 
@@ -136,7 +130,6 @@ enum Message {
     WindowMaximized(bool),
     Terminal(terminal::Message),
     FocusSearch,
-    OpenHiddenSettings,
     Search(search::Message),
     Escape,
     ToggleNavigation,
@@ -151,11 +144,6 @@ impl Desktop {
             eprintln!("Could not finish an interrupted sync apply: {error}");
         }
         let settings = Settings::default();
-        let page = if settings.show_content() {
-            Page::Hosts
-        } else {
-            Page::Settings
-        };
         Self {
             #[cfg(any(windows, target_os = "macos"))]
             tray: None,
@@ -174,9 +162,7 @@ impl Desktop {
             settings,
             search: search::Search::default(),
             quick_items: Vec::new(),
-            page,
-            z3_preview: true,
-            hidden_settings_open: false,
+            page: Page::Hosts,
             navigation: style::sidebar_animation(),
             navigation_frame: Instant::now(),
             footer_pulse: None,
@@ -185,17 +171,6 @@ impl Desktop {
             tray_ready: false,
             hidden_to_tray: false,
             close_prompt: None,
-        }
-    }
-
-    fn in_z3_preview(&self) -> bool {
-        self.z3_preview || (!self.settings.show_content() && !self.hidden_settings_open)
-    }
-
-    fn z3_preview_page(&self) -> Page {
-        match self.page {
-            Page::Terminal(id) if self.terminals.has_session(id) => Page::Terminal(id),
-            _ => Page::Hosts,
         }
     }
 
@@ -336,9 +311,6 @@ impl Desktop {
                         task
                     }
                     hosts::Effect::OpenFiles(id) => {
-                        if !self.settings.show_content() {
-                            return Task::none();
-                        }
                         let Some(name) = self.hosts.host_name(id) else {
                             return Task::none();
                         };
@@ -362,10 +334,6 @@ impl Desktop {
                     }
                 };
             }
-            Message::ShowPage(page)
-                if !page.allowed(self.settings.show_content())
-                    && !(self.in_z3_preview()
-                        && matches!(page, Page::Hosts | Page::Terminal(_))) => {}
             Message::ShowPage(page) => {
                 if page != Page::Hosts {
                     self.hosts.cancel_new_host_animation();
@@ -652,12 +620,7 @@ impl Desktop {
                     self.notes.set_hosts(self.hosts.note_hosts());
                 }
                 crate::config::reload();
-                let was_showing_content = self.settings.show_content();
                 self.settings.reload_from_config();
-                if was_showing_content != self.settings.show_content() {
-                    self.hidden_settings_open = false;
-                }
-                let visibility = self.enforce_content_visibility();
                 if let Some(policy) = self.settings.take_imported_paste() {
                     self.terminals.apply_saved_paste_policy(policy);
                 }
@@ -669,7 +632,7 @@ impl Desktop {
                 let next = self.settings.appearance();
                 self.theme = style::theme_with_panel_opacity(next, self.settings.panel_opacity());
                 self.terminals.set_theme(next.light);
-                return Task::batch([task, visibility, self.sql.reload().map(Message::Sql)]);
+                return Task::batch([task, self.sql.reload().map(Message::Sql)]);
             }
             Message::Settings(settings::Message::MultilinePaste(policy)) => {
                 self.terminals.set_paste_policy(policy)
@@ -716,21 +679,6 @@ impl Desktop {
             }
             Message::Tray(tray::Action::Quit) => return iced::exit(),
             Message::Tray(action) => {
-                let hidden_target = match action {
-                    tray::Action::Open(page) => page != Page::Settings,
-                    tray::Action::NewTerminal => true,
-                    _ => false,
-                };
-                let action = if !self.settings.show_content() && hidden_target {
-                    tray::Action::Open(Page::Settings)
-                } else {
-                    action
-                };
-                if !self.settings.show_content()
-                    && matches!(action, tray::Action::Open(Page::Settings))
-                {
-                    self.open_hidden_settings();
-                }
                 return self.unhide_tray().chain(action.run());
             }
             #[cfg(any(windows, target_os = "macos"))]
@@ -768,20 +716,6 @@ impl Desktop {
                     self.refresh_file_connection(),
                 ]);
             }
-            Message::FocusSearch if self.z3_preview && self.close_prompt.is_none() => {
-                self.z3_preview = false;
-                if !self.settings.show_content() {
-                    self.open_hidden_settings();
-                } else {
-                    return self.update(Message::FocusSearch);
-                }
-            }
-            Message::FocusSearch | Message::OpenHiddenSettings
-                if !self.settings.show_content() =>
-            {
-                self.open_hidden_settings();
-            }
-            Message::OpenHiddenSettings => {}
             Message::FocusSearch
                 if self.terminals.has_prompt()
                     || self.terminals.has_paste_prompt()
@@ -790,32 +724,7 @@ impl Desktop {
                 self.quick_items = self.search_items();
                 return self.search.open().map(Message::Search);
             }
-            Message::Search(_) if !self.settings.show_content() => {}
             Message::Search(message) => return self.search_update(message),
-            Message::Escape if !self.settings.show_content() => {
-                if self.close_prompt.is_some() {
-                    self.close_prompt = None;
-                } else if self.hidden_settings_open {
-                    self.settings.leave();
-                    self.assistant.reset_connection_editor();
-                    self.hidden_settings_open = false;
-                } else if self.page.terminal().is_some() {
-                    if self.terminals.dismiss_process_menu() {
-                    } else if self.terminals.renaming() {
-                        return self.update(Message::Terminal(terminal::Message::TabRenameCancel));
-                    } else if self.terminals.has_paste_prompt() {
-                        self.terminals.discard_paste();
-                    } else if self.terminals.has_prompt() {
-                        return self.update(Message::Terminal(terminal::Message::CancelSshPrompt));
-                    } else if self.terminals.open_drawer() == Some(terminal::Drawer::Files)
-                        && self.drawer_files.has_independent()
-                    {
-                        self.drawer_files.cancel_independent();
-                    }
-                } else {
-                    self.hosts.dismiss();
-                }
-            }
             Message::Escape if self.search.is_open() => self.search.close(),
             Message::Escape
                 if self.page.terminal().is_some() && self.terminals.dismiss_process_menu() => {}
@@ -933,12 +842,7 @@ impl Desktop {
         }
         let old_visibility = config::ai_visibility();
         let was_ai_connection_open = self.settings.ai_connection_open();
-        let was_showing_content = self.settings.show_content();
         self.settings.update(message);
-        if was_showing_content != self.settings.show_content() {
-            self.hidden_settings_open = false;
-        }
-        let visibility = self.enforce_content_visibility();
         self.assistant.apply_mode(config::ai_mode());
         if config::ai_visibility() != old_visibility {
             self.assistant.hide_execution_log();
@@ -962,30 +866,9 @@ impl Desktop {
             self.assistant.reset_connection_editor();
         }
         if !was_ai_connection_open && ai_connection_open {
-            return Task::batch([
-                visibility,
-                self.assistant.load_connection().map(Message::Assistant),
-            ]);
-        }
-        visibility
-    }
-
-    fn enforce_content_visibility(&mut self) -> Task<Message> {
-        if self.settings.show_content() {
-            return Task::none();
-        }
-        self.search.close();
-        self.quick_items.clear();
-        if self.page != Page::Settings {
-            self.settings.update(settings::Message::Open("显示应用内容"));
-            return self.update(Message::ShowPage(Page::Settings));
+            return self.assistant.load_connection().map(Message::Assistant);
         }
         Task::none()
-    }
-
-    fn open_hidden_settings(&mut self) {
-        self.settings.update(settings::Message::Open("显示应用内容"));
-        self.hidden_settings_open = true;
     }
 
     fn sync_drawer_files(&mut self, reconnect: bool) -> Task<Message> {
@@ -1210,12 +1093,6 @@ impl Desktop {
     }
 
     fn navigate_terminal(&mut self, navigation: Navigation) -> Task<Message> {
-        if !self.settings.show_content()
-            && !self.in_z3_preview()
-            && !matches!(navigation, Navigation::Stay)
-        {
-            return Task::none();
-        }
         if self.page == Page::Settings && !matches!(navigation, Navigation::Stay) {
             self.settings.leave();
         }
@@ -1302,10 +1179,8 @@ impl Desktop {
             subscriptions
                 .push(iced::time::every(Duration::from_millis(64)).map(Message::FooterPulse));
         }
-        let showing_hosts = self.page == Page::Hosts
-            || (self.in_z3_preview() && self.page.terminal().is_none());
         if self.navigation.is_animating(self.navigation_frame)
-            || (showing_hosts && self.hosts.animations_running())
+            || (self.page == Page::Hosts && self.hosts.animations_running())
             || (self.page.terminal().is_some() && self.terminals.monitor_animating())
         {
             subscriptions
@@ -1352,6 +1227,20 @@ impl Desktop {
             self.ai_sql_target(),
         );
         style::panel::workspace(row![chat]).into()
+    }
+
+    fn files_workspace(&self) -> Element<'_, Message> {
+        self.files
+            .view(
+                self.hosts
+                    .file_hosts()
+                    .map(|(id, name)| files::HostChoice {
+                        id,
+                        name: name.to_owned(),
+                    })
+                    .collect(),
+            )
+            .map(Message::Files)
     }
 
     fn note_host(&self) -> Option<&str> {
@@ -1685,99 +1574,7 @@ impl Desktop {
 
     fn view(&self) -> Element<'_, Message> {
         let light = style::is_light(&self.theme);
-        let shortcut = self
-            .settings
-            .shortcuts()
-            .text(crate::shortcuts::Action::Search);
         let status_elapsed = self.footer_pulse.map_or(0.0, |(_, elapsed)| elapsed);
-        if self.in_z3_preview() {
-            let preview_page = self.z3_preview_page();
-            let navigation = chrome::navigation(
-                preview_page,
-                self.navigation.value(),
-                self.navigation.interpolate(0.0, 1.0, self.navigation_frame),
-                self.terminals.count(),
-                true,
-            );
-            let page = match preview_page {
-                Page::Terminal(id) => self
-                    .terminals
-                    .view(
-                        id,
-                        &self.commands,
-                        self.settings.shortcuts().terminal(),
-                        Message::Terminal,
-                        [
-                            self.terminal_drawer(self.terminals.outgoing_drawer()),
-                            self.terminal_drawer(Some(self.terminals.drawer())),
-                        ],
-                    )
-                    .unwrap_or_else(|| self.hosts.view(status_elapsed).map(Message::Hosts)),
-                _ => self.hosts.view(status_elapsed).map(Message::Hosts),
-            };
-            let body = if let Some(error) = self.terminals.error_view() {
-                column![error.map(Message::Terminal), page]
-                    .width(Fill)
-                    .height(Fill)
-                    .into()
-            } else {
-                page
-            };
-            let footer = chrome::footer(
-                self.hosts.counts(),
-                self.terminals.count(),
-                light,
-                status_elapsed,
-            );
-            let shell = chrome::hidden_frame(preview_page, light, navigation, body, footer);
-            let shell = if let Some(prompt) = self.terminals.prompt_view() {
-                stack![shell, prompt.map(Message::Terminal)].into()
-            } else if let Some(prompt) = self.terminals.paste_prompt_view() {
-                stack![shell, prompt.map(Message::Terminal)].into()
-            } else {
-                shell
-            };
-            let shell = if let Some(prompt) = self.close_prompt {
-                stack![shell, prompt.view()].into()
-            } else {
-                shell
-            };
-            let surface = chrome::window_surface(shell, self.maximized);
-            return crate::business::terminal::click_outside::commit_on_outside(
-                surface,
-                self.terminals.renaming(),
-                self.terminals.rename_click_flag(),
-                Message::Terminal(terminal::Message::TabRenameCommit),
-            );
-        }
-        let mut layout = column![chrome::titlebar(
-            self.page,
-            self.settings.show_content().then_some(shortcut),
-        )]
-        .width(Fill)
-        .height(Fill);
-        if !self.settings.show_content() {
-            let settings = self
-                .settings
-                .view(
-                    self.terminals.paste_policy(),
-                    &self.mcp,
-                    self.hosts.mcp_hosts(),
-                    &self.assistant,
-                )
-                .map(Message::Settings);
-            let shell = chrome::window_frame(
-                layout.push(settings).push(chrome::hidden_footer(light)).into(),
-                light,
-                None,
-            );
-            let shell = if let Some(prompt) = self.close_prompt {
-                stack![shell, prompt.view()].into()
-            } else {
-                shell
-            };
-            return chrome::window_surface(shell, self.maximized);
-        }
         let footer = chrome::footer(
             self.hosts.counts(),
             self.terminals.count(),
@@ -1785,9 +1582,6 @@ impl Desktop {
             status_elapsed,
         );
 
-        if let Some(error) = self.terminals.error_view() {
-            layout = layout.push(error.map(Message::Terminal));
-        }
         let page = match self.page {
             Page::Hosts => self.hosts.view(status_elapsed).map(Message::Hosts),
             Page::Settings => self
@@ -1807,42 +1601,41 @@ impl Desktop {
                     ],
                 )
                 .unwrap_or_else(|| self.hosts.view(status_elapsed).map(Message::Hosts)),
-            Page::Files => self
-                .files
-                .view(
-                    self.hosts
-                        .file_hosts()
-                        .map(|(id, name)| files::HostChoice {
-                            id,
-                            name: name.to_owned(),
-                        })
-                        .collect(),
-                )
-                .map(Message::Files),
+            Page::Files => self.files_workspace(),
             Page::CommandTemplates => self.commands.view().map(Message::Commands),
             Page::Notes => self.notes.view().map(Message::Notes),
             Page::Sql => self.sql.view().map(Message::Sql),
             Page::Ai => self.ai_workspace(),
             Page::Plugins => self.tools.view().map(Message::Tools),
         };
-        let body = column![page, chrome::workspace_footer_separator()].width(Fill).height(Fill);
+        let body = if let Some(error) = self.terminals.error_view() {
+            column![error.map(Message::Terminal), page]
+                .width(Fill)
+                .height(Fill)
+                .into()
+        } else {
+            page
+        };
         let shell = chrome::window_frame(
-            layout
-                .push(
-                    row![
-                        chrome::navigation(
-                            self.page,
-                            self.navigation.value(),
-                            self.navigation.interpolate(0.0, 1.0, self.navigation_frame),
-                            self.terminals.count(),
-                            true,
-                        ),
-                        body,
-                    ]
-                    .height(Fill),
-                )
-                .push(footer)
-                .into(),
+            column![
+                chrome::titlebar(),
+                row![
+                    chrome::navigation(
+                        self.page,
+                        self.navigation.value(),
+                        self.navigation.interpolate(0.0, 1.0, self.navigation_frame),
+                        self.terminals.count(),
+                        true,
+                    ),
+                    body,
+                ]
+                .height(Fill),
+                chrome::workspace_footer_separator(),
+                footer,
+            ]
+            .width(Fill)
+            .height(Fill)
+            .into(),
             light,
             self.settings.background_layer(),
         );
@@ -1943,4 +1736,141 @@ fn send_template_after(
         },
         move |value| Message::SendTemplate(id, value, execute, retries),
     )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn actual_workspace_ignores_legacy_hidden_setting_and_opens_every_page() {
+    const CHILD: &str = "OSHELL_TEST_ACTUAL_WORKSPACE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = root.path().join("config");
+        let app_config = config_dir.join(crate::system::PROFILE.directory);
+        std::fs::create_dir_all(&app_config).unwrap();
+        std::fs::write(
+            app_config.join("config.toml"),
+            "[ui]\nshow_content = false\n",
+        )
+        .unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "desktop::actual_workspace_ignores_legacy_hidden_setting_and_opens_every_page",
+            ])
+            .env(CHILD, root.path())
+            .env("XDG_CONFIG_HOME", &config_dir)
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}", root.path().join("no-dbus").display()),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "isolated workspace test failed:\n{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr),
+        );
+        return;
+    }
+
+    let root = std::path::PathBuf::from(std::env::var_os(CHILD).unwrap());
+    assert!(root.starts_with(std::env::temp_dir()));
+    assert_eq!(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        Some(root.join("config").into())
+    );
+    assert_eq!(
+        std::env::var_os("XDG_DATA_HOME"),
+        Some(root.join("data").into())
+    );
+
+    use iced::{
+        Font, Renderer, Size,
+        advanced::{layout::Limits, renderer::Headless, widget::Tree},
+    };
+    let mut app = Desktop::new();
+    assert_eq!(app.page, Page::Hosts);
+    let renderer = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(Renderer::new(
+            Font::DEFAULT,
+            Pixels(13.0),
+            Some("tiny-skia"),
+        ))
+        .expect("headless renderer");
+    for page in [
+        Page::Files,
+        Page::CommandTemplates,
+        Page::Notes,
+        Page::Sql,
+        Page::Ai,
+        Page::Plugins,
+        Page::Hosts,
+        Page::Settings,
+    ] {
+        drop(app.update(Message::ShowPage(page)));
+        assert_eq!(app.page, page);
+        let mut view = app.view();
+        let mut tree = Tree::new(view.as_widget());
+        let size = Size::new(800.0, 600.0);
+        view.as_widget_mut()
+            .layout(&mut tree, &renderer, &Limits::new(size, size));
+    }
+    drop(app.update(Message::FocusSearch));
+    assert!(app.search.is_open());
+    drop(app.update(Message::Escape));
+    assert!(!app.search.is_open());
+}
+
+#[cfg(test)]
+#[test]
+fn command_and_note_cards_follow_workspace_spacing() {
+    use iced::{
+        Font, Renderer, Size,
+        advanced::{layout::Limits, renderer::Headless, widget::Tree},
+    };
+
+    fn check<'a, M: 'a>(mut page: Element<'a, M>, renderer: &Renderer, size: Size) {
+        let mut tree = Tree::new(page.as_widget());
+        let layout = page
+            .as_widget_mut()
+            .layout(&mut tree, renderer, &Limits::new(size, size));
+        let [first, second, third] = layout.children() else {
+            panic!("expected three workspace cards");
+        };
+        let cards = [first.bounds(), second.bounds(), third.bounds()];
+        let inset = style::panel::PAGE_INSET as f32;
+        let gap = style::panel::PAGE_GAP as f32;
+        assert!((cards[0].x - inset).abs() < 0.01);
+        assert!((size.width - cards[2].x - cards[2].width - inset).abs() < 0.01);
+        for card in cards {
+            assert!((card.y - inset).abs() < 0.01);
+            assert!((size.height - card.y - card.height - inset).abs() < 0.01);
+        }
+        for pair in cards.windows(2) {
+            assert!((pair[1].x - pair[0].x - pair[0].width - gap).abs() < 0.01);
+        }
+    }
+
+    let renderer = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(Renderer::new(
+            Font::DEFAULT,
+            Pixels(13.0),
+            Some("tiny-skia"),
+        ))
+        .expect("headless renderer");
+    let mut commands = command_templates::Commands::default();
+    let mut notes = notes::Notes::default();
+    for width in [552.0, 1200.0] {
+        drop(commands.update(command_templates::Message::Resize(width)));
+        drop(notes.update(notes::Message::Resize(width)));
+        let size = Size::new(width, 700.0);
+        check(commands.view(), &renderer, size);
+        check(notes.view(), &renderer, size);
+    }
 }

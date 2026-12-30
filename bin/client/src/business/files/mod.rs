@@ -399,22 +399,10 @@ impl Files {
     pub(crate) fn view(&self, hosts: Vec<HostChoice>) -> Element<'_, Message> {
         let wide = self.width >= 880.0;
         let narrow = self.width < 560.0;
-        let transfer = column![
-            icon(Icon::Chevron, MUTED, 13),
-            icon(Icon::ChevronLeft, MUTED, 13),
-        ]
-        .spacing(14);
-        let middle = container(transfer)
-            .center_y(Fill)
-            .width(if narrow { 12 } else { 22 });
-        let content = row![
+        let content = style::panel::workspace(row![
             self.local_pane(wide, narrow, false),
-            middle,
             self.remote_pane(hosts, wide, narrow, false)
-        ]
-        .padding(style::panel::page_padding())
-        .width(Fill)
-        .height(Fill);
+        ]);
         let base: Element<'_, Message> = sensor(content)
             .on_show(|s| Message::Resize(s.width))
             .on_resize(|s| Message::Resize(s.width))
@@ -863,6 +851,53 @@ fn modified(time: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_cards_follow_workspace_insets_and_gap() {
+        use iced::{
+            Font, Pixels, Renderer, Size,
+            advanced::{layout::Limits, renderer::Headless, widget::Tree},
+        };
+
+        let renderer = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(Renderer::new(
+                Font::DEFAULT,
+                Pixels(13.0),
+                Some("tiny-skia"),
+            ))
+            .expect("headless renderer");
+        for width in [600.0, 1200.0] {
+            let files = Files {
+                width,
+                ..Files::default()
+            };
+            let mut view = files.view(Vec::new());
+            let mut tree = Tree::new(view.as_widget());
+            let size = Size::new(width, 700.0);
+            let layout =
+                view.as_widget_mut()
+                    .layout(&mut tree, &renderer, &Limits::new(size, size));
+            let [local, remote] = layout.children() else {
+                panic!("expected local and remote cards");
+            };
+            let (local, remote) = (local.bounds(), remote.bounds());
+            assert_eq!(local.x, style::panel::PAGE_INSET as f32);
+            assert_eq!(local.y, style::panel::PAGE_INSET as f32);
+            assert_eq!(
+                remote.x - local.x - local.width,
+                style::panel::PAGE_GAP as f32
+            );
+            assert_eq!(
+                width - remote.x - remote.width,
+                style::panel::PAGE_INSET as f32
+            );
+            assert_eq!(local.height, 700.0 - 2.0 * style::panel::PAGE_INSET as f32);
+            assert_eq!(remote.height, local.height);
+        }
+    }
+
     #[test]
     fn file_manager_starts_at_home_and_remote_selection_does_not_change_local_path() {
         let mut files = Files::default();

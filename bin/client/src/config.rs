@@ -230,6 +230,7 @@ struct RendererPreferences {
 #[serde(default)]
 struct UiPreferences {
     language: crate::i18n::Language,
+    // Retained for compatibility with older configuration files and sync snapshots.
     show_content: bool,
 }
 
@@ -301,18 +302,6 @@ pub(crate) fn save_language(language: crate::i18n::Language) -> Result<(), Box<d
             toml::Value::try_from(language).expect("language serializes"),
         );
     })
-}
-
-pub(crate) fn show_content() -> bool {
-    startup().ui.show_content
-}
-
-pub(crate) fn save_show_content(show: bool) -> Result<(), Box<dyn Error>> {
-    save("ui", |values| {
-        values.insert("show_content".into(), show.into());
-    })?;
-    reload();
-    Ok(())
 }
 
 pub(crate) fn save_close_behavior(behavior: CloseBehavior) -> Result<(), Box<dyn Error>> {
@@ -770,7 +759,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn application_content_visibility_defaults_to_hidden_and_persists() {
+    fn legacy_content_visibility_preference_remains_readable() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         fs::write(&path, "[ui]\nlanguage = 'english'\n[external]\nkeep = true\n").unwrap();
@@ -793,7 +782,7 @@ mod tests {
     }
 
     #[test]
-    fn application_content_visibility_survives_sync_and_older_preferences() {
+    fn legacy_content_visibility_survives_sync_and_older_preferences() {
         let old: SystemSection = toml::from_str("[ui]\nlanguage = 'english'\n").unwrap();
         assert!(!old.ui.show_content);
 

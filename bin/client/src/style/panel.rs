@@ -27,6 +27,19 @@ pub(crate) fn page_padding() -> iced::Padding {
     iced::padding::all(PAGE_INSET)
 }
 
+/// Keep the main card at least as wide as the sidebar while space permits.
+pub(crate) fn sidebar_width(
+    inner_width: f32,
+    preferred: f32,
+    minimum: f32,
+    main_minimum: f32,
+) -> f32 {
+    let available = (inner_width - PAGE_GAP as f32).max(0.0);
+    (available / 2.0)
+        .min(available - main_minimum)
+        .clamp(minimum, preferred)
+}
+
 pub(crate) fn workspace<'a, Message: 'a>(panes: Row<'a, Message>) -> Element<'a, Message> {
     panes
         .spacing(PAGE_GAP)
@@ -503,6 +516,16 @@ fn content_fill(role: UiColor, theme: &Theme, continuous: bool) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_shrinks_with_the_main_card_and_respects_its_minimum() {
+        assert_eq!(sidebar_width(900.0, 280.0, 192.0, 192.0), 280.0);
+        assert_eq!(sidebar_width(508.0, 280.0, 192.0, 192.0), 250.0);
+        assert_eq!(sidebar_width(392.0, 280.0, 192.0, 192.0), 192.0);
+        assert_eq!(sidebar_width(300.0, 280.0, 192.0, 192.0), 192.0);
+        assert_eq!(sidebar_width(380.0, 192.0, 160.0, 192.0), 180.0);
+        assert_eq!(sidebar_width(350.0, 192.0, 160.0, 192.0), 160.0);
+    }
 
     #[test]
     fn window_gradient_shows_through_panes_but_not_cards() {

@@ -1,6 +1,7 @@
 use std::fmt;
 
 mod connection_icons;
+mod group_badge;
 mod host_editor;
 mod overlays;
 mod slide_in;
@@ -38,6 +39,21 @@ const CONTENT_INSET: u32 = 20;
 const HEADER_TOP: u32 = 20;
 const ACTION_TOP: u32 = 6;
 const ACTION_HEIGHT: u32 = 38;
+const SIDEBAR_INSET: u16 = 8;
+const SIDEBAR_SECTION_GAP: u32 = 16;
+const SIDEBAR_FOOTER_GAP: u32 = 8;
+const SIDEBAR_ITEM_GAP: u32 = 2;
+const SIDEBAR_SECTION_HEIGHT: u32 = 40;
+const SIDEBAR_ITEM_HEIGHT: u32 = 32;
+const SIDEBAR_ROW_PAD_X: u16 = 8;
+const SIDEBAR_ROW_PAD_X_COMPACT: u16 = 6;
+const SIDEBAR_ROW_SPACING: u32 = 8;
+const SIDEBAR_ROW_SPACING_COMPACT: u32 = 6;
+const SIDEBAR_GROUP_INDENT: usize = 12;
+const SIDEBAR_GROUP_BADGE_SIZE: u32 = 16;
+const SIDEBAR_GROUP_BADGE_GAP: u32 = 7;
+const SIDEBAR_ACTION_GAP: u32 = 4;
+const SIDEBAR_ACTION_SIZE: u32 = 24;
 const FAVORITE_BLUE: UiColor = UiColor::new(color!(0x60a5fa), color!(0x2563eb));
 const CHECKBOX_SIZE: u32 = 16;
 const CONTEXT_MENU_WIDTH: u32 = 224;
@@ -240,16 +256,30 @@ impl Library {
                 compact,
             )
         };
+        let row_pad_x = if compact {
+            SIDEBAR_ROW_PAD_X_COMPACT
+        } else {
+            SIDEBAR_ROW_PAD_X
+        };
         let library = column![
-            container(section_heading("主机库")).padding([4, 10]),
+            container(section_heading("主机库"))
+                .padding([0, row_pad_x])
+                .width(Fill)
+                .height(SIDEBAR_SECTION_HEIGHT)
+                .align_y(iced::Center),
             collection_row(Icon::Server, Collection::All),
             collection_row(Icon::Star, Collection::Favorites),
             collection_row(Icon::Clock, Collection::Recent),
             collection_row(Icon::Offline, Collection::Offline),
         ]
-        .spacing(4);
-        let mut groups =
-            column![section_title("分组", Category::Group, self.store.is_some())].spacing(4);
+        .spacing(SIDEBAR_ITEM_GAP);
+        let mut groups = column![section_title(
+            "分组",
+            Category::Group,
+            self.store.is_some(),
+            row_pad_x,
+        )]
+        .spacing(SIDEBAR_ITEM_GAP);
         let ungrouped = Group::ungrouped();
         for (group, depth) in self
             .inventory
@@ -257,18 +287,30 @@ impl Library {
             .into_iter()
             .chain([(&ungrouped, 0)])
         {
-            if self
+            let visibility = self
                 .inventory
                 .ancestors(group)
                 .skip(1)
-                .any(|parent| parent.id.is_some_and(|id| self.collapsed.contains(&id)))
-            {
+                .filter_map(|parent| parent.id)
+                .map(|id| self.group_expand_progress(id))
+                .fold(1.0_f32, f32::min);
+            if visibility <= 0.001 {
                 continue;
             }
-            groups = groups.push(self.group_row(group, depth, compact));
+            let row = self.group_row(group, depth, compact);
+            groups = groups.push(if visibility < 0.999 {
+                slide_in::view(row, visibility)
+            } else {
+                row
+            });
         }
-        let mut tags =
-            column![section_title("标签", Category::Tag, self.store.is_some())].spacing(4);
+        let mut tags = column![section_title(
+            "标签",
+            Category::Tag,
+            self.store.is_some(),
+            row_pad_x,
+        )]
+        .spacing(SIDEBAR_ITEM_GAP);
         for tag in &self.inventory.tags {
             let count = all.iter().filter(|host| host.tags.contains(tag)).count();
             let scope = Scope::Tag(tag.clone());
@@ -282,7 +324,12 @@ impl Library {
             ));
         }
         if self.inventory.tags.is_empty() {
-            tags = tags.push(container(caption("暂无标签")).padding([8, 10]));
+            tags = tags.push(
+                container(caption("暂无标签"))
+                    .padding([0, row_pad_x])
+                    .height(SIDEBAR_ITEM_HEIGHT)
+                    .align_y(iced::Center),
+            );
         }
         let credentials = Self::navigation_row(
             Icon::Key,
@@ -292,10 +339,13 @@ impl Library {
             Event::ShowCredentials,
             compact,
         );
-        let navigation = panel_scroll(column![library, groups, tags].spacing(16), compact);
+        let navigation = panel_scroll(
+            column![library, groups, tags].spacing(SIDEBAR_SECTION_GAP),
+            compact,
+        );
         container(panel::view(
-            container(column![navigation, credentials].spacing(12))
-                .padding([12, if compact { 4 } else { 12 }])
+            container(column![navigation, credentials].spacing(SIDEBAR_FOOTER_GAP))
+                .padding([SIDEBAR_INSET, if compact { 4 } else { SIDEBAR_INSET }])
                 .width(Fill)
                 .height(Fill)
                 .into(),
@@ -318,7 +368,7 @@ impl Library {
                 .width(Fill)
                 .wrapping(text::Wrapping::WordOrGlyph)
         } else {
-            caption(label)
+            ui_text(label)
                 .width(Fill)
                 .wrapping(text::Wrapping::WordOrGlyph)
         };
@@ -326,29 +376,34 @@ impl Library {
             icon(glyph, if active { ACCENT } else { MUTED }, 15),
             label_text,
         ]
-        .spacing(if compact { 6 } else { 8 })
+        .spacing(if compact {
+            SIDEBAR_ROW_SPACING_COMPACT
+        } else {
+            SIDEBAR_ROW_SPACING
+        })
         .align_y(iced::Center);
         if let Some(count) = count {
-            content = content.push(
-                container(
-                    caption(count.to_string())
-                        .size(crate::style::type_size(crate::style::Type::Small))
-                        .style(if active {
-                            ACCENT.text_style()
-                        } else {
-                            MUTED.text_style()
-                        }),
-                )
-                .padding([1, 6])
-                .style(move |theme| surface(theme, if active { ACCENT_SURFACE } else { PANEL }, 6)),
-            );
+            content = content.push(sidebar_count_badge(count, active));
         }
-        button(content)
-            .padding([8, if compact { 6 } else { 10 }])
-            .width(Fill)
-            .style(if active { selected } else { quiet })
-            .on_press(Message(event))
-            .into()
+        button(
+            container(content)
+                .width(Fill)
+                .height(Fill)
+                .align_y(iced::Center),
+        )
+        .padding([
+            0,
+            if compact {
+                SIDEBAR_ROW_PAD_X_COMPACT
+            } else {
+                SIDEBAR_ROW_PAD_X
+            },
+        ])
+        .width(Fill)
+        .height(SIDEBAR_ITEM_HEIGHT)
+        .style(if active { selected } else { quiet })
+        .on_press(Message(event))
+        .into()
     }
 
     fn group_row(&self, group: &Group, depth: usize, compact: bool) -> View<'static> {
@@ -363,48 +418,79 @@ impl Library {
             .iter()
             .filter(|host| self.inventory.in_group(host, group))
             .count();
-        let indent = if compact { 8 } else { 12 };
-        let mut items =
-            row![Space::new().width((depth.min(7) * indent) as u32)].align_y(iced::Center);
-        if let Some(id) = group.id
-            && self
-                .inventory
+        let color = group_color(group.color);
+        let toggle_id = group.id.filter(|&id| {
+            self.inventory
                 .groups
                 .iter()
                 .any(|entry| entry.parent_id == Some(id))
-        {
-            let mark = if self.collapsed.contains(&id) {
-                "›"
-            } else {
-                "⌄"
-            };
-            items = items.push(
-                button(ui_text(mark).align_x(iced::Center).width(Fill))
-                    .style(quiet)
-                    .padding([2, 0])
-                    .width(14)
-                    .on_press(Message(Event::ToggleGroup(id))),
-            );
-        }
-        items
-            .push(
-                button(
+        });
+        let badge: View<'static> = if let Some(id) = toggle_id {
+            let expand_progress = self.group_expand_progress(id);
+            button(group_badge::chevron(color, expand_progress, active))
+                .style(|_, _| button::Style::default())
+                .padding(0)
+                .width(SIDEBAR_GROUP_BADGE_SIZE)
+                .height(SIDEBAR_GROUP_BADGE_SIZE)
+                .on_press(Message(Event::ToggleGroup(id)))
+                .into()
+        } else {
+            container(group_badge::dot(color, active))
+                .width(SIDEBAR_GROUP_BADGE_SIZE)
+                .height(SIDEBAR_GROUP_BADGE_SIZE)
+                .into()
+        };
+        let name_text = if active {
+            raw_heading(group.name.clone())
+                .width(Fill)
+                .wrapping(text::Wrapping::WordOrGlyph)
+        } else {
+            raw_text(group.name.clone())
+                .width(Fill)
+                .wrapping(text::Wrapping::WordOrGlyph)
+        };
+        row![
+            Space::new().width((depth.min(7) * SIDEBAR_GROUP_INDENT) as u32),
+            button(
+                container(
                     row![
-                        container(dot(group_color(group.color))).center_x(15),
-                        raw_caption(group.name.clone())
-                            .width(Fill)
-                            .wrapping(text::Wrapping::WordOrGlyph),
-                        caption(total.to_string()),
+                        row![badge, name_text]
+                            .align_y(iced::Center)
+                            .spacing(if compact {
+                                SIDEBAR_ROW_SPACING_COMPACT
+                            } else {
+                                SIDEBAR_GROUP_BADGE_GAP
+                            })
+                            .width(Fill),
+                        sidebar_count_badge(total, active),
                     ]
                     .align_y(iced::Center)
-                    .spacing(if compact { 5 } else { 8 }),
+                    .spacing(if compact {
+                        SIDEBAR_ROW_SPACING_COMPACT
+                    } else {
+                        SIDEBAR_ROW_SPACING
+                    }),
                 )
                 .width(Fill)
-                .padding([8, if compact { 5 } else { 11 }])
-                .style(if active { selected } else { quiet })
-                .on_press(Message(Event::Select(Scope::Group(group.clone())))),
+                .height(Fill)
+                .align_y(iced::Center),
             )
-            .into()
+            .width(Fill)
+            .height(SIDEBAR_ITEM_HEIGHT)
+            .padding([
+                0,
+                if compact {
+                    SIDEBAR_ROW_PAD_X_COMPACT
+                } else {
+                    SIDEBAR_ROW_PAD_X
+                },
+            ])
+            .style(if active { selected } else { quiet })
+            .on_press(Message(Event::Select(Scope::Group(group.clone())))),
+        ]
+        .height(SIDEBAR_ITEM_HEIGHT)
+        .align_y(iced::Center)
+        .into()
     }
 
     fn group_choices(&self, label: &str) -> Vec<GroupChoice> {
@@ -1973,29 +2059,92 @@ fn icon_button(glyph: Icon, action: Event, active: bool) -> button::Button<'stat
         .on_press(Message(action))
 }
 
-fn section_title(label: &'static str, kind: Category, enabled: bool) -> View<'static> {
-    let mut title = row![
-        section_heading(label).width(Fill),
-        button(icon(Icon::Plus, MUTED, 14))
-            .style(quiet)
-            .padding(5)
-            .on_press(Message(if enabled {
-                Event::OpenCategory(kind, None)
+fn blend(base: Color, tint: Color, amount: f32) -> Color {
+    Color::from_rgb(
+        base.r + (tint.r - base.r) * amount,
+        base.g + (tint.g - base.g) * amount,
+        base.b + (tint.b - base.b) * amount,
+    )
+}
+
+fn sidebar_icon_button_style(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = quiet(theme, status);
+    style.border.radius = 6.0.into();
+    style
+}
+
+fn sidebar_action_button(glyph: Icon, action: Event) -> button::Button<'static, Message> {
+    button(
+        container(icon(glyph, MUTED, 14))
+            .width(Fill)
+            .height(Fill)
+            .center_x(Fill)
+            .center_y(Fill),
+    )
+    .style(sidebar_icon_button_style)
+    .padding(0)
+    .width(SIDEBAR_ACTION_SIZE)
+    .height(SIDEBAR_ACTION_SIZE)
+    .on_press(Message(action))
+}
+
+fn sidebar_count_badge<'a>(count: usize, active: bool) -> View<'a> {
+    container(
+        caption(count.to_string())
+            .size(crate::style::type_size(crate::style::Type::Small))
+            .style(if active {
+                ACCENT.text_style()
             } else {
-                Event::Noop
-            }))
-    ]
-    .align_y(iced::Center)
-    .padding([2, 9]);
+                MUTED.text_style()
+            }),
+    )
+    .padding([1, 6])
+    .style(move |theme| {
+        let light = !theme.extended_palette().is_dark;
+        let fill = if active {
+            blend(
+                ACCENT_SURFACE.resolve(theme),
+                ACCENT.resolve(theme),
+                if light { 0.14 } else { 0.16 },
+            )
+        } else if light {
+            blend(PANEL.resolve(theme), BORDER.resolve(theme), 0.35)
+        } else {
+            blend(PANEL.resolve(theme), FIELD.resolve(theme), 0.35)
+        };
+        container::Style::default()
+            .background(fill)
+            .border(Border {
+                radius: 6.0.into(),
+                ..Border::default()
+            })
+    })
+    .into()
+}
+
+fn section_title(label: &'static str, kind: Category, enabled: bool, pad_x: u16) -> View<'static> {
+    let add_action = if enabled {
+        Event::OpenCategory(kind, None)
+    } else {
+        Event::Noop
+    };
+    let mut actions = row![sidebar_action_button(Icon::Plus, add_action)]
+        .spacing(SIDEBAR_ACTION_GAP)
+        .align_y(iced::Center);
     if matches!(kind, Category::Group) {
-        title = title.push(control_icon(
-            Icon::Sliders,
-            "分组管理",
-            Event::OpenCategoryManager(Category::Group),
-            false,
+        actions = actions.push(tooltip(
+            sidebar_action_button(Icon::Sliders, Event::OpenCategoryManager(Category::Group)),
+            container(caption("分组管理"))
+                .padding(5)
+                .style(|theme| card(theme, SIDEBAR, 5)),
+            tooltip::Position::Top,
         ));
     }
-    title.into()
+    row![section_heading(label).width(Fill), actions]
+        .align_y(iced::Center)
+        .padding([0, pad_x])
+        .height(SIDEBAR_SECTION_HEIGHT)
+        .into()
 }
 
 fn host_notes_dialog(host: &Host) -> View<'_> {

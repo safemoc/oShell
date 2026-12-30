@@ -82,7 +82,7 @@ const BASIC_GROUPS: &[(&str, &[&str])] = &[
     ("主题与语言", &["应用主题", "界面强调色", "界面语言"]),
     (
         "启动与功能入口",
-        &["显示应用内容", "开机启动", "直接退出", "GPU 硬件加速"],
+        &["开机启动", "直接退出", "GPU 硬件加速"],
     ),
     (
         "字体与配置",
@@ -115,7 +115,6 @@ pub(crate) enum Message {
     Startup(Startup),
     Gpu(crate::config::GpuMode),
     Language(Language),
-    ShowContent(bool),
     AiVisibility(crate::config::ExecutionVisibility),
     AiMode(crate::business::ai::Mode),
     Mcp(crate::business::mcp::Message),
@@ -142,7 +141,6 @@ pub(crate) struct Settings {
     startup: Result<Startup, String>,
     gpu: crate::config::GpuMode,
     language: Language,
-    show_content: bool,
     config_path: String,
     config_pending: bool,
     config_notice: String,
@@ -156,11 +154,10 @@ pub(crate) struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         let shortcuts = crate::config::shortcut_bindings();
-        let show_content = crate::config::show_content();
         Self {
             section: Section::default(),
             search: String::new(),
-            entry: (!show_content).then_some("显示应用内容"),
+            entry: None,
             appearance: Preferences::default(),
             background: background::Background::default(),
             highlights: highlights::Editor::default(),
@@ -168,7 +165,6 @@ impl Default for Settings {
             startup: autostart::get().map_err(|error| error.to_string()),
             gpu: crate::config::gpu_mode(),
             language: crate::config::language(),
-            show_content,
             config_path: String::new(),
             config_pending: false,
             config_notice: String::new(),
@@ -194,7 +190,6 @@ impl Settings {
         self.highlights = highlights::Editor::default();
         self.gpu = crate::config::gpu_mode();
         self.language = crate::config::language();
-        self.show_content = crate::config::show_content();
         crate::i18n::set_language(self.language);
         self.close_behavior = crate::config::close_behavior();
         let shortcuts = crate::config::shortcut_bindings();
@@ -209,10 +204,6 @@ impl Settings {
 
     pub(crate) fn shortcuts(&self) -> &ShortcutBindings {
         &self.shortcuts
-    }
-
-    pub(crate) fn show_content(&self) -> bool {
-        self.show_content
     }
 
     pub(crate) fn appearance(&self) -> crate::config::Appearance {
@@ -315,15 +306,6 @@ impl Settings {
                     Err(error) => format!("未保存：{error}"),
                 };
             }
-            Message::ShowContent(value) => {
-                self.config_notice = match crate::config::save_show_content(value) {
-                    Ok(()) => {
-                        self.show_content = value;
-                        "已保存，立即生效。".into()
-                    }
-                    Err(error) => format!("未保存：{error}"),
-                };
-            }
             Message::AiMode(_) | Message::AiConnection(_) | Message::Mcp(_) => {}
             Message::AiVisibility(value) => {
                 self.config_notice = match crate::config::save_ai_visibility(value) {
@@ -404,7 +386,6 @@ impl Settings {
                 self.close_behavior = close_behavior;
                 self.gpu = gpu;
                 self.language = config::language();
-                self.show_content = config::show_content();
                 crate::i18n::set_language(self.language);
                 self.appearance.replace_saved(palette, &font);
                 self.imported_paste = Some(paste);
@@ -772,20 +753,6 @@ impl Settings {
                     ].spacing(12).into()
                 }
                 "开机启动" => self.startup_view(),
-                "显示应用内容" => column![
-                    heading("显示应用内容"),
-                    caption("关闭后只保留右下角灯泡，左键切换深浅；右键灯泡或使用搜索快捷键可重新打开设置，关闭弹层快捷键可再次隐藏设置。现有会话会继续运行。"),
-                    iced::widget::toggler(self.show_content)
-                        .label(crate::i18n::localize("显示应用内容"))
-                        .font(crate::config::typography().font())
-                        .text_shaping(iced::widget::text::Shaping::Advanced)
-                        .text_line_height(style::line_height())
-                        .style(content_toggler_style)
-                        .on_toggle(Message::ShowContent),
-                    caption(&self.config_notice),
-                ]
-                .spacing(12)
-                .into(),
                 "直接退出" => self.close_behavior_view(),
                 "GPU 硬件加速" => column![
                     heading("GPU 硬件加速"),
@@ -853,32 +820,6 @@ impl Settings {
         .height(Fill)
         .into()
     }
-}
-
-fn content_toggler_style(
-    theme: &iced::Theme,
-    status: iced::widget::toggler::Status,
-) -> iced::widget::toggler::Style {
-    use iced::widget::toggler::{self, Status};
-
-    let on = match status {
-        Status::Active { is_toggled }
-        | Status::Hovered { is_toggled }
-        | Status::Disabled { is_toggled } => is_toggled,
-    };
-    let mut appearance = toggler::default(theme, status);
-    appearance.background = if on { ACCENT } else { BORDER }.resolve(theme).into();
-    appearance.foreground = if on {
-        iced::Color {
-            a: 1.0,
-            ..theme.extended_palette().primary.base.text
-        }
-    } else {
-        MUTED.resolve(theme)
-    }
-    .into();
-    appearance.text_color = Some(TEXT.resolve(theme));
-    appearance
 }
 
 fn paste_view(paste: MultilinePaste) -> Element<'static, Message> {
@@ -1036,6 +977,7 @@ mod tests {
         assert!(!Section::ALL.iter().any(|section| section.matches("账号")));
         assert!(matched_entries("笔记入口").next().is_none());
         assert!(matched_entries("启动后收起到托盘").next().is_none());
+        assert!(matched_entries("显示应用内容").next().is_none());
         assert_eq!(
             matched_entries("开机启动").next().map(|(_, entry)| entry),
             Some("开机启动")
@@ -1050,36 +992,8 @@ mod tests {
         );
         assert!(Section::Sync.matches("同步"));
         assert!(matched_entries("gpu").any(|(_, name)| name == "GPU 硬件加速"));
-        assert!(matched_entries("应用内容").any(|(_, name)| name == "显示应用内容"));
-        assert!(
-            matched_entries("show application content").any(|(_, name)| name == "显示应用内容")
-        );
         assert!(matched_entries("自定义背景").any(|(_, name)| name == "背景位置"));
         assert_eq!(matched_entries("字体").count(), 4);
     }
 
-    #[test]
-    fn content_switch_remains_visible_with_transparent_light_panels() {
-        let theme = style::theme_with_panel_opacity(
-            crate::config::Appearance {
-                light: true,
-                ..Default::default()
-            },
-            0,
-        );
-        for on in [false, true] {
-            let appearance = content_toggler_style(
-                &theme,
-                iced::widget::toggler::Status::Active { is_toggled: on },
-            );
-            let (iced::Background::Color(track), iced::Background::Color(thumb)) =
-                (appearance.background, appearance.foreground)
-            else {
-                panic!("expected solid switch colors");
-            };
-            assert_eq!(track.a, 1.0);
-            assert_eq!(thumb.a, 1.0);
-            assert_ne!(track, thumb);
-        }
-    }
 }

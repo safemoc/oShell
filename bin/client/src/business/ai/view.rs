@@ -10,8 +10,8 @@ use crate::style::{
 use iced::{
     Border, Center, Color, Element, Fill, Theme, color,
     widget::{
-        Space, button as native_button, column, container, row, rule, scrollable, sensor,
-        text::Wrapping, tooltip,
+        Space, button as native_button, column, container, responsive, row, rule, scrollable,
+        sensor, text::Wrapping, tooltip,
     },
 };
 
@@ -49,8 +49,8 @@ impl Assistant {
             .height(Fill);
         let mut chat_width = self.width;
         if self.history && history_available {
-            let width = if compact { 212 } else { 280 };
-            chat_width -= (width + style::panel::PAGE_GAP) as f32;
+            let width = style::panel::sidebar_width(self.width, 280.0, 192.0, 192.0);
+            chat_width -= width + style::panel::PAGE_GAP as f32;
             layout = layout.push(style::panel::pane(sidebar(self, compact, width).map(map)));
         }
         let tight = chat_width < 400.0;
@@ -60,14 +60,7 @@ impl Assistant {
             .align_y(Center);
         let chat = column![
             header,
-            conversation(
-                self,
-                compact,
-                !history_available,
-                terminal.as_ref(),
-                sql_target.as_ref(),
-            )
-            .map(map)
+            conversation(self, compact, chat_width < 240.0, terminal, sql_target).map(map)
         ]
         .width(Fill)
         .height(Fill);
@@ -80,7 +73,7 @@ impl Assistant {
     }
 }
 
-fn sidebar(ai: &Assistant, compact: bool, width: u32) -> Element<'_, Message> {
+fn sidebar(ai: &Assistant, compact: bool, width: f32) -> Element<'_, Message> {
     let heading_row = row![
         column![
             heading("AI").size(style::type_size(style::Type::Title)),
@@ -189,6 +182,47 @@ fn sidebar(ai: &Assistant, compact: bool, width: u32) -> Element<'_, Message> {
         .into()
 }
 
+#[cfg(test)]
+#[test]
+fn history_sidebar_shrinks_with_the_chat_card() {
+    use iced::{
+        Font, Pixels, Renderer, Size,
+        advanced::{layout::Limits, renderer::Headless, widget::Tree},
+    };
+
+    let renderer = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(Renderer::new(
+            Font::DEFAULT,
+            Pixels(13.0),
+            Some("tiny-skia"),
+        ))
+        .unwrap();
+    let mut assistant = Assistant::default();
+    for (width, expected_sidebar) in [(1200.0, 280.0), (508.0, 250.0), (320.0, 192.0)] {
+        drop(assistant.update(Message::Resize(width)));
+        let mut view = assistant.view(true, |message| message, None, None);
+        let mut tree = Tree::new(view.as_widget());
+        let size = Size::new(width, 700.0);
+        let layout = view
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &Limits::new(size, size));
+        let [history, chat] = layout.children() else {
+            panic!("expected history and chat cards");
+        };
+        let (history, chat) = (history.bounds(), chat.bounds());
+        assert_eq!(history.width, expected_sidebar);
+        assert_eq!(
+            chat.x - history.x - history.width,
+            style::panel::PAGE_GAP as f32
+        );
+        if width >= 392.0 {
+            assert!(chat.width >= history.width);
+        }
+    }
+}
+
 fn toolbar(ai: &Assistant, tight: bool, history_available: bool) -> Element<'_, Message> {
     let new = action_icon(
         Icon::Plus,
@@ -222,9 +256,30 @@ fn toolbar(ai: &Assistant, tight: bool, history_available: bool) -> Element<'_, 
 fn conversation<'a>(
     ai: &'a Assistant,
     compact: bool,
-    terminal_drawer: bool,
+    narrow_chat: bool,
+    terminal: Option<TerminalContext>,
+    sql_target: Option<tools::SqlTarget>,
+) -> Element<'a, Message> {
+    responsive(move |size| {
+        conversation_at_size(
+            ai,
+            compact,
+            narrow_chat,
+            terminal.as_ref(),
+            sql_target.as_ref(),
+            size.height,
+        )
+    })
+    .into()
+}
+
+fn conversation_at_size<'a>(
+    ai: &'a Assistant,
+    compact: bool,
+    narrow_chat: bool,
     terminal: Option<&TerminalContext>,
     sql_target: Option<&tools::SqlTarget>,
+    height: f32,
 ) -> Element<'a, Message> {
     let thread = match ai.active.and_then(|index| ai.chats.get(index)) {
         Some(chat) => transcript(
@@ -278,13 +333,13 @@ fn conversation<'a>(
         .height(Fill)
         .id("ai-preview-thread");
     let composer = centered(composer(ai, compact, terminal, sql_target), 848, [0, 16]);
-    let composer: Element<'a, Message> = if terminal_drawer && ai.width < 240.0 {
+    let composer: Element<'a, Message> = if narrow_chat || height < 480.0 {
         container(scrollable(composer).height(iced::Shrink).direction(
             scrollable::Direction::Vertical(
                 scrollable::Scrollbar::new().width(4).scroller_width(4),
             ),
         ))
-        .max_height(320)
+        .max_height((height * 0.55).clamp(96.0, 320.0))
         .width(Fill)
         .into()
     } else {
