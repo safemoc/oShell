@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::system::ssh::Endpoint;
+use crate::system::ssh::{Endpoint, HostHardware, HostSystem};
 
 #[derive(Debug, Clone)]
 pub(crate) enum Target {
@@ -77,6 +77,26 @@ impl Target {
             .map(str::to_owned)
             .collect()
     }
+}
+
+/// Detect OS once for each successfully authenticated terminal session.
+/// Wait briefly for the OpenSSH master socket; never fall back to a fresh
+/// authentication if it is absent/closed.
+pub(crate) fn detect_host_system(target: Target) -> HostSystem {
+    if let Target::Remote { socket, .. } = &target {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !socket.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !socket.exists() {
+            return HostSystem::Unknown;
+        }
+    }
+    commands::host_system(&target)
+}
+
+pub(crate) fn detect_host_hardware(target: Target, system: HostSystem) -> HostHardware {
+    commands::host_hardware(&target, system)
 }
 
 pub(crate) fn collect(target: Target) -> Result<Sample, String> {

@@ -12,7 +12,7 @@ use appearance::Preferences;
 
 use iced::{
     Element, Fill, Task,
-    widget::{column, container, row, rule, scrollable},
+    widget::{column, container, responsive, row, rule, scrollable},
 };
 
 use super::sync;
@@ -80,10 +80,7 @@ const BASIC_GROUPS: &[(&str, &[&str])] = &[
     ("终端", &["多行粘贴", "高亮设置"]),
     ("AI 助手", &["AI 助手设置"]),
     ("主题与语言", &["应用主题", "界面强调色", "界面语言"]),
-    (
-        "启动与功能入口",
-        &["开机启动", "直接退出", "GPU 硬件加速"],
-    ),
+    ("启动与功能入口", &["开机启动", "直接退出", "GPU 硬件加速"]),
     (
         "字体与配置",
         &["软件字体", "编辑器字体", "导入配置文件", "导出配置文件"],
@@ -547,61 +544,73 @@ impl Settings {
         self.entry == Some("AI 助手设置") && self.search.trim().is_empty()
     }
 
-    pub(crate) fn view<'a>(&'a self, paste: MultilinePaste, mcp: &'a crate::business::mcp::Hub, hosts: Vec<crate::business::mcp::Host>, assistant: &'a crate::business::ai::Assistant) -> Element<'a, Message> {
+    pub(crate) fn view<'a>(
+        &'a self,
+        paste: MultilinePaste,
+        mcp: &'a crate::business::mcp::Hub,
+        hosts: Vec<crate::business::mcp::Host>,
+        assistant: &'a crate::business::ai::Assistant,
+    ) -> Element<'a, Message> {
         if self.entry == Some("高亮设置") {
             return self.highlights.view();
         }
-        style::panel::workspace(row![
-            self.sidebar(),
-            container(style::panel::continuous(
-                self.workspace(paste, mcp, hosts, assistant),
-                HOSTS_PANEL,
-            ))
-            .width(Fill)
-            .height(Fill),
-        ])
+        responsive(move |size| {
+            let width = style::panel::sidebar_width(
+                size.width - style::panel::page_padding().x(),
+                style::panel::NAV_WIDTH,
+                style::panel::NAV_MIN_WIDTH,
+                style::panel::NAV_MAIN_MIN,
+            );
+            style::panel::workspace(row![
+                self.sidebar(width),
+                container(style::panel::continuous(
+                    self.workspace(paste, mcp, hosts.clone(), assistant),
+                    HOSTS_PANEL,
+                ))
+                .width(Fill)
+                .height(Fill),
+            ])
+        })
+        .into()
     }
 
-    fn sidebar(&self) -> Element<'_, Message> {
+    fn sidebar(&self, width: f32) -> Element<'_, Message> {
+        use style::panel as layout;
+        let compact = layout::navigation_compact(width);
         let navigation = column(Section::ALL.map(|section| {
             let active = self.section == section && self.search.trim().is_empty();
-            button(
+            layout::navigation_item(
                 row![
-                    icon(section.glyph(), if active { ACCENT } else { MUTED }, 16),
-                    ui_text(section.name()).width(Fill),
+                    icon(
+                        section.glyph(),
+                        if active { ACCENT } else { MUTED },
+                        layout::NAV_ICON_SIZE
+                    ),
+                    ui_text(section.name()).width(Fill)
                 ]
                 .align_y(iced::Center)
-                .spacing(9),
+                .spacing(layout::navigation_row_spacing(compact)),
+                compact,
+                active,
+                Some(Message::Section(section)),
             )
-            .on_press(Message::Section(section))
-            .style(if active { selected } else { quiet })
-            .width(Fill)
-            .padding([7, 10])
-            .into()
         }))
-        .spacing(2);
-        container(style::panel::continuous(
-            container(
-                column![
-                    container(heading("设置")).padding([0, 7]),
-                    ui_input("搜索设置", &self.search)
-                        .id(SEARCH_ID)
-                        .on_input(Message::Search)
-                        .padding([8, 10])
-                        .style(input),
-                    scrollable(navigation).height(Fill),
-                ]
-                .spacing(14),
-            )
-            .padding([19, 12])
-            .width(Fill)
-            .height(Fill)
-            .into(),
-            HOSTS_PANEL,
-        ))
-        .width(204)
-        .height(Fill)
-        .into()
+        .spacing(layout::NAV_ITEM_GAP);
+        let controls = column![
+            layout::navigation_header(style::section_heading("设置"), compact),
+            ui_input("搜索设置", &self.search)
+                .id(SEARCH_ID)
+                .on_input(Message::Search)
+                .padding([6, layout::navigation_row_padding(compact)])
+                .style(input)
+        ]
+        .spacing(layout::NAV_ITEM_GAP);
+        layout::navigation_pane(
+            column![controls, scrollable(navigation).height(Fill)]
+                .spacing(layout::NAV_SECTION_GAP)
+                .height(Fill),
+            width,
+        )
     }
 
     fn shortcuts_editor(&self) -> iced::widget::Column<'_, Message> {
@@ -676,7 +685,13 @@ impl Settings {
         )
     }
 
-    fn workspace<'a>(&'a self, paste: MultilinePaste, mcp: &'a crate::business::mcp::Hub, hosts: Vec<crate::business::mcp::Host>, assistant: &'a crate::business::ai::Assistant) -> Element<'a, Message> {
+    fn workspace<'a>(
+        &'a self,
+        paste: MultilinePaste,
+        mcp: &'a crate::business::mcp::Hub,
+        hosts: Vec<crate::business::mcp::Host>,
+        assistant: &'a crate::business::ai::Assistant,
+    ) -> Element<'a, Message> {
         let query = self.search.trim().to_lowercase();
         let title = if !query.is_empty() {
             "搜索设置".to_owned()
@@ -859,9 +874,22 @@ fn matched_entries(query: &str) -> impl Iterator<Item = (&'static str, &'static 
                         .to_lowercase()
                         .contains(query)
                     || (*entry == "AI 助手设置"
-                        && ["助手模式", "执行过程显示", "本地 MCP", "问答模式", "Agent 模式", "openai", "api key", "模型"]
-                            .iter()
-                            .any(|alias| crate::i18n::search_terms(alias).to_lowercase().contains(query)))
+                        && [
+                            "助手模式",
+                            "执行过程显示",
+                            "本地 MCP",
+                            "问答模式",
+                            "Agent 模式",
+                            "openai",
+                            "api key",
+                            "模型",
+                        ]
+                        .iter()
+                        .any(|alias| {
+                            crate::i18n::search_terms(alias)
+                                .to_lowercase()
+                                .contains(query)
+                        }))
             })
             .map(move |entry| (group, entry))
     })
@@ -995,5 +1023,4 @@ mod tests {
         assert!(matched_entries("自定义背景").any(|(_, name)| name == "背景位置"));
         assert_eq!(matched_entries("字体").count(), 4);
     }
-
 }

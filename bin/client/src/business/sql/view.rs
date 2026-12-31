@@ -19,22 +19,30 @@ pub(super) fn render(ws: &Workspace) -> View<'_> {
 }
 
 fn render_at_width(ws: &Workspace, width: f32) -> View<'_> {
-    let sidebar_width = style::panel::sidebar_width(
-        width - style::panel::page_padding().x(),
-        192.0,
-        160.0,
-        192.0,
+    use style::panel as layout;
+    let sidebar_width = layout::sidebar_width(
+        width - layout::page_padding().x(),
+        layout::NAV_WIDTH,
+        layout::NAV_MIN_WIDTH,
+        layout::NAV_MAIN_MIN,
     );
-    let header = row![
-        heading("连接")
-            .size(style::type_size(style::Type::Section))
-            .width(Fill),
-        new_connection(ws.busy.is_none()),
-    ]
-    .align_y(Center);
-    let mut hosts = column![].spacing(6);
+    let compact = layout::navigation_compact(sidebar_width);
+    let header = layout::navigation_header(
+        row![
+            style::section_heading("连接").width(Fill),
+            new_connection(ws.busy.is_none())
+        ]
+        .align_y(Center),
+        compact,
+    );
+    let mut hosts = column![].spacing(layout::NAV_SECTION_GAP);
     if ws.profiles.is_empty() {
-        hosts = hosts.push(caption("还没有数据库连接").size(style::type_size(style::Type::Body)));
+        hosts = hosts.push(
+            container(caption("还没有数据库连接"))
+                .padding([0, layout::navigation_row_padding(compact)])
+                .height(layout::NAV_ITEM_HEIGHT)
+                .align_y(Center),
+        );
     }
     let mut grouped: std::collections::BTreeMap<&str, Vec<&Profile>> =
         std::collections::BTreeMap::new();
@@ -46,32 +54,32 @@ fn render_at_width(ws: &Workspace, width: f32) -> View<'_> {
     }
     let ungrouped = grouped.remove("").unwrap_or_default();
     for (group, profiles) in grouped {
-        hosts = hosts.push(
-            raw_caption(group)
-                .size(style::type_size(style::Type::Small))
-                .style(MUTED.text_style()),
-        );
+        let mut entries = column![layout::navigation_header(
+            raw_heading(group).style(MUTED.text_style()),
+            compact
+        )]
+        .spacing(layout::NAV_ITEM_GAP);
         for profile in profiles {
-            hosts = hosts.push(profile_row(ws, profile));
+            entries = entries.push(profile_row(ws, profile, compact));
         }
+        hosts = hosts.push(entries);
     }
     if !ungrouped.is_empty() {
+        let mut entries = column![].spacing(layout::NAV_ITEM_GAP);
         if !ws.profiles.iter().all(|p| p.group.is_empty()) {
-            hosts = hosts.push(
-                caption("未分组")
-                    .size(style::type_size(style::Type::Small))
-                    .style(MUTED.text_style()),
-            );
+            entries = entries.push(layout::navigation_header(
+                style::section_heading("未分组"),
+                compact,
+            ));
         }
         for profile in ungrouped {
-            hosts = hosts.push(profile_row(ws, profile));
+            entries = entries.push(profile_row(ws, profile, compact));
         }
+        hosts = hosts.push(entries);
     }
-    let connections = style::panel::pane(
-        container(column![header, scrollable(hosts).height(Fill)].spacing(8))
-            .width(sidebar_width)
-            .padding(style::SPACE_MD)
-            .height(Fill),
+    let connections = layout::navigation_pane(
+        column![header, scrollable(hosts).height(Fill)].spacing(layout::NAV_ITEM_GAP),
+        sidebar_width,
     );
     let mut main = column![].spacing(9).width(Fill).height(Fill);
     if let Some(edit) = &ws.edit {
@@ -139,7 +147,7 @@ fn connection_sidebar_shrinks_against_the_main_card() {
         ))
         .unwrap();
     let workspace = Workspace::default();
-    for (width, expected_sidebar) in [(1200.0, 192.0), (390.0, 182.0), (320.0, 160.0)] {
+    for (width, expected_sidebar) in [(1200.0, 256.0), (390.0, 182.0), (320.0, 160.0)] {
         let mut view = render_at_width(&workspace, width);
         let mut tree = Tree::new(view.as_widget());
         let size = Size::new(width, 600.0);
@@ -551,30 +559,31 @@ fn schema(ws: &Workspace) -> View<'_> {
     area.height(Fill).into()
 }
 
-fn profile_row<'a>(ws: &'a Workspace, profile: &'a Profile) -> View<'a> {
+fn profile_row<'a>(ws: &'a Workspace, profile: &'a Profile, compact: bool) -> View<'a> {
+    use style::panel as layout;
     let chosen = ws.selected.as_deref() == Some(&profile.id);
     let state = if chosen && ws.session.is_some() {
         SUCCESS
+    } else if chosen {
+        style::ACCENT
     } else {
         MUTED
     };
-    button(
+    layout::navigation_item(
         row![
-            style::leading_icon(Icon::Database, state),
-            column![
-                raw_heading(short(&profile.name, 15)).size(style::type_size(style::Type::Body)),
-                caption(profile.kind.to_string()).size(style::type_size(style::Type::Small)),
-            ]
-            .spacing(3),
+            icon(Icon::Database, state, layout::NAV_ICON_SIZE),
+            raw_text(short(&profile.name, 15))
+                .size(style::type_size(style::Type::Body))
+                .wrapping(Wrapping::None)
+                .width(Fill),
+            caption(profile.kind.to_string()).size(style::type_size(style::Type::Small))
         ]
-        .spacing(u32::from(style::SPACE_SM))
-        .align_y(iced::Top),
+        .spacing(layout::navigation_row_spacing(compact))
+        .align_y(Center),
+        compact,
+        chosen,
+        ws.busy.is_none().then(|| Message::Pick(profile.id.clone())),
     )
-    .width(Fill)
-    .padding([7, 8])
-    .style(if chosen { selected } else { quiet })
-    .on_press_maybe(ws.busy.is_none().then(|| Message::Pick(profile.id.clone())))
-    .into()
 }
 
 fn field<'a>(label: &'static str, value: &str, kind: Field) -> View<'a> {

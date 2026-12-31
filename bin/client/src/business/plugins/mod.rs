@@ -8,7 +8,7 @@ use iced::{
 use sha2::{Digest, Sha256};
 
 use crate::style::control::button;
-use crate::style::{self, caption, heading, ui_text};
+use crate::style::{self, caption, ui_text};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Operation {
@@ -98,7 +98,7 @@ impl Tools {
         let copy = label_button("复制结果")
             .on_press_maybe(matches!(self.result, Some(Ok(_))).then_some(Message::Copy));
         let main = column![
-            heading("工具"),
+            style::panel::navigation_header(style::section_heading("工具"), false),
             actions,
             row![
                 column![
@@ -120,10 +120,13 @@ impl Tools {
                 .align_y(iced::Center)
                 .spacing(6),
         ]
-        .spacing(10)
+        .spacing(style::panel::PAGE_GAP)
         .width(Fill)
         .height(Fill);
-        style::panel::workspace(row![style::panel::pane(container(main).padding(14))])
+        style::panel::workspace(row![style::panel::continuous(
+            container(main).padding(style::panel::NAV_INSET).into(),
+            style::HOSTS_PANEL
+        )])
     }
 }
 

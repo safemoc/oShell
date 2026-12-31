@@ -17,9 +17,10 @@ const SIDEBAR_ICON_BLUE: UiColor = UiColor::new(color!(0x82b7ff), color!(0x285ca
 
 pub(super) fn render(state: &Commands) -> Element<'_, Message> {
     let narrow = state.width < 870.0;
+    let (sidebar_width, listing_width) = style::panel::library_widths(state.width);
     let page = style::panel::workspace(row![
-        style::panel::pane(sidebar(state, narrow)),
-        style::panel::pane(listing(state, narrow)),
+        sidebar(state, sidebar_width),
+        style::panel::pane(listing(state, listing_width < 270.0, listing_width)),
         style::panel::pane(detail(state, narrow)),
     ]);
     sensor(page)
@@ -120,85 +121,87 @@ pub(super) fn picker(state: &Commands, width: f32) -> Element<'_, Message> {
     style::panel::pane(container(body).padding(12))
 }
 
-fn sidebar(state: &Commands, narrow: bool) -> Element<'_, Message> {
+fn sidebar(state: &Commands, width: f32) -> Element<'_, Message> {
+    use style::panel as layout;
+    let compact = layout::navigation_compact(width);
     let nav = |label: String, symbol, filter| {
         let count = state
             .snippets
             .iter()
             .filter(|s| state.scope(s, filter))
             .count();
-        let shown = truncate(&label, if narrow { 5 } else { 14 });
-        let content = row![
-            icon(symbol, SIDEBAR_ICON_BLUE, 14),
-            raw_heading(shown)
-                .size(style::type_size(style::Type::Body))
-                .width(Fill)
-        ]
-        .push_optional(
-            (count > 0)
-                .then(|| heading(count.to_string()).size(style::type_size(style::Type::Body))),
-        )
-        .spacing(8)
-        .align_y(Center);
-        button(content)
-            .width(Fill)
-            .padding([6, 9])
-            .style(if state.filter == filter {
-                secondary
+        let shown = truncate(
+            &label,
+            if width < 192.0 {
+                8
+            } else if width < 224.0 {
+                10
             } else {
-                quiet
-            })
-            .on_press(Message::Filter(filter))
-            .into()
-    };
-    let mut groups = column![
-        row![
-            caption("分组").size(style::type_size(style::Type::Small)),
-            Space::new().width(Fill),
-            icon_button(Icon::Plus, "新建分组", Message::Group, MUTED)
+                14
+            },
+        );
+        let active = state.filter == filter;
+        let content = row![
+            icon(
+                symbol,
+                if active { ACCENT } else { SIDEBAR_ICON_BLUE },
+                layout::NAV_ICON_SIZE
+            ),
+            raw_text(shown)
+                .size(style::type_size(style::Type::Body))
+                .width(Fill),
+            layout::navigation_badge(count, active)
         ]
-        .align_y(Center)
-        .padding([0, 8])
-    ];
+        .spacing(layout::navigation_row_spacing(compact))
+        .align_y(Center);
+        layout::navigation_item(content, compact, active, Some(Message::Filter(filter)))
+    };
+    let header =
+        |name: &'static str| layout::navigation_header(style::section_heading(name), compact);
+    let mut groups = column![layout::navigation_header(
+        row![
+            style::section_heading("分组").width(Fill),
+            icon_button(Icon::Plus, "新建分组", Message::Group, MUTED),
+        ]
+        .align_y(Center),
+        compact
+    )]
+    .spacing(layout::NAV_ITEM_GAP);
     for (index, name) in state.groups.iter().enumerate() {
-        let item: Element<'_, Message> = nav(name.clone(), Icon::Folder, Filter::Group(index));
-        groups = groups.push(item);
+        groups = groups.push(nav(name.clone(), Icon::Folder, Filter::Group(index)));
     }
     let mut categories = column![
-        container(caption("内置模板").size(style::type_size(style::Type::Small))).padding([5, 9]),
+        header("内置模板"),
         nav(
             crate::i18n::localize("全部模板"),
             Icon::Tools,
             Filter::Templates
-        ),
-    ];
+        )
+    ]
+    .spacing(layout::NAV_ITEM_GAP);
     for (index, name) in CATEGORIES.iter().enumerate() {
-        let item: Element<'_, Message> = nav(
+        categories = categories.push(nav(
             crate::i18n::localize(name),
             Icon::Tools,
             Filter::Category(index),
-        );
-        categories = categories.push(item);
+        ));
     }
-    let column = column![
-        container(caption("命令片段").size(style::type_size(style::Type::Small))).padding([3, 9]),
+    let snippets = column![
+        header("命令片段"),
         nav(crate::i18n::localize("全部片段"), Icon::Code, Filter::All),
         nav(crate::i18n::localize("收藏"), Icon::Star, Filter::Favorites),
         nav(
             crate::i18n::localize("最近使用"),
             Icon::Clock,
             Filter::Recent
-        ),
-        Space::new().height(5),
-        groups,
-        Space::new().height(6),
-        categories,
-    ];
-    container(scrollable(column).height(Fill))
-        .padding([7, 6])
-        .width(if narrow { 124 } else { 216 })
-        .height(Fill)
-        .into()
+        )
+    ]
+    .spacing(layout::NAV_ITEM_GAP);
+    layout::navigation_pane(
+        scrollable(column![snippets, groups, categories].spacing(layout::NAV_SECTION_GAP))
+            .height(Fill),
+        width,
+    )
 }
 
 fn title(state: &Commands) -> String {
@@ -213,7 +216,7 @@ fn title(state: &Commands) -> String {
     }
 }
 
-fn listing(state: &Commands, narrow: bool) -> Element<'_, Message> {
+fn listing(state: &Commands, narrow: bool, width: f32) -> Element<'_, Message> {
     let items = state.visible();
     let mut list = column![].spacing(2).width(Fill);
     if items.is_empty() {
@@ -315,7 +318,7 @@ fn listing(state: &Commands, narrow: bool) -> Element<'_, Message> {
         ));
     container(content.push(list))
         .padding([10, 8])
-        .width(if narrow { 205 } else { 300 })
+        .width(width)
         .height(Fill)
         .into()
 }

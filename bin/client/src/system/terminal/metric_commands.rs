@@ -102,6 +102,124 @@ impl Target {
     }
 }
 
+pub(super) fn host_system(target: &Target) -> crate::system::ssh::HostSystem {
+    use crate::system::ssh::HostSystem;
+    if let Some(kernel) = target.call("uname", &["-s"], false) {
+        let system = kernel
+            .lines()
+            .map(HostSystem::from_kernel)
+            .find(|s| *s != HostSystem::Unknown)
+            .unwrap_or_default();
+        if system == HostSystem::Linux {
+            return target
+                .call("cat", &["/etc/os-release"], false)
+                .or_else(|| target.call("cat", &["/usr/lib/os-release"], false))
+                .map(|report| HostSystem::from_os_release(&report))
+                .unwrap_or(HostSystem::Linux);
+        }
+        if system != HostSystem::Unknown {
+            return system;
+        }
+    }
+    if let Some(windows) =
+        target.powershell("Get-CimInstance Win32_OperatingSystem | Format-List SystemDrive")
+        && windows_system_drive(&windows)
+    {
+        return HostSystem::Windows;
+    }
+    HostSystem::Unknown
+}
+
+pub(super) fn host_hardware(
+    target: &Target,
+    system: crate::system::ssh::HostSystem,
+) -> crate::system::ssh::HostHardware {
+    use crate::system::ssh::{HostHardware, HostSystem};
+    let positive = |value: &str| first::<u64>(value).filter(|n| *n > 0);
+    let kernel_value = |value: &str| {
+        let result = clean(value.trim());
+        (!result.is_empty()).then_some(result)
+    };
+    let disk_total = |value: &str| {
+        disks(value)
+            .into_iter()
+            .find(|(name, _, _)| name == "/")
+            .map(|(_, _, total)| total)
+    };
+    match system {
+        HostSystem::Windows => {
+            let queries = [
+                "Get-CimInstance Win32_OperatingSystem | Format-List Version,TotalVisibleMemorySize,SystemDrive",
+                "(Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors",
+                "Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Format-List DeviceID,Size,FreeSpace",
+            ];
+            let [os, cores, volumes] = gather(queries.map(|q| move || target.powershell(q)));
+            let props = properties(&os);
+            let data = props.first();
+            let drive = data.and_then(|p| p.get("SystemDrive")).copied();
+            let disk = properties(&volumes)
+                .into_iter()
+                .find(|p| p.get("DeviceID").copied() == drive && drive.is_some())
+                .and_then(|p| p.get("Size")?.parse::<u64>().ok())
+                .filter(|n| *n > 0);
+            HostHardware {
+                kernel: data.and_then(|p| kernel_value(p.get("Version")?)),
+                logical_cores: positive(&cores),
+                memory_bytes: data
+                    .and_then(|p| {
+                        p.get("TotalVisibleMemorySize")?
+                            .parse::<u64>()
+                            .ok()?
+                            .checked_mul(1024)
+                    })
+                    .filter(|n| *n > 0),
+                disk_bytes: disk,
+            }
+        }
+        HostSystem::Macos | HostSystem::FreeBsd => {
+            let memory = if system == HostSystem::Macos {
+                "hw.memsize"
+            } else {
+                "hw.physmem"
+            };
+            let commands: [(&str, &[&str]); 4] = [
+                ("uname", &["-sr"]),
+                ("sysctl", &["-n", "hw.ncpu"]),
+                ("sysctl", &["-n", memory]),
+                ("df", &["-Pk", "/"]),
+            ];
+            let [kernel, cores, ram, disk] =
+                gather(commands.map(|(p, a)| move || target.call(p, a, false)));
+            HostHardware {
+                kernel: kernel_value(&kernel),
+                logical_cores: positive(&cores),
+                memory_bytes: positive(&ram),
+                disk_bytes: disk_total(&disk),
+            }
+        }
+        HostSystem::Unknown | HostSystem::Other => HostHardware::default(),
+        _ => {
+            let commands: [(&str, &[&str]); 4] = [
+                ("uname", &["-sr"]),
+                ("getconf", &["_NPROCESSORS_ONLN"]),
+                ("cat", &["/proc/meminfo"]),
+                ("df", &["-Pk", "/"]),
+            ];
+            let [kernel, cores, ram, disk] =
+                gather(commands.map(|(p, a)| move || target.call(p, a, false)));
+            let memory = ram.lines().find_map(|line| {
+                positive(line.strip_prefix("MemTotal:")?).and_then(|kb| kb.checked_mul(1024))
+            });
+            HostHardware {
+                kernel: kernel_value(&kernel),
+                logical_cores: positive(&cores),
+                memory_bytes: memory,
+                disk_bytes: disk_total(&disk),
+            }
+        }
+    }
+}
+
 fn windows_system_drive(output: &str) -> bool {
     properties(output).iter().any(|p| {
         p.get("SystemDrive").is_some_and(|drive| {
@@ -642,6 +760,21 @@ mod tests {
             "Ethernet: physical"
         );
         assert!(parse_linux("invalid", "", "", "", "").cpu.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn static_hardware_query_reads_real_local_kernel_cpu_ram_and_disk() {
+        let result = host_hardware(&Target::Local, crate::system::ssh::HostSystem::local());
+        assert!(
+            result
+                .kernel
+                .as_deref()
+                .is_some_and(|s| s.contains("Linux"))
+        );
+        assert!(result.logical_cores.is_some_and(|n| n > 0));
+        assert!(result.memory_bytes.is_some_and(|n| n > 0));
+        assert!(result.disk_bytes.is_some_and(|n| n > 0));
     }
 
     #[cfg(target_os = "linux")]

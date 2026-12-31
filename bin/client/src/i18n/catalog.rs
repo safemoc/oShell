@@ -1,5 +1,10 @@
 pub(super) static STRINGS: &[(&str, &str)] = &[
     ("搜索", "Search"),
+    ("排序", "Sort"),
+    ("全部折叠", "Collapse all"),
+    ("全部展开", "Expand all"),
+    ("列表视图", "List view"),
+    ("卡片视图", "Card view"),
     ("模型接口 · OpenAI 兼容", "Model API · OpenAI-compatible"),
     ("Base URL", "Base URL"),
     ("可使用任意 OpenAI Chat Completions 兼容服务。保留服务商要求的路径前缀（如 /v1）；远程接口使用 HTTPS。", "Use any OpenAI Chat Completions-compatible service. Include the provider path prefix (such as /v1). Use HTTPS for remote endpoints."),
@@ -3833,5 +3838,14 @@ pub(super) static STRINGS: &[(&str, &str)] = &[
     (
         "执行显示模式 · 两种模式均须人工确认",
         "Execution mode · Both require confirmation",
+    ),
+    ("输入 SSH 登录密码", "Enter SSH login password"),
+    (
+        "请输入密码；无密码可选择直连。",
+        "Enter a password, or choose Direct if no password is needed.",
+    ),
+    (
+        "密码由系统凭据库加密保存；无密码可选择直连。",
+        "Password is encrypted in the system keyring. Choose Direct if no password is needed.",
     ),
 ];

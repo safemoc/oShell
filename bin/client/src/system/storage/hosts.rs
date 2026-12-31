@@ -35,6 +35,7 @@ pub(crate) struct Host {
     pub(crate) status: Status,
     pub(crate) favorite: bool,
     pub(crate) last_used_order: Option<i64>,
+    pub(crate) recent_sessions: Vec<RecentSession>,
     pub(crate) credential_id: Option<String>,
     pub(crate) library_credential_id: Option<i64>,
 }
@@ -46,6 +47,14 @@ impl Host {
             || self.options.proxy.is_some()
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecentSession {
+    pub(crate) attempt: i64,
+    pub(crate) started_at: String,
+    pub(crate) duration_seconds: Option<i64>,
+}
+const SESSION_HISTORY_LIMIT: i64 = 10;
 
 pub(crate) struct StatusProbe {
     pub(crate) id: i64,
@@ -177,6 +186,15 @@ impl Store {
                 last_used_order INTEGER,
                 options TEXT NOT NULL DEFAULT '{}'
             );
+            CREATE TABLE IF NOT EXISTS host_recent_sessions (
+                id INTEGER PRIMARY KEY,
+                host_id INTEGER NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+                attempt INTEGER NOT NULL,
+                started_at INTEGER NOT NULL,
+                ended_at INTEGER,
+                UNIQUE(host_id,attempt)
+            );
+            CREATE INDEX IF NOT EXISTS idx_host_recent_sessions ON host_recent_sessions(host_id,id DESC);
             CREATE TABLE IF NOT EXISTS host_tags (
                 host_id INTEGER NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
                 tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
@@ -359,6 +377,7 @@ impl Store {
                     library_credential_id: row.get(14)?,
                     favorite: row.get(15)?,
                     last_used_order: row.get(16)?,
+                    recent_sessions: Vec::new(),
                 })
             })?
             .collect::<Result<_>>()?;
@@ -381,7 +400,27 @@ impl Store {
                 jumps_by_host.entry(host).or_default().push(hop);
             }
         }
+        let mut sessions_by_host = std::collections::HashMap::<i64, Vec<RecentSession>>::new();
+        {
+            let mut query=tx.prepare("SELECT host_id,attempt,strftime('%Y-%m-%d %H:%M:%S',started_at,'unixepoch','localtime'),
+                 CASE WHEN ended_at IS NULL THEN NULL ELSE max(0,ended_at-started_at) END
+                 FROM host_recent_sessions ORDER BY host_id,id DESC")?;
+            for entry in query.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    RecentSession {
+                        attempt: r.get(1)?,
+                        started_at: r.get(2)?,
+                        duration_seconds: r.get(3)?,
+                    },
+                ))
+            })? {
+                let (id, session) = entry?;
+                sessions_by_host.entry(id).or_default().push(session);
+            }
+        }
         for host in &mut hosts {
+            host.recent_sessions = sessions_by_host.remove(&host.id).unwrap_or_default();
             host.jump_ids = jumps_by_host.remove(&host.id).unwrap_or_default();
             host.tags = tags_by_host.remove(&host.id).unwrap_or_default();
         }
@@ -416,6 +455,85 @@ impl Store {
                 })
             },
         )
+    }
+
+    /// Reparent and rename atomically; the recursive check rejects self/descendant
+    /// parents even if stale UI state or a concurrent sync bypassed the picker.
+    pub(crate) fn update_group(&self, id: i64, name: &str, parent: Option<i64>) -> Result<bool> {
+        Ok(self.0.execute(
+            "WITH RECURSIVE descendants(id) AS (
+                SELECT ?1 UNION SELECT g.id FROM host_groups g JOIN descendants d ON g.parent_id=d.id
+             ) UPDATE host_groups SET name=?2,parent_id=?3
+             WHERE id=?1 AND (?3 IS NULL OR
+                (EXISTS(SELECT 1 FROM host_groups WHERE id=?3)
+                 AND NOT EXISTS(SELECT 1 FROM descendants WHERE id=?3)))",
+            params![id, name, parent],
+        )? == 1)
+    }
+
+    pub(crate) fn rename_tag(&self, old: &str, new: &str) -> Result<bool> {
+        // Keep the same tag id, preserving all host_tags foreign-key links.
+        Ok(self
+            .0
+            .execute("UPDATE tags SET name=?2 WHERE name=?1", params![old, new])?
+            == 1)
+    }
+
+    pub(crate) fn remember_host_system(
+        &self,
+        id: i64,
+        attempt: i64,
+        system: crate::system::ssh::HostSystem,
+    ) -> Result<bool> {
+        use crate::system::ssh::HostSystem;
+        if system == HostSystem::Unknown {
+            return Ok(false);
+        }
+        let label = system.storage_id();
+        // Always replace a previous known value after an actual reconnect,
+        // but never allow a stale attempt to overwrite a newer connection or
+        // an unsuccessful probe to erase the last known identity.
+        Ok(self.0.execute(
+            "UPDATE hosts SET options=json_set(options,'$.system',?3,'$.hardware',json('{}'))
+             WHERE id=?1 AND attempt=?2 AND json_valid(options)
+               AND COALESCE(json_extract(options,'$.system'),'unknown')<>?3",
+            params![id, attempt, label],
+        )? == 1)
+    }
+
+    pub(crate) fn remember_host_hardware(
+        &self,
+        id: i64,
+        attempt: i64,
+        system: crate::system::ssh::HostSystem,
+        hardware: crate::system::ssh::HostHardware,
+    ) -> Result<bool> {
+        let current = self
+            .0
+            .query_row(
+                "SELECT options FROM hosts WHERE id=?1 AND attempt=?2",
+                params![id, attempt],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        let Some(current) = current else {
+            return Ok(false);
+        };
+        let Ok(mut options) = serde_json::from_str::<HostOptions>(&current) else {
+            return Ok(false);
+        };
+        if options.system != system {
+            return Ok(false);
+        };
+        let before = options.hardware.clone();
+        options.hardware.merge(hardware);
+        if before == options.hardware {
+            return Ok(false);
+        };
+        let encoded = serde_json::to_string(&options.hardware)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        Ok(self.0.execute("UPDATE hosts SET options=json_set(options,'$.hardware',json(?3)) WHERE id=?1 AND attempt=?2",
+            params![id,attempt,encoded])?==1)
     }
 
     pub(crate) fn set_group_color(&self, id: i64, color: u8) -> Result<bool> {
@@ -641,7 +759,20 @@ impl Store {
             draft.name.trim()
         };
         let status = tested.unwrap_or_default() as i64;
-        let options = serde_json::to_string(&draft.options).unwrap_or_else(|_| "{}".into());
+        let mut saved_options = draft.options.clone();
+        let same_route = old_options.inline_hops == draft.options.inline_hops
+            && old_options.proxy == draft.options.proxy;
+        saved_options.system = if same_endpoint && same_route {
+            old_options.system
+        } else {
+            crate::system::ssh::HostSystem::Unknown
+        };
+        saved_options.hardware = if same_endpoint && same_route {
+            old_options.hardware.clone()
+        } else {
+            Default::default()
+        };
+        let options = serde_json::to_string(&saved_options).unwrap_or_else(|_| "{}".into());
         let fields = params![
             name,
             endpoint.address,
@@ -695,7 +826,8 @@ impl Store {
                 )?;
             }
             tx.execute(
-                "UPDATE hosts SET status=?1, last_used_order=NULL, attempt=attempt+1 WHERE id=?2",
+                "UPDATE hosts SET status=?1, last_used_order=NULL, attempt=attempt+1,
+                   options=json_set(options,'$.system','unknown','$.hardware',json('{}')) WHERE id=?2",
                 params![status, id],
             )?;
         }
@@ -741,13 +873,28 @@ impl Store {
     }
 
     pub(crate) fn record_ssh_login(&self, id: i64, attempt: i64) -> Result<()> {
-        // A durable order gives deterministic recency even for logins in the same clock tick.
-        self.0.execute(
-            "UPDATE hosts SET status=?1,
-                 last_used_order=(SELECT COALESCE(MAX(last_used_order), 0) + 1 FROM hosts)
-             WHERE id=?2 AND attempt=?3",
-            params![Status::Online as i64, id, attempt],
+        let tx = self.0.unchecked_transaction()?;
+        // Real successful SSH sessions only; repeated messages are idempotent,
+        // old concurrent sessions can be recorded without overriding online state.
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO host_recent_sessions(host_id,attempt,started_at)
+              SELECT id,?2,unixepoch() FROM hosts WHERE id=?1 AND attempt>=?2",
+            params![id, attempt],
         )?;
+        if inserted > 0 {
+            tx.execute("UPDATE hosts SET status=?1,last_used_order=(SELECT COALESCE(MAX(last_used_order),0)+1 FROM hosts)
+                         WHERE id=?2 AND attempt=?3",params![Status::Online as i64,id,attempt])?;
+            tx.execute(
+                "DELETE FROM host_recent_sessions WHERE host_id=?1 AND id NOT IN
+               (SELECT id FROM host_recent_sessions WHERE host_id=?1 ORDER BY id DESC LIMIT ?2)",
+                params![id, SESSION_HISTORY_LIMIT],
+            )?;
+        }
+        tx.commit()
+    }
+
+    pub(crate) fn record_ssh_end(&self, id: i64, attempt: i64) -> Result<()> {
+        self.0.execute("UPDATE host_recent_sessions SET ended_at=unixepoch() WHERE host_id=?1 AND attempt=?2 AND ended_at IS NULL",params![id,attempt])?;
         Ok(())
     }
 
@@ -1095,6 +1242,220 @@ mod tests {
             inventory.hosts[1].credential_id.as_deref(),
             Some("fake-only-keyring-id")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn recent_sessions_record_each_login_only_once_and_track_actual_end() -> rusqlite::Result<()> {
+        use crate::system::ssh::{Auth, Endpoint};
+        let mut store = Store::in_memory()?;
+        let endpoint = Endpoint {
+            address: "127.0.0.1".into(),
+            port: 22,
+            user: "qa".into(),
+            auth: Auth::Default,
+            key_path: String::new(),
+        };
+        store.save(
+            super::HostUpdate {
+                id: None,
+                name: "qa",
+                group_id: None,
+                notes: "",
+                jump_ids: &[],
+                tags: &[],
+                clear_password: false,
+                library_credential_id: None,
+                new_library_credential: None,
+                options: Default::default(),
+            },
+            &endpoint,
+            None,
+            None,
+        )?;
+        let id = store.read()?.hosts[0].id;
+        let first = store.start_attempt(id, &endpoint, None)?.unwrap();
+        let second = store.start_attempt(id, &endpoint, None)?.unwrap();
+        store.record_ssh_login(id, first)?;
+        store.record_ssh_login(id, second)?;
+        store.record_ssh_login(id, second)?;
+        store.record_ssh_end(id, first)?;
+        let inv = store.read()?;
+        let recent = &inv.hosts[0].recent_sessions;
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].attempt, second);
+        assert_eq!(recent[0].duration_seconds, None);
+        assert_eq!(recent[1].attempt, first);
+        assert!(recent[1].duration_seconds.is_some());
+        assert!(!recent[0].started_at.is_empty());
+        for _ in 0..12 {
+            let attempt = store.start_attempt(id, &endpoint, None)?.unwrap();
+            store.record_ssh_login(id, attempt)?;
+            store.record_ssh_end(id, attempt)?;
+        }
+        assert_eq!(
+            store.read()?.hosts[0].recent_sessions.len(),
+            super::SESSION_HISTORY_LIMIT as usize
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hardware_cache_is_merged_and_scoped_to_current_connection() -> rusqlite::Result<()> {
+        use crate::system::ssh::{Auth, Endpoint, HostHardware, HostSystem};
+        let mut store = Store::in_memory()?;
+        let endpoint = Endpoint {
+            address: "127.0.0.1".into(),
+            port: 22,
+            user: "qa".into(),
+            auth: Auth::Default,
+            key_path: String::new(),
+        };
+        store.save(
+            super::HostUpdate {
+                id: None,
+                name: "qa",
+                group_id: None,
+                notes: "",
+                jump_ids: &[],
+                tags: &[],
+                clear_password: false,
+                library_credential_id: None,
+                new_library_credential: None,
+                options: Default::default(),
+            },
+            &endpoint,
+            None,
+            None,
+        )?;
+        let id = store.read()?.hosts[0].id;
+        let first = store.start_attempt(id, &endpoint, None)?.unwrap();
+        store.remember_host_system(id, first, HostSystem::Ubuntu)?;
+        assert!(store.remember_host_hardware(
+            id,
+            first,
+            HostSystem::Ubuntu,
+            HostHardware {
+                kernel: Some("Linux 6.8".into()),
+                logical_cores: Some(8),
+                memory_bytes: Some(8 * 1024 * 1024 * 1024),
+                disk_bytes: Some(64 * 1024 * 1024 * 1024)
+            }
+        )?);
+        let second = store.start_attempt(id, &endpoint, None)?.unwrap();
+        assert!(!store.remember_host_hardware(
+            id,
+            first,
+            HostSystem::Ubuntu,
+            HostHardware {
+                logical_cores: Some(99),
+                ..Default::default()
+            }
+        )?);
+        assert!(store.remember_host_hardware(
+            id,
+            second,
+            HostSystem::Ubuntu,
+            HostHardware {
+                logical_cores: Some(16),
+                ..Default::default()
+            }
+        )?);
+        let hw = store.read()?.hosts[0].options.hardware.clone();
+        assert_eq!(hw.logical_cores, Some(16));
+        assert_eq!(hw.kernel.as_deref(), Some("Linux 6.8"));
+        assert!(hw.memory_bytes.is_some() && hw.disk_bytes.is_some());
+        store.remember_host_system(id, second, HostSystem::Debian)?;
+        assert_eq!(
+            store.read()?.hosts[0].options.hardware,
+            HostHardware::default()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn host_system_detection_updates_on_each_connection_and_preserves_options()
+    -> rusqlite::Result<()> {
+        use crate::system::ssh::{Auth, Endpoint, HostOptions, HostSystem};
+        assert_eq!(HostSystem::from_kernel("Linux"), HostSystem::Linux);
+        assert_eq!(
+            HostSystem::from_os_release("NAME=Ubuntu\nID=ubuntu"),
+            HostSystem::Ubuntu
+        );
+        assert_eq!(
+            HostSystem::from_os_release("ID=\"debian\""),
+            HostSystem::Debian
+        );
+        assert_eq!(HostSystem::from_login_marker("Darwin:"), HostSystem::Macos);
+        assert_eq!(HostSystem::from_kernel("unrecognized"), HostSystem::Unknown);
+        let mut store = Store::in_memory()?;
+        let endpoint = Endpoint {
+            address: "example.invalid".into(),
+            port: 22,
+            user: "tester".into(),
+            auth: Auth::Agent,
+            key_path: String::new(),
+        };
+        let save = |id| super::HostUpdate {
+            id,
+            name: "detected",
+            group_id: None,
+            notes: "",
+            jump_ids: &[],
+            tags: &[],
+            clear_password: false,
+            library_credential_id: None,
+            new_library_credential: None,
+            options: HostOptions {
+                connect_timeout: 33,
+                ..Default::default()
+            },
+        };
+        store.save(save(None), &endpoint, None, None)?;
+        let id = store.read()?.hosts[0].id;
+        let first = store.start_attempt(id, &endpoint, None)?.unwrap();
+        assert!(store.remember_host_system(id, first, HostSystem::Ubuntu)?);
+        assert_eq!(store.read()?.hosts[0].options.system, HostSystem::Ubuntu);
+        store.save(save(Some(id)), &endpoint, None, None)?;
+        assert_eq!(store.read()?.hosts[0].options.system, HostSystem::Ubuntu);
+        let second = store.start_attempt(id, &endpoint, None)?.unwrap();
+        assert!(!store.remember_host_system(id, first, HostSystem::Windows)?);
+        assert!(!store.remember_host_system(id, second, HostSystem::Unknown)?);
+        assert!(store.remember_host_system(id, second, HostSystem::Debian)?);
+        assert_eq!(store.read()?.hosts[0].options.system, HostSystem::Debian);
+        let changed = Endpoint {
+            address: "other.invalid".into(),
+            ..endpoint
+        };
+        store.save(save(Some(id)), &changed, None, None)?;
+        assert_eq!(store.read()?.hosts[0].options.system, HostSystem::Unknown);
+        assert_eq!(store.read()?.hosts[0].options.connect_timeout, 33);
+        assert!(!store.remember_host_system(id, second, HostSystem::Macos)?);
+        assert_eq!(
+            serde_json::from_str::<HostOptions>("{}").unwrap().system,
+            HostSystem::Unknown
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn category_rename_keeps_tag_links_and_prevents_group_cycles() -> rusqlite::Result<()> {
+        let store = Store::in_memory()?;
+        let root = store.create_group("root", None, 0)?;
+        let child = store.create_group("child", root.id, 0)?;
+        assert!(!store.update_group(root.id.unwrap(), "root", child.id)?);
+        assert!(!store.update_group(root.id.unwrap(), "root", root.id)?);
+        assert!(store.update_group(child.id.unwrap(), "renamed", None)?);
+        store.create_tag("before")?;
+        let tag_id: i64 =
+            store
+                .0
+                .query_row("SELECT id FROM tags WHERE name='before'", [], |r| r.get(0))?;
+        assert!(store.rename_tag("before", "after")?);
+        let new_id: i64 = store
+            .0
+            .query_row("SELECT id FROM tags WHERE name='after'", [], |r| r.get(0))?;
+        assert_eq!(tag_id, new_id);
         Ok(())
     }
 

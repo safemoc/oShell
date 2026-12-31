@@ -52,9 +52,183 @@ pub(crate) struct Endpoint {
     pub(crate) key_path: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum HostSystem {
+    #[default]
+    Unknown,
+    Linux,
+    Ubuntu,
+    Debian,
+    Centos,
+    Fedora,
+    Rhel,
+    Rocky,
+    AlmaLinux,
+    Arch,
+    Alpine,
+    OpenSuse,
+    Kali,
+    Windows,
+    Macos,
+    FreeBsd,
+    #[serde(other)]
+    Other,
+}
+
+impl HostSystem {
+    pub(crate) fn local() -> Self {
+        static SYSTEM: std::sync::OnceLock<HostSystem> = std::sync::OnceLock::new();
+        *SYSTEM.get_or_init(|| {
+            if cfg!(target_os = "linux") {
+                std::fs::read_to_string("/etc/os-release")
+                    .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"))
+                    .map(|r| Self::from_os_release(&r))
+                    .unwrap_or(Self::Linux)
+            } else if cfg!(windows) {
+                Self::Windows
+            } else if cfg!(target_os = "macos") {
+                Self::Macos
+            } else if cfg!(target_os = "freebsd") {
+                Self::FreeBsd
+            } else {
+                Self::Other
+            }
+        })
+    }
+    pub(crate) fn from_kernel(kernel: &str) -> Self {
+        match kernel.trim().to_ascii_lowercase().as_str() {
+            "linux" => Self::Linux,
+            "darwin" => Self::Macos,
+            "windows" => Self::Windows,
+            "freebsd" => Self::FreeBsd,
+            "openbsd" | "netbsd" | "dragonfly" | "sunos" | "aix" => Self::Other,
+            value
+                if value.starts_with("mingw")
+                    || value.starts_with("msys")
+                    || value.starts_with("cygwin") =>
+            {
+                Self::Windows
+            }
+            _ => Self::Unknown,
+        }
+    }
+
+    pub(crate) fn from_linux_id(id: &str) -> Self {
+        match id
+            .trim()
+            .trim_matches(['"', '\''])
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "ubuntu" => Self::Ubuntu,
+            "debian" => Self::Debian,
+            "centos" => Self::Centos,
+            "fedora" => Self::Fedora,
+            "rhel" => Self::Rhel,
+            "rocky" => Self::Rocky,
+            "almalinux" => Self::AlmaLinux,
+            "arch" => Self::Arch,
+            "alpine" => Self::Alpine,
+            "opensuse" | "opensuse-leap" | "opensuse-tumbleweed" | "sles" | "sled" => {
+                Self::OpenSuse
+            }
+            "kali" => Self::Kali,
+            _ => Self::Linux,
+        }
+    }
+
+    pub(crate) fn from_os_release(report: &str) -> Self {
+        report
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("ID="))
+            .map(Self::from_linux_id)
+            .unwrap_or(Self::Linux)
+    }
+
+    // The private OSC startup report contains only a kernel name and distro ID.
+    pub(crate) fn from_login_marker(value: &str) -> Self {
+        let Some((kernel, distro)) = value.split_once(':') else {
+            return Self::Unknown;
+        };
+        let system = Self::from_kernel(kernel);
+        if system == Self::Linux {
+            Self::from_linux_id(distro)
+        } else {
+            system
+        }
+    }
+
+    /// Advisory fallback for native OpenSSH clients without multiplexing.
+    /// Only an explicit Windows server banner is conclusive; generic banners
+    /// cannot identify the platform. The real probe/OSC report takes precedence.
+    fn from_server_banner(log: &str) -> Self {
+        log.lines()
+            .filter_map(|line| {
+                line.split_once("remote software version ")
+                    .map(|(_, version)| version)
+            })
+            .find_map(|version| {
+                version
+                    .starts_with("OpenSSH_for_Windows")
+                    .then_some(Self::Windows)
+            })
+            .unwrap_or(Self::Unknown)
+    }
+
+    pub(crate) fn storage_id(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Linux => "linux",
+            Self::Ubuntu => "ubuntu",
+            Self::Debian => "debian",
+            Self::Centos => "centos",
+            Self::Fedora => "fedora",
+            Self::Rhel => "rhel",
+            Self::Rocky => "rocky",
+            Self::AlmaLinux => "alma_linux",
+            Self::Arch => "arch",
+            Self::Alpine => "alpine",
+            Self::OpenSuse => "open_suse",
+            Self::Kali => "kali",
+            Self::Windows => "windows",
+            Self::Macos => "macos",
+            Self::FreeBsd => "free_bsd",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct HostHardware {
+    pub(crate) kernel: Option<String>,
+    pub(crate) logical_cores: Option<u64>,
+    pub(crate) memory_bytes: Option<u64>,
+    pub(crate) disk_bytes: Option<u64>,
+}
+impl HostHardware {
+    pub(crate) fn merge(&mut self, incoming: Self) {
+        if incoming.kernel.is_some() {
+            self.kernel = incoming.kernel;
+        }
+        if incoming.logical_cores.is_some() {
+            self.logical_cores = incoming.logical_cores;
+        }
+        if incoming.memory_bytes.is_some() {
+            self.memory_bytes = incoming.memory_bytes;
+        }
+        if incoming.disk_bytes.is_some() {
+            self.disk_bytes = incoming.disk_bytes;
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct HostOptions {
+    pub(crate) system: HostSystem,
+    pub(crate) hardware: HostHardware,
     pub(crate) connect_timeout: u32,
     pub(crate) auth_timeout: u32,
     pub(crate) idle_timeout: u32,
@@ -76,6 +250,8 @@ pub(crate) struct HostOptions {
 impl Default for HostOptions {
     fn default() -> Self {
         Self {
+            system: HostSystem::Unknown,
+            hardware: HostHardware::default(),
             connect_timeout: 15,
             auth_timeout: 30,
             idle_timeout: 0,
@@ -370,6 +546,15 @@ impl SshSession {
 
     pub(crate) fn monitor_socket(&self) -> Option<std::path::PathBuf> {
         self.control.as_ref().map(|dir| dir.path().join("s"))
+    }
+
+    pub(crate) fn host_system_hint(&self) -> HostSystem {
+        let log = fs::read(&self.trace).unwrap_or_default();
+        let log = String::from_utf8_lossy(&log);
+        if !log.lines().any(authenticated_line) {
+            return HostSystem::Unknown;
+        }
+        HostSystem::from_server_banner(&log)
     }
 
     pub(crate) fn prompt_marker(&self) -> Option<&str> {

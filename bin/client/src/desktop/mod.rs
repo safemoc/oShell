@@ -837,7 +837,8 @@ impl Desktop {
         let previous = self.settings.appearance();
         let previous_opacity = self.settings.panel_opacity();
         if matches!(&message, settings::Message::ApplyConfig) && self.assistant.mode_locked() {
-            self.settings.ai_mode_feedback(Err("当前任务尚未结束，请结束后再修改配置。".into()));
+            self.settings
+                .ai_mode_feedback(Err("当前任务尚未结束，请结束后再修改配置。".into()));
             return Task::none();
         }
         let old_visibility = config::ai_visibility();
@@ -1220,12 +1221,9 @@ impl Desktop {
     }
 
     fn ai_workspace(&self) -> Element<'_, Message> {
-        let chat = self.assistant.view(
-            true,
-            Message::Assistant,
-            None,
-            self.ai_sql_target(),
-        );
+        let chat = self
+            .assistant
+            .view(true, Message::Assistant, None, self.ai_sql_target());
         style::panel::workspace(row![chat]).into()
     }
 
@@ -1586,13 +1584,19 @@ impl Desktop {
             Page::Hosts => self.hosts.view(status_elapsed).map(Message::Hosts),
             Page::Settings => self
                 .settings
-                .view(self.terminals.paste_policy(), &self.mcp, self.hosts.mcp_hosts(), &self.assistant)
+                .view(
+                    self.terminals.paste_policy(),
+                    &self.mcp,
+                    self.hosts.mcp_hosts(),
+                    &self.assistant,
+                )
                 .map(Message::Settings),
             Page::Terminal(id) => self
                 .terminals
                 .view(
                     id,
                     &self.commands,
+                    &self.hosts,
                     self.settings.shortcuts().terminal(),
                     Message::Terminal,
                     [

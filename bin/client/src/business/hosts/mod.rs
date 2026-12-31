@@ -23,8 +23,9 @@ use crate::style::sidebar_animation;
 use crate::system::{
     credentials::{self, Secret, Source},
     ssh::{
-        Auth, ConnectionResult, ConnectionTest, Endpoint, Hop, HostOptions, MAX_HOPS, Prompt,
-        ProxyKind, Route, TestUpdate, validate_hop, validate_jump_destination,
+        Auth, ConnectionResult, ConnectionTest, Endpoint, Hop, HostHardware, HostOptions,
+        HostSystem, MAX_HOPS, Prompt, ProxyKind, Route, TestUpdate, validate_hop,
+        validate_jump_destination,
     },
     storage::hosts::{
         CredentialRecord, Group, Host, Inventory, SavedCredential, Status, StatusProbe, Store,
@@ -35,6 +36,7 @@ use uuid::Uuid;
 pub(crate) struct Library {
     store: Option<Store>,
     inventory: Inventory,
+    active_session_attempts: HashSet<(i64, i64)>,
     error: Option<String>,
     notice: Option<String>,
     workspace_page: WorkspacePage,
@@ -50,6 +52,8 @@ pub(crate) struct Library {
     collapsed: HashSet<i64>,
     group_expansion: HashMap<i64, Animation<bool>>,
     collapsed_sections: HashSet<Option<i64>>,
+    section_expansion: HashMap<Option<i64>, Animation<bool>>,
+    toast_shown_at: Option<Instant>,
     display: HostDisplay,
     selected_host: Option<i64>,
     checked_hosts: HashSet<i64>,
@@ -310,6 +314,7 @@ const HOST_EDITOR_SCROLL: &str = "host-editor-scroll";
 const TEST_INPUT_ID: &str = "host-test-ssh-input";
 // Verified against the bundled Lottie files (30 fps, 30/40 frames).
 const NEW_HOST_ANIMATION: Duration = Duration::from_secs(1);
+pub(super) const TOAST_DURATION: Duration = Duration::from_secs(3);
 const TEST_HOVER_ANIMATION: Duration = Duration::from_millis(1334);
 const TEST_RESULT_DURATION: Duration = Duration::from_millis(1334);
 
@@ -377,6 +382,7 @@ struct CategoryEditor {
     parent: Option<i64>,
     color: u8,
     error: Option<String>,
+    manager: Option<CategoryManager>,
 }
 
 #[derive(Debug, Clone)]
@@ -390,6 +396,7 @@ struct CategoryManager {
     confirming_group_delete: bool,
     delete_error: Option<String>,
     group_color_error: Option<String>,
+    edit_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -406,6 +413,14 @@ enum Field {
     IdleTimeout,
     KeepaliveInterval,
     KeepaliveCount,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DetailCopy {
+    Address,
+    Port,
+    User,
+    Password,
 }
 
 #[derive(Debug, Clone)]
@@ -479,9 +494,11 @@ enum Event {
     OpenHostDetailActions(i64),
     CopyHostAddress(i64),
     CopyHostInfo(i64),
+    CopyDetailField(i64, DetailCopy),
     ToggleFavorite(i64),
     ToggleCheckedFavorites,
     OpenCategoryManager(Category),
+    ApplyCategoryManager,
     SetCategoryManagerTab(Category),
     SearchCategories(String),
     ManageGroup(Group),
@@ -501,6 +518,7 @@ enum Event {
     ToggleGroup(i64),
     ToggleSection(Option<i64>),
     ToggleSections(Vec<Option<i64>>),
+    DismissToast,
     SetDisplay(HostDisplay),
     SelectHost(i64),
     SetHostSelected(i64, bool),
@@ -555,6 +573,9 @@ impl Request {
     pub(crate) fn saved_host(&self) -> i64 {
         self.saved.0
     }
+    pub(crate) fn saved_connection(&self) -> (i64, i64) {
+        self.saved
+    }
 }
 
 pub(crate) enum Effect {
@@ -601,6 +622,7 @@ impl Library {
         let mut library = Self {
             store: None,
             inventory: Inventory::default(),
+            active_session_attempts: HashSet::new(),
             error: None,
             notice: None,
             workspace_page: WorkspacePage::Hosts,
@@ -616,6 +638,8 @@ impl Library {
             collapsed: HashSet::new(),
             group_expansion: HashMap::new(),
             collapsed_sections: HashSet::new(),
+            section_expansion: HashMap::new(),
+            toast_shown_at: None,
             display: HostDisplay::default(),
             selected_host: None,
             checked_hosts: HashSet::new(),
@@ -636,12 +660,20 @@ impl Library {
                 use crate::system::logging::{self, Event};
                 logging::record(Event::HostStoreFailed);
                 library.error = Some(format!("无法打开主机库。{error}"));
+                library.toast_shown_at = Some(library.animation_frame);
             }
         }
         library
     }
 
     pub(crate) fn update(&mut self, Message(event): Message) -> Effect {
+        let previous = (self.error.clone(), self.notice.clone());
+        let effect = self.update_event(event);
+        self.sync_toast(&previous);
+        effect
+    }
+
+    fn update_event(&mut self, event: Event) -> Effect {
         let ignore_while_saving = match &self.dialog {
             Some(Dialog::Host(editor)) => editor.saving && !matches!(event, Event::HostSaved(_)),
             Some(Dialog::Credential(draft)) => {
@@ -1096,6 +1128,20 @@ impl Library {
                     return Effect::Ui(iced::clipboard::write(host_address(&host, true)));
                 }
             }
+            Event::CopyDetailField(id, field) => {
+                if let Some(host) = self.host(id) {
+                    match copy_detail_field(host, &self.inventory, field) {
+                        Ok(value) => {
+                            self.notice = Some("已复制".into());
+                            return Effect::Ui(iced::clipboard::write(value));
+                        }
+                        Err(error) => {
+                            self.error = Some(error);
+                            return Effect::Ui(Task::none());
+                        }
+                    }
+                }
+            }
             Event::OpenHostDetails(id) => {
                 if self.host(id).is_some() {
                     self.dialog = None;
@@ -1127,9 +1173,18 @@ impl Library {
                     confirming_group_delete: false,
                     delete_error: None,
                     group_color_error: None,
+                    edit_error: None,
                 }));
             }
+            Event::ApplyCategoryManager => {
+                if self.apply_managed_category() {
+                    self.dialog = None;
+                }
+            }
             Event::SetCategoryManagerTab(kind) => {
+                if !self.apply_managed_category() {
+                    return Effect::Ui(Task::none());
+                }
                 if let Some(Dialog::CategoryManager(manager)) = &mut self.dialog
                     && manager.kind != kind
                 {
@@ -1145,6 +1200,16 @@ impl Library {
                 }
             }
             Event::ManageGroup(group) => {
+                if !self.apply_managed_category() {
+                    return Effect::Ui(Task::none());
+                }
+                let group = self
+                    .inventory
+                    .groups
+                    .iter()
+                    .find(|g| g.id == group.id)
+                    .cloned()
+                    .unwrap_or(group);
                 if let Some(Dialog::CategoryManager(manager)) = &mut self.dialog {
                     manager.group = Some(group);
                     manager.group_color_error = None;
@@ -1153,6 +1218,20 @@ impl Library {
                 }
             }
             Event::ManageTag(tag) => {
+                let current = matches!(&self.dialog, Some(Dialog::CategoryManager(manager)) if manager.tag.as_ref()==Some(&tag));
+                if !self.apply_managed_category() {
+                    return Effect::Ui(Task::none());
+                }
+                let tag = if current {
+                    match &self.dialog {
+                        Some(Dialog::CategoryManager(manager)) => {
+                            manager.tag.clone().unwrap_or(tag)
+                        }
+                        _ => tag,
+                    }
+                } else {
+                    tag
+                };
                 if let Some(Dialog::CategoryManager(manager)) = &mut self.dialog {
                     manager.tag_name = tag.clone();
                     manager.tag = Some(tag);
@@ -1252,6 +1331,16 @@ impl Library {
                 }
             }
             Event::ViewGroupHosts(group) => {
+                if !self.apply_managed_category() {
+                    return Effect::Ui(Task::none());
+                }
+                let group = self
+                    .inventory
+                    .groups
+                    .iter()
+                    .find(|g| g.id == group.id)
+                    .cloned()
+                    .unwrap_or(group);
                 self.dialog = None;
                 self.workspace_page = WorkspacePage::Hosts;
                 self.collection = Collection::All;
@@ -1260,12 +1349,20 @@ impl Library {
                 self.clear_host_selection();
             }
             Event::OpenCategory(kind, parent) => {
+                if !self.apply_managed_category() {
+                    return Effect::Ui(Task::none());
+                }
+                let manager = match self.dialog.take() {
+                    Some(Dialog::CategoryManager(manager)) => Some(manager),
+                    _ => None,
+                };
                 self.dialog = Some(Dialog::Category(CategoryEditor {
                     kind,
                     name: String::new(),
                     parent,
                     color: 0,
                     error: None,
+                    manager,
                 }));
                 return Effect::Ui(widget::operation::focus(widget::Id::new("category-name")));
             }
@@ -1274,14 +1371,17 @@ impl Library {
                     editor.name = name;
                     editor.error = None;
                 }
-                Some(Dialog::CategoryManager(manager)) => match manager.kind {
-                    Category::Group => {
-                        if let Some(group) = &mut manager.group {
-                            group.name = name;
+                Some(Dialog::CategoryManager(manager)) => {
+                    manager.edit_error = None;
+                    match manager.kind {
+                        Category::Group => {
+                            if let Some(group) = &mut manager.group {
+                                group.name = name;
+                            }
                         }
+                        Category::Tag => manager.tag_name = name,
                     }
-                    Category::Tag => manager.tag_name = name,
-                },
+                }
                 _ => {}
             },
             Event::GroupParent(parent) => match &mut self.dialog {
@@ -1292,6 +1392,7 @@ impl Library {
                 Some(Dialog::CategoryManager(manager)) => {
                     if let Some(group) = &mut manager.group {
                         group.parent_id = parent;
+                        manager.edit_error = None;
                     }
                 }
                 _ => {}
@@ -1321,18 +1422,46 @@ impl Library {
                 animation.go_mut(expanded, self.animation_frame);
             }
             Event::ToggleSection(id) => {
-                if !self.collapsed_sections.remove(&id) {
+                let was_collapsed = self.collapsed_sections.contains(&id);
+                let expanded = if was_collapsed {
+                    self.collapsed_sections.remove(&id);
+                    true
+                } else {
                     self.collapsed_sections.insert(id);
-                }
+                    false
+                };
+                self.animation_frame = Instant::now();
+                let animation = self.section_expansion.entry(id).or_insert_with(|| {
+                    Animation::new(!was_collapsed)
+                        .duration(Duration::from_millis(200))
+                        .easing(Easing::EaseOutCubic)
+                });
+                animation.go_mut(expanded, self.animation_frame);
             }
             Event::ToggleSections(ids) => {
-                if ids.iter().all(|id| self.collapsed_sections.contains(id)) {
-                    for id in ids {
+                let expand_all = ids.iter().all(|id| self.collapsed_sections.contains(id));
+                self.animation_frame = Instant::now();
+                for id in ids {
+                    let was_collapsed = self.collapsed_sections.contains(&id);
+                    if expand_all {
                         self.collapsed_sections.remove(&id);
+                    } else {
+                        self.collapsed_sections.insert(id);
                     }
-                } else {
-                    self.collapsed_sections.extend(ids);
+                    if was_collapsed == expand_all {
+                        let animation = self.section_expansion.entry(id).or_insert_with(|| {
+                            Animation::new(!was_collapsed)
+                                .duration(Duration::from_millis(200))
+                                .easing(Easing::EaseOutCubic)
+                        });
+                        animation.go_mut(expand_all, self.animation_frame);
+                    }
                 }
+            }
+            Event::DismissToast => {
+                self.error = None;
+                self.notice = None;
+                self.toast_shown_at = None;
             }
             Event::SetDisplay(display) => {
                 if self.display != display {
@@ -1662,6 +1791,16 @@ impl Library {
         match &self.dialog {
             Some(Dialog::Host(editor)) if editor.saving => {}
             Some(Dialog::Credential(draft)) if draft.saving => {}
+            Some(Dialog::Category(_)) => {
+                if let Some(Dialog::Category(editor)) = self.dialog.take() {
+                    self.dialog = editor.manager.map(Dialog::CategoryManager);
+                }
+            }
+            Some(Dialog::CategoryManager(_)) => {
+                if self.apply_managed_category() {
+                    self.dialog = None;
+                }
+            }
             Some(_) => self.dialog = None,
             None if self.workspace_page == WorkspacePage::Credentials => {}
             None if self.details_open() => self.set_details_open(false),
@@ -1805,6 +1944,33 @@ impl Library {
         }
     }
 
+    pub(super) fn section_expand_progress(&self, id: Option<i64>) -> f32 {
+        if let Some(animation) = self.section_expansion.get(&id) {
+            animation.interpolate(0.0, 1.0, self.animation_frame)
+        } else if self.collapsed_sections.contains(&id) {
+            0.0
+        } else {
+            1.0
+        }
+    }
+
+    pub(super) fn toast_elapsed(&self) -> Option<Duration> {
+        (self.error.is_some() || self.notice.is_some())
+            .then_some(self.toast_shown_at)
+            .flatten()
+            .map(|started| self.animation_frame.saturating_duration_since(started))
+    }
+
+    fn sync_toast(&mut self, previous: &(Option<String>, Option<String>)) {
+        let changed = self.error != previous.0 || self.notice != previous.1;
+        if self.error.is_none() && self.notice.is_none() {
+            self.toast_shown_at = None;
+        } else if changed || self.toast_shown_at.is_none() {
+            self.animation_frame = Instant::now();
+            self.toast_shown_at = Some(self.animation_frame);
+        }
+    }
+
     pub(crate) fn animations_running(&self) -> bool {
         self.new_host_animation.is_some()
             || self.details_visibility.is_animating(self.animation_frame)
@@ -1812,6 +1978,11 @@ impl Library {
                 .group_expansion
                 .values()
                 .any(|animation| animation.is_animating(self.animation_frame))
+            || self
+                .section_expansion
+                .values()
+                .any(|animation| animation.is_animating(self.animation_frame))
+            || (self.toast_shown_at.is_some() && (self.error.is_some() || self.notice.is_some()))
             || (!self.checked_hosts.is_empty()
                 && self.batch_bar_entry.is_animating(self.animation_frame))
             || matches!(&self.dialog, Some(Dialog::Host(editor)) if
@@ -1825,6 +1996,15 @@ impl Library {
         self.animation_frame = self.animation_frame.max(at);
         self.group_expansion
             .retain(|_, animation| animation.is_animating(self.animation_frame));
+        self.section_expansion
+            .retain(|_, animation| animation.is_animating(self.animation_frame));
+        if self.toast_shown_at.is_some_and(|started| {
+            self.animation_frame.saturating_duration_since(started) >= TOAST_DURATION
+        }) {
+            self.error = None;
+            self.notice = None;
+            self.toast_shown_at = None;
+        }
         if self.new_host_animation.is_some_and(|(_, start)| {
             self.animation_frame.saturating_duration_since(start) >= NEW_HOST_ANIMATION
         }) {
@@ -1840,7 +2020,50 @@ impl Library {
     }
 
     pub(crate) fn record(&mut self, request: &Request, result: ConnectionResult) {
+        let previous = (self.error.clone(), self.notice.clone());
+        // A superseded, deleted or edited endpoint must not be attributed to
+        // a different host. Concurrent sessions to the same endpoint remain distinct.
+        if matches!(result, ConnectionResult::Connected) {
+            if self
+                .host(request.saved_host())
+                .is_none_or(|h| h.endpoint != request.endpoint)
+            {
+                return;
+            }
+            self.active_session_attempts
+                .insert(request.saved_connection());
+        }
         self.record_connection(Some(request.saved), result, true);
+        self.sync_toast(&previous);
+    }
+
+    pub(crate) fn record_session_end(&mut self, request: &Request) {
+        let (id, attempt) = request.saved_connection();
+        if self.active_session_attempts.remove(&(id, attempt)) {
+            if let Some(store) = &self.store {
+                let _ = store.record_ssh_end(id, attempt);
+            }
+            self.reload();
+        }
+    }
+    pub(crate) fn host_system(&self, id: i64) -> HostSystem {
+        self.host(id)
+            .map_or(HostSystem::Unknown, |h| h.options.system)
+    }
+
+    pub(crate) fn remember_host_hardware(
+        &mut self,
+        saved: (i64, i64),
+        system: HostSystem,
+        hardware: HostHardware,
+    ) {
+        if self.store.as_ref().is_some_and(|store| {
+            store
+                .remember_host_hardware(saved.0, saved.1, system, hardware)
+                .unwrap_or(false)
+        }) {
+            self.reload();
+        }
     }
 
     fn record_connection(
@@ -2267,6 +2490,109 @@ impl Library {
         }
     }
 
+    pub(crate) fn remember_host_system(&mut self, saved: (i64, i64), system: HostSystem) {
+        let (id, attempt) = saved;
+        if system == HostSystem::Unknown {
+            return;
+        }
+        if self.store.as_ref().is_some_and(|store| {
+            store
+                .remember_host_system(id, attempt, system)
+                .unwrap_or(false)
+        }) {
+            self.reload();
+        }
+    }
+
+    fn apply_managed_category(&mut self) -> bool {
+        let Some(Dialog::CategoryManager(manager)) = &self.dialog else {
+            return true;
+        };
+        let mut result = Ok(());
+        let mut new_scope = None;
+        let mut new_group = None;
+        let mut new_tag = None;
+        if let Some(store) = &self.store {
+            match manager.kind {
+                Category::Group => {
+                    if let Some(draft) = &manager.group
+                        && let Some(id) = draft.id
+                        && let Some(old) = self.inventory.groups.iter().find(|g| g.id == Some(id))
+                    {
+                        let name = draft.name.trim();
+                        if !valid_name(name) || name == Group::ungrouped().name {
+                            result = Err("请输入有效的分组名称（1–40 个字符）。");
+                        } else if self
+                            .inventory
+                            .groups
+                            .iter()
+                            .any(|g| g.id != Some(id) && g.name.eq_ignore_ascii_case(name))
+                        {
+                            result = Err("该分组名称已存在。");
+                        } else if name != old.name || draft.parent_id != old.parent_id {
+                            if store
+                                .update_group(id, name, draft.parent_id)
+                                .unwrap_or(false)
+                            {
+                                let mut saved = draft.clone();
+                                saved.name = name.to_owned();
+                                if self.scope.group().is_some_and(|g| g.id == Some(id)) {
+                                    new_scope =
+                                        Some(self.scope.select(Scope::Group(saved.clone())));
+                                }
+                                new_group = Some(saved);
+                            } else {
+                                result = Err("无法保存分组：请检查上级分组及名称。");
+                            }
+                        }
+                    }
+                }
+                Category::Tag => {
+                    if let Some(old) = &manager.tag {
+                        let name = manager.tag_name.trim();
+                        if !valid_name(name) {
+                            result = Err("请输入有效的标签名称（1–40 个字符）。");
+                        } else if self
+                            .inventory
+                            .tags
+                            .iter()
+                            .any(|tag| tag != old && tag.eq_ignore_ascii_case(name))
+                        {
+                            result = Err("该标签名称已存在。");
+                        } else if name != old {
+                            if store.rename_tag(old, name).unwrap_or(false) {
+                                if self.scope.tag() == Some(old.as_str()) {
+                                    new_scope =
+                                        Some(self.scope.select(Scope::Tag(name.to_owned())));
+                                }
+                                new_tag = Some(name.to_owned());
+                            } else {
+                                result = Err("无法保存标签名称，请重试。");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(Dialog::CategoryManager(manager)) = &mut self.dialog {
+            manager.edit_error = result.err().map(str::to_owned);
+            if let Some(group) = new_group.as_ref() {
+                manager.group = Some(group.clone());
+            }
+            if let Some(tag) = new_tag.as_ref() {
+                manager.tag = Some(tag.clone());
+                manager.tag_name = tag.clone();
+            }
+        }
+        if let Some(scope) = new_scope {
+            self.scope = scope;
+        }
+        if new_group.is_some() || new_tag.is_some() {
+            self.reload();
+        }
+        result.is_ok()
+    }
+
     fn set_managed_group_color(&mut self, color: u8) {
         let Some(Dialog::CategoryManager(manager)) = &mut self.dialog else {
             return;
@@ -2291,6 +2617,12 @@ impl Library {
             Some(Ok(true)) => {
                 group.color = color;
                 manager.group_color_error = None;
+                if self.scope.group().is_some_and(|g| g.id == Some(id)) {
+                    if let Some(mut current) = self.scope.group().cloned() {
+                        current.color = color;
+                        self.scope = self.scope.select(Scope::Group(current));
+                    }
+                }
                 self.reload();
             }
             _ => manager.group_color_error = Some("无法保存分组颜色，请重试。".into()),
@@ -2341,10 +2673,33 @@ impl Library {
                         self.group_expansion.remove(&id);
                     }
                 }
-                self.dialog = None;
-                self.scope = self.scope.select(scope);
-                self.clear_host_selection();
-                self.search.clear();
+                let manager = editor.manager.take();
+                if let Some(mut manager) = manager {
+                    manager.search.clear();
+                    manager.edit_error = None;
+                    manager.delete_error = None;
+                    manager.group_color_error = None;
+                    manager.confirming_group_delete = false;
+                    manager.confirming_tag_delete = false;
+                    match scope {
+                        Scope::Group(group) => {
+                            manager.kind = Category::Group;
+                            manager.group = Some(group);
+                        }
+                        Scope::Tag(tag) => {
+                            manager.kind = Category::Tag;
+                            manager.tag_name = tag.clone();
+                            manager.tag = Some(tag);
+                        }
+                        _ => {}
+                    }
+                    self.dialog = Some(Dialog::CategoryManager(manager));
+                } else {
+                    self.dialog = None;
+                    self.scope = self.scope.select(scope);
+                    self.clear_host_selection();
+                    self.search.clear();
+                }
                 self.reload();
             }
             Err(error) => editor.error = Some(format!("保存失败。{error}")),
@@ -2417,6 +2772,25 @@ impl Library {
         if let Err(reason) = editor.draft.reusable_name() {
             editor.error = Some(reason.to_owned());
             return Task::none();
+        }
+        if endpoint.auth == Auth::Password {
+            let saved_on_host = editor
+                .draft
+                .id
+                .and_then(|id| self.inventory.hosts.iter().find(|host| host.id == id))
+                .is_some_and(|host| {
+                    host.library_credential_id.is_none()
+                        && host.credential_id.is_some()
+                        && host.endpoint == endpoint
+                });
+            let has_password = editor.draft.library_credential_id.is_some()
+                || !editor.draft.password.expose().is_empty()
+                || (!editor.draft.clear_password
+                    && (saved_on_host || editor.draft.copy_credential_id.is_some()));
+            if !has_password {
+                editor.error = Some("请输入密码；无密码可选择直连。".to_owned());
+                return Task::none();
+            }
         }
         let status = editor.current_test_result().map(|result| result.status);
         let draft = editor.draft.clone();
@@ -2622,6 +2996,46 @@ fn save_keyring_secret(secret: &Secret) -> Result<String, String> {
     credentials::save(&id, secret)
         .map_err(|_| "无法保存到系统凭据库，请检查系统凭据服务。".to_owned())?;
     Ok(id)
+}
+
+fn copy_detail_field(
+    host: &Host,
+    inventory: &Inventory,
+    field: DetailCopy,
+) -> Result<String, String> {
+    match field {
+        DetailCopy::Address => Ok(host.endpoint.address.clone()),
+        DetailCopy::Port => Ok(host.endpoint.port.to_string()),
+        DetailCopy::User => {
+            if host.endpoint.user.is_empty() {
+                Err("该主机未设置用户名，使用系统默认用户。".into())
+            } else {
+                Ok(host.endpoint.user.clone())
+            }
+        }
+        DetailCopy::Password => {
+            if host.endpoint.auth != Auth::Password {
+                return Err("该主机不使用密码认证。".into());
+            }
+            let credential_id = host.credential_id.clone().or_else(|| {
+                host.library_credential_id.and_then(|id| {
+                    inventory
+                        .credentials
+                        .iter()
+                        .find(|c| c.id == id)
+                        .and_then(|c| c.secret_id.clone())
+                })
+            });
+            let Some(id) = credential_id else {
+                return Err("该主机未保存密码。".into());
+            };
+            match credentials::saved(&id) {
+                Ok(Some(secret)) if !secret.expose().is_empty() => Ok(secret.expose().to_owned()),
+                Ok(_) => Err("该主机未保存密码。".into()),
+                Err(_) => Err("无法读取保存的主机密码。".into()),
+            }
+        }
+    }
 }
 
 fn copy_host_info(host: &Host, inventory: &Inventory) -> Result<String, String> {
@@ -3116,6 +3530,145 @@ mod tests {
         };
         assert_eq!(manager.group.as_ref().unwrap().color, 6);
         assert!(manager.group_color_error.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn detail_copy_is_individual_and_never_reads_non_password_credentials() -> rusqlite::Result<()>
+    {
+        use crate::system::ssh::{Auth, Endpoint};
+        let mut store = Store::in_memory()?;
+        let endpoint = Endpoint {
+            address: "127.0.0.1".into(),
+            port: 2222,
+            user: "qa-copy".into(),
+            auth: Auth::Agent,
+            key_path: String::new(),
+        };
+        store.save(
+            crate::system::storage::hosts::HostUpdate {
+                id: None,
+                name: "qa",
+                group_id: None,
+                notes: "",
+                jump_ids: &[],
+                tags: &[],
+                clear_password: false,
+                library_credential_id: None,
+                new_library_credential: None,
+                options: Default::default(),
+            },
+            &endpoint,
+            None,
+            None,
+        )?;
+        let inv = store.read()?;
+        let host = &inv.hosts[0];
+        use super::{DetailCopy, copy_detail_field};
+        assert_eq!(
+            copy_detail_field(host, &inv, DetailCopy::Address).unwrap(),
+            "127.0.0.1"
+        );
+        assert_eq!(
+            copy_detail_field(host, &inv, DetailCopy::Port).unwrap(),
+            "2222"
+        );
+        assert_eq!(
+            copy_detail_field(host, &inv, DetailCopy::User).unwrap(),
+            "qa-copy"
+        );
+        assert!(copy_detail_field(host, &inv, DetailCopy::Password).is_err());
+        let mut password_host = host.clone();
+        password_host.endpoint.auth = Auth::Password;
+        assert_eq!(
+            copy_detail_field(&password_host, &inv, DetailCopy::Password).unwrap_err(),
+            "该主机未保存密码。"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn category_manager_applies_names_and_parent_and_keeps_scope() -> rusqlite::Result<()> {
+        let store = Store::in_memory()?;
+        let root = store.create_group("root", None, 1)?;
+        let child = store.create_group("child", root.id, 0)?;
+        store.create_tag("old")?;
+        let mut library = Library::with_store(Ok(store));
+        library.scope = Scope::Group(child.clone()).select(Scope::Tag("old".into()));
+        library.update(Message(Event::OpenCategoryManager(Category::Group)));
+        library.update(Message(Event::EditCategory("Renamed".into())));
+        library.update(Message(Event::GroupParent(None)));
+        library.update(Message(Event::SetCategoryManagerTab(Category::Tag)));
+        assert_eq!(library.scope.group().unwrap().name, "Renamed");
+        assert_eq!(library.scope.group().unwrap().parent_id, None);
+        library.update(Message(Event::EditCategory("new tag".into())));
+        library.update(Message(Event::ApplyCategoryManager));
+        assert!(library.dialog.is_none());
+        assert_eq!(library.scope.tag(), Some("new tag"));
+        let inv = library.store.as_ref().unwrap().read()?;
+        assert!(inv.tags.contains(&"new tag".into()));
+        assert!(!inv.tags.contains(&"old".into()));
+        assert!(
+            inv.groups
+                .iter()
+                .any(|g| g.id == child.id && g.parent_id.is_none() && g.name == "Renamed")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn category_manager_child_create_and_cancel_restore_parent_dialog() -> rusqlite::Result<()> {
+        let store = Store::in_memory()?;
+        let root = store.create_group("root", None, 1)?;
+        let mut library = Library::with_store(Ok(store));
+        library.update(Message(Event::OpenCategoryManager(Category::Group)));
+        library.update(Message(Event::SearchCategories("root".into())));
+        library.update(Message(Event::OpenCategory(Category::Group, root.id)));
+        assert!(
+            matches!(&library.dialog, Some(Dialog::Category(editor)) if editor.manager.is_some())
+        );
+        library.update(Message(Event::CloseDialog));
+        assert!(
+            matches!(&library.dialog, Some(Dialog::CategoryManager(manager)) if manager.search == "root")
+        );
+        library.update(Message(Event::OpenCategory(Category::Group, root.id)));
+        library.update(Message(Event::EditCategory("child".into())));
+        library.update(Message(Event::SaveCategory));
+        assert!(
+            matches!(&library.dialog, Some(Dialog::CategoryManager(manager)) if manager.group.as_ref().is_some_and(|g| g.name=="child" && g.parent_id==root.id))
+        );
+        library.update(Message(Event::SetCategoryManagerTab(Category::Tag)));
+        library.update(Message(Event::OpenCategory(Category::Tag, None)));
+        library.update(Message(Event::EditCategory("new tag".into())));
+        library.update(Message(Event::SaveCategory));
+        assert!(
+            matches!(&library.dialog, Some(Dialog::CategoryManager(manager)) if manager.tag.as_deref()==Some("new tag"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn category_manager_rejects_cycles_and_duplicate_names() -> rusqlite::Result<()> {
+        let store = Store::in_memory()?;
+        let root = store.create_group("root", None, 0)?;
+        let child = store.create_group("child", root.id, 0)?;
+        let mut library = Library::with_store(Ok(store));
+        library.scope = Scope::Group(root.clone());
+        library.update(Message(Event::OpenCategoryManager(Category::Group)));
+        library.update(Message(Event::GroupParent(child.id)));
+        library.update(Message(Event::ApplyCategoryManager));
+        assert!(
+            matches!(&library.dialog, Some(Dialog::CategoryManager(manager)) if manager.edit_error.is_some())
+        );
+        library.update(Message(Event::GroupParent(None)));
+        library.update(Message(Event::EditCategory("child".into())));
+        library.update(Message(Event::ApplyCategoryManager));
+        assert!(
+            matches!(&library.dialog, Some(Dialog::CategoryManager(manager)) if manager.edit_error.is_some())
+        );
+        let inv = library.store.as_ref().unwrap().read()?;
+        assert!(inv.groups.contains(&root));
+        assert!(inv.groups.contains(&child));
         Ok(())
     }
 
@@ -3619,6 +4172,26 @@ mod tests {
         let duplicate = inventory.hosts.iter().find(|host| host.id != id).unwrap();
         assert_eq!(duplicate.credential_id.as_deref(), Some("fake-reference"));
         assert!(duplicate.library_credential_id.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn password_auth_requires_a_password_or_direct_auth() -> rusqlite::Result<()> {
+        let mut library = Library::with_store(Ok(Store::in_memory()?));
+        library.update(Message(Event::OpenHost(None)));
+        library.update(Message(Event::EditField(
+            Field::Address,
+            "127.0.0.1".into(),
+        )));
+        library.update(Message(Event::SaveHost));
+        let Some(Dialog::Host(editor)) = &library.dialog else {
+            panic!("empty password should keep the host editor open");
+        };
+        assert!(!editor.saving);
+        assert_eq!(
+            editor.error.as_deref(),
+            Some("请输入密码；无密码可选择直连。")
+        );
         Ok(())
     }
 

@@ -16,18 +16,14 @@ const HELP: &str = "记录服务器配置、部署步骤和服务备注。请勿
 
 pub(super) fn render(notes: &Notes) -> Element<'_, Message> {
     let visible = notes.visible();
-    let (nav_width, list_width) = widths(notes.width);
+    let (nav_width, list_width) = style::panel::library_widths(notes.width);
     let details = if let Some(message) = notes.storage_message {
         column![container(caption(message)).padding([6, 12]), detail(notes)]
     } else {
         column![detail(notes)]
     };
     let page = style::panel::workspace(row![
-        style::panel::pane(
-            container(nav(notes, nav_width < 120.0))
-                .width(nav_width)
-                .height(Fill)
-        ),
+        nav(notes, nav_width),
         style::panel::pane(
             container(list(notes, &visible, list_width))
                 .width(list_width)
@@ -61,73 +57,50 @@ pub(super) fn terminal(notes: &Notes, width: f32) -> Element<'_, Message> {
     style::panel::pane(container(pane).padding(6))
 }
 
-fn column_space(width: f32) -> f32 {
-    width - style::panel::page_padding().x() - 2.0 * style::panel::PAGE_GAP as f32
-}
-
-fn widths(width: f32) -> (f32, f32) {
-    if width >= 1050.0 {
-        (216.0, 300.0)
-    } else if width >= 760.0 {
-        (158.0, 250.0)
-    } else {
-        (
-            108.0,
-            (column_space(width) - 108.0 - 200.0).clamp(160.0, 184.0),
-        )
-    }
-}
-
 fn tone(theme: &Theme, dark: Color, light: Color) -> Color {
     if style::is_light(theme) { light } else { dark }
 }
 
-fn nav(notes: &Notes, compact: bool) -> Element<'_, Message> {
-    let mut entries = column![
-        container(caption("笔记").size(style::type_size(style::Type::Small))).padding([2, 8])
-    ]
-    .spacing(2)
+fn nav(notes: &Notes, width: f32) -> Element<'_, Message> {
+    use style::panel as layout;
+    let compact = layout::navigation_compact(width);
+    let mut entries = column![layout::navigation_header(
+        style::section_heading("笔记"),
+        compact
+    )]
+    .spacing(layout::NAV_ITEM_GAP)
     .width(Fill);
     for filter in Filter::ALL {
         if notes.scope.is_some() && filter == Filter::Standalone {
             continue;
         }
+        let active = notes.filter == filter;
+        let tint = if active { style::ACCENT } else { MUTED };
         let symbol = match filter {
-            Filter::All => icon(Icon::Notebook, TEXT, 13),
-            Filter::Pinned => pin_icon(false, 13),
-            Filter::Standalone => icon(Icon::Pencil, TEXT, 13),
+            Filter::All => icon(Icon::Notebook, tint, layout::NAV_ICON_SIZE),
+            Filter::Pinned => pin_icon(active, layout::NAV_ICON_SIZE),
+            Filter::Standalone => icon(Icon::Pencil, tint, layout::NAV_ICON_SIZE),
         };
-        entries = entries.push(
-            button(
-                row![
-                    symbol,
-                    heading(if notes.scope.is_some() && filter == Filter::All {
-                        "主机笔记"
-                    } else {
-                        filter.label()
-                    })
-                    .size(style::type_size(style::Type::Body))
-                    .wrapping(Wrapping::None)
-                    .width(Fill),
-                    heading(
-                        notes
-                            .scoped()
-                            .filter(|note| filter.allows(note))
-                            .count()
-                            .to_string()
-                    )
-                    .size(style::type_size(style::Type::Body)),
-                ]
-                .spacing(if compact { 3 } else { 7 })
-                .align_y(iced::Center),
-            )
-            .width(Fill)
-            .padding([6, if compact { 4 } else { 8 }])
-            .on_press(Message::Filter(filter))
-            .style(move |theme, status| row_style(theme, status, notes.filter == filter, false)),
-        );
+        let label = if notes.scope.is_some() && filter == Filter::All {
+            "主机笔记"
+        } else {
+            filter.label()
+        };
+        let count = notes.scoped().filter(|note| filter.allows(note)).count();
+        entries = entries.push(layout::navigation_item(
+            row![
+                symbol,
+                ui_text(label).width(Fill).wrapping(Wrapping::None),
+                layout::navigation_badge(count, active)
+            ]
+            .spacing(layout::navigation_row_spacing(compact))
+            .align_y(iced::Center),
+            compact,
+            active,
+            Some(Message::Filter(filter)),
+        ));
     }
-    container(entries).padding([6, 7]).into()
+    layout::navigation_pane(scrollable(entries).height(Fill), width)
 }
 
 fn pin_icon<'a>(active: bool, size: u32) -> Element<'a, Message> {
@@ -538,12 +511,14 @@ fn control<'a>(label: &'static str, message: Message) -> Element<'a, Message> {
 
 #[cfg(test)]
 mod tests {
-    use super::{column_space, widths};
+    use crate::style::panel::{PAGE_GAP, library_widths, page_padding};
     #[test]
     fn compact_columns_leave_room_for_details() {
-        for width in [500.0, 650.0, 770.0, 1050.0, 1350.0] {
-            let (nav, list) = widths(width);
-            assert!(column_space(width) - nav - list >= 200.0);
+        for width in [560.0, 650.0, 770.0, 1050.0, 1350.0] {
+            let (nav, list) = library_widths(width);
+            let column_space = width - page_padding().x() - 2.0 * PAGE_GAP as f32;
+            assert!(column_space - nav - list >= 192.0);
+            assert!(nav <= list);
         }
     }
 }

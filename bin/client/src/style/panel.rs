@@ -4,7 +4,7 @@ use std::{
 };
 
 use iced::{
-    Color, Element, Fill, Length, Point, Rectangle, Renderer, Size, Theme,
+    Border, Color, Element, Fill, Length, Point, Rectangle, Renderer, Size, Theme,
     advanced::{
         Layout, Widget,
         graphics::{self, geometry::Renderer as _},
@@ -13,7 +13,7 @@ use iced::{
         widget::{Tree, tree},
     },
     mouse, wgpu,
-    widget::{Row, canvas, shader, stack},
+    widget::{Row, button, canvas, container, shader, stack},
 };
 
 use super::{HOSTS_PANEL, UiColor, is_light};
@@ -22,6 +22,142 @@ pub(crate) const PAGE_INSET: u32 = 4;
 pub(crate) const PAGE_TOP_INSET: u32 = 4;
 pub(crate) const PAGE_GAP: u32 = 8;
 const PANEL_RADIUS: f32 = 12.0;
+
+// Host-library navigation is the shared baseline for full-page side cards.
+pub(crate) const NAV_WIDTH: f32 = 256.0;
+pub(crate) const NAV_MIN_WIDTH: f32 = 160.0;
+pub(crate) const NAV_MAIN_MIN: f32 = 192.0;
+pub(crate) const NAV_COMPACT_WIDTH: f32 = 150.0;
+pub(crate) const NAV_INSET: u16 = 8;
+pub(crate) const NAV_SECTION_GAP: u32 = 16;
+pub(crate) const NAV_FOOTER_GAP: u32 = 8;
+pub(crate) const NAV_ITEM_GAP: u32 = 2;
+pub(crate) const NAV_SECTION_HEIGHT: u32 = 40;
+pub(crate) const NAV_ITEM_HEIGHT: u32 = 32;
+pub(crate) const NAV_ROW_PAD_X: u16 = 8;
+pub(crate) const NAV_ROW_PAD_X_COMPACT: u16 = 6;
+pub(crate) const NAV_ICON_SIZE: u32 = 16;
+pub(crate) const NAV_ROW_SPACING: u32 = 8;
+pub(crate) const NAV_ROW_SPACING_COMPACT: u32 = 6;
+pub(crate) const NAV_ACTION_SIZE: u32 = 24;
+
+pub(crate) fn navigation_compact(width: f32) -> bool {
+    width < NAV_COMPACT_WIDTH
+}
+
+pub(crate) fn navigation_row_padding(compact: bool) -> u16 {
+    if compact {
+        NAV_ROW_PAD_X_COMPACT
+    } else {
+        NAV_ROW_PAD_X
+    }
+}
+
+pub(crate) fn navigation_row_spacing(compact: bool) -> u32 {
+    if compact {
+        NAV_ROW_SPACING_COMPACT
+    } else {
+        NAV_ROW_SPACING
+    }
+}
+
+pub(crate) fn navigation_pane<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    width: f32,
+) -> Element<'a, Message> {
+    container(continuous(
+        container(content)
+            .padding([
+                NAV_INSET,
+                if navigation_compact(width) {
+                    4
+                } else {
+                    NAV_INSET
+                },
+            ])
+            .width(Fill)
+            .height(Fill)
+            .into(),
+        HOSTS_PANEL,
+    ))
+    .width(width)
+    .height(Fill)
+    .into()
+}
+
+pub(crate) fn navigation_header<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    compact: bool,
+) -> Element<'a, Message> {
+    container(content)
+        .padding([0, navigation_row_padding(compact)])
+        .width(Fill)
+        .height(NAV_SECTION_HEIGHT)
+        .align_y(iced::Center)
+        .into()
+}
+
+pub(crate) fn navigation_item<'a, Message: Clone + 'a>(
+    content: impl Into<Element<'a, Message>>,
+    compact: bool,
+    active: bool,
+    event: Option<Message>,
+) -> Element<'a, Message> {
+    button(
+        container(content)
+            .width(Fill)
+            .height(Fill)
+            .align_y(iced::Center),
+    )
+    .width(Fill)
+    .height(NAV_ITEM_HEIGHT)
+    .padding([0, navigation_row_padding(compact)])
+    .style(if active {
+        super::selected
+    } else {
+        super::quiet
+    })
+    .on_press_maybe(event)
+    .into()
+}
+
+pub(crate) fn navigation_badge<'a, Message: 'a>(
+    count: usize,
+    active: bool,
+) -> Element<'a, Message> {
+    use super::{
+        ACCENT, ACCENT_SURFACE, BORDER, FIELD, MUTED, PANEL, Type, caption, mix, type_size,
+    };
+    container(
+        caption(count.to_string())
+            .size(type_size(Type::Small))
+            .style(if active {
+                ACCENT.text_style()
+            } else {
+                MUTED.text_style()
+            }),
+    )
+    .padding([1, 6])
+    .style(move |theme| {
+        let light = !theme.extended_palette().is_dark;
+        let fill = if active {
+            mix(
+                ACCENT_SURFACE.resolve(theme),
+                ACCENT.resolve(theme),
+                if light { 0.14 } else { 0.16 },
+            )
+        } else if light {
+            mix(PANEL.resolve(theme), BORDER.resolve(theme), 0.35)
+        } else {
+            mix(PANEL.resolve(theme), FIELD.resolve(theme), 0.35)
+        };
+        container::Style::default().background(fill).border(Border {
+            radius: 6.0.into(),
+            ..Border::default()
+        })
+    })
+    .into()
+}
 
 pub(crate) fn page_padding() -> iced::Padding {
     iced::padding::all(PAGE_INSET)
@@ -38,6 +174,19 @@ pub(crate) fn sidebar_width(
     (available / 2.0)
         .min(available - main_minimum)
         .clamp(minimum, preferred)
+}
+
+/// Size the navigation and list cards while reserving space for details.
+pub(crate) fn library_widths(width: f32) -> (f32, f32) {
+    let left_and_middle = width - page_padding().x() - 2.0 * PAGE_GAP as f32 - 192.0;
+    let sidebar = sidebar_width(
+        left_and_middle + PAGE_GAP as f32,
+        NAV_WIDTH,
+        NAV_MIN_WIDTH,
+        NAV_MIN_WIDTH,
+    );
+    let listing = (left_and_middle - sidebar).clamp(160.0, 320.0);
+    (sidebar, listing)
 }
 
 pub(crate) fn workspace<'a, Message: 'a>(panes: Row<'a, Message>) -> Element<'a, Message> {
@@ -165,7 +314,9 @@ impl<Message> Widget<Message, Theme, Renderer> for PanelBackdrop<Message> {
                     Message,
                     Theme,
                     Renderer,
-                >>::draw(&widget, tree, renderer, theme, style, layout, cursor, viewport);
+                >>::draw(
+                    &widget, tree, renderer, theme, style, layout, cursor, viewport,
+                );
             }
             Renderer::Secondary(_) => {
                 let mut frame = canvas::Frame::new(renderer, bounds.size());
@@ -451,8 +602,9 @@ impl shader::Primitive for SuperellipsePrimitive {
                 mapped_at_creation: false,
             });
             pipeline.capacity = new_capacity;
-            let mut all =
-                Vec::with_capacity(pipeline.instances.len() * SuperellipseInstance::STRIDE as usize);
+            let mut all = Vec::with_capacity(
+                pipeline.instances.len() * SuperellipseInstance::STRIDE as usize,
+            );
             for item in &pipeline.instances {
                 all.extend_from_slice(&item.to_bytes());
             }
@@ -516,6 +668,50 @@ fn content_fill(role: UiColor, theme: &Theme, continuous: bool) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navigation_header_and_item_use_host_library_geometry() {
+        use iced::{
+            Font, Pixels,
+            advanced::{layout::Limits, renderer::Headless, widget::Tree},
+        };
+        let renderer = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(Renderer::new(
+                Font::DEFAULT,
+                Pixels(13.0),
+                Some("tiny-skia"),
+            ))
+            .unwrap();
+        for width in [NAV_WIDTH, NAV_MIN_WIDTH, 140.0] {
+            let compact = navigation_compact(width);
+            let mut header: Element<'_, ()> =
+                navigation_header(iced::widget::text("Section"), compact);
+            let mut item: Element<'_, ()> =
+                navigation_item(iced::widget::text("Item"), compact, true, Some(()));
+            for (view, height) in [
+                (&mut header, NAV_SECTION_HEIGHT),
+                (&mut item, NAV_ITEM_HEIGHT),
+            ] {
+                let mut tree = Tree::new(view.as_widget());
+                let limits = Limits::new(Size::ZERO, Size::new(width, 700.0));
+                let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
+                assert_eq!(node.bounds().height, height as f32);
+                assert_eq!(node.bounds().width, width);
+            }
+            let mut frame: Element<'_, ()> =
+                navigation_pane(iced::widget::Space::new().width(Fill).height(Fill), width);
+            let mut tree = Tree::new(frame.as_widget());
+            let node = frame.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &Limits::new(Size::ZERO, Size::new(900.0, 700.0)),
+            );
+            assert_eq!(node.bounds().width, width);
+            assert_eq!(node.bounds().height, 700.0);
+        }
+    }
 
     #[test]
     fn sidebar_shrinks_with_the_main_card_and_respects_its_minimum() {

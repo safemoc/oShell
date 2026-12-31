@@ -1,3 +1,6 @@
+mod charts;
+use charts::stacked_bar;
+
 use std::{
     collections::{HashMap, VecDeque},
     time::{Duration, Instant},
@@ -330,7 +333,13 @@ impl Monitor {
         Ok(out)
     }
 
-    pub(super) fn view(&self, id: u64, label: &str, width: f32) -> Element<'static, Message> {
+    pub(super) fn view(
+        &self,
+        id: u64,
+        label: &str,
+        width: f32,
+        system: crate::system::ssh::HostSystem,
+    ) -> Element<'static, Message> {
         let compact = width < 220.0;
         let current = self.active == Some(id);
         let data = if current {
@@ -390,14 +399,20 @@ impl Monitor {
         let hero = card(
             column![
                 row![
-                    container(icon(Icon::Server, ACCENT, 20))
-                        .padding(9)
+                    container(crate::style::system_icon(system, ACCENT, 28))
+                        .width(38)
+                        .height(38)
+                        .center_x(38)
+                        .center_y(38)
                         .style(|theme| surface(theme, ACCENT_SURFACE, 10)),
                     column![
                         raw_heading(label.to_owned())
                             .size(17)
                             .wrapping(Wrapping::WordOrGlyph),
-                        system_caption(data.and_then(|s| s.system.clone())),
+                        system_caption(
+                            data.and_then(|s| s.system.clone())
+                                .or_else(|| detected_system_caption(system))
+                        ),
                     ]
                     .spacing(2)
                     .width(Fill),
@@ -537,9 +552,9 @@ impl Monitor {
                     scrollable::Scrollbar::new().width(4).scroller_width(4)
                 )),
         ]
-        .spacing(9);
+        .spacing(panel::PAGE_GAP);
         container(panel::continuous(
-            container(body).padding(10).into(),
+            container(body).padding(panel::NAV_INSET).into(),
             LARGE_PANEL,
         ))
         .width(width)
@@ -732,6 +747,31 @@ fn status_light(collecting: bool, error: bool) -> Light {
     } else {
         Light::Online
     }
+}
+
+fn detected_system_caption(system: crate::system::ssh::HostSystem) -> Option<String> {
+    use crate::system::ssh::HostSystem::*;
+    Some(
+        match system {
+            Unknown | Other => return None,
+            Linux => "Linux",
+            Ubuntu => "Ubuntu",
+            Debian => "Debian",
+            Centos => "CentOS",
+            Fedora => "Fedora",
+            Rhel => "Red Hat Enterprise Linux",
+            Rocky => "Rocky Linux",
+            AlmaLinux => "AlmaLinux",
+            Arch => "Arch Linux",
+            Alpine => "Alpine Linux",
+            OpenSuse => "openSUSE",
+            Kali => "Kali Linux",
+            Windows => "Windows",
+            Macos => "macOS",
+            FreeBsd => "FreeBSD",
+        }
+        .into(),
+    )
 }
 
 fn system_caption(system: Option<String>) -> Element<'static, Message> {
@@ -967,73 +1007,6 @@ fn breakdown_bar(parts: Option<[f32; 3]>) -> Element<'static, Message> {
         parts.map(|parts| parts.map(|value| value / 100.0)),
         [ACCENT, GOLD, RED],
     )
-}
-
-fn stacked_bar<const N: usize>(
-    fractions: Option<[f32; N]>,
-    colors: [UiColor; N],
-) -> Element<'static, Message> {
-    canvas(StackedBar { fractions, colors })
-        .width(Fill)
-        .height(8)
-        .into()
-}
-
-struct StackedBar<const N: usize> {
-    fractions: Option<[f32; N]>,
-    colors: [UiColor; N],
-}
-
-impl<const N: usize> canvas::Program<Message> for StackedBar<N> {
-    type State = ();
-
-    fn draw(
-        &self,
-        _: &(),
-        renderer: &Renderer,
-        theme: &Theme,
-        bounds: Rectangle,
-        _: mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let w = frame.width();
-        let h = frame.height();
-        frame.fill(
-            &canvas::Path::rounded_rectangle(Point::ORIGIN, Size::new(w, h), (h / 2.0).into()),
-            BORDER.resolve(theme).scale_alpha(0.55),
-        );
-        if let Some(fractions) = self.fractions {
-            let mut start = 0.0;
-            for (fraction, color) in fractions.into_iter().zip(self.colors) {
-                let end = (start + fraction.max(0.0)).min(1.0);
-                let width = (end - start) * w;
-                if width > 0.0 {
-                    let radius = (h / 2.0).min(width);
-                    let left = if start == 0.0 { radius } else { 0.0 };
-                    let right = if end >= 1.0 - f32::EPSILON {
-                        radius
-                    } else {
-                        0.0
-                    };
-                    frame.fill(
-                        &canvas::Path::rounded_rectangle(
-                            Point::new(start * w, 0.0),
-                            Size::new(width, h),
-                            iced::border::Radius {
-                                top_left: left,
-                                top_right: right,
-                                bottom_right: right,
-                                bottom_left: left,
-                            },
-                        ),
-                        color.resolve(theme),
-                    );
-                }
-                start = end;
-            }
-        }
-        vec![frame.into_geometry()]
-    }
 }
 
 fn breakdown_legend(parts: Option<[f32; 3]>, compact: bool) -> Element<'static, Message> {
@@ -1360,15 +1333,7 @@ fn chart(
         let caption = (height >= 56).then_some("等待趋势数据");
         return loading_panel(color, height, caption);
     }
-    canvas(Trend {
-        primary,
-        secondary,
-        max,
-        color,
-    })
-    .width(Fill)
-    .height(height)
-    .into()
+    charts::trend_chart(primary, secondary, max, height, color)
 }
 
 fn loading_panel(
@@ -1467,9 +1432,22 @@ fn entrance_progress(elapsed: Duration) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
-fn reveal_points(points: &[Point], limit: f32) -> Vec<Point> {
-    let mut visible = Vec::with_capacity(points.len());
-    for &point in points {
+// Align all four edges in window coordinates before converting back to
+// the canvas. Leave room for the last sample even at 0% or 100% usage.
+fn trend_plot(bounds: Rectangle) -> Rectangle {
+    Rectangle {
+        x: bounds.x.round() - bounds.x,
+        y: bounds.y.round() - bounds.y,
+        width: (bounds.x + bounds.width).round() - bounds.x.round(),
+        height: (bounds.y + bounds.height).round() - bounds.y.round(),
+    }
+    .shrink(4.0)
+}
+
+fn reveal_points(points: impl IntoIterator<Item = Point>, limit: f32) -> Vec<Point> {
+    let points = points.into_iter();
+    let mut visible = Vec::with_capacity(points.size_hint().1.unwrap_or_default());
+    for point in points {
         if point.x <= limit {
             visible.push(point);
         } else {
@@ -1491,142 +1469,49 @@ fn reveal_points(points: &[Point], limit: f32) -> Vec<Point> {
     visible
 }
 
-struct Trend {
-    primary: Series,
-    secondary: Series,
+fn revealed_segments(
+    values: &[(f32, Option<f64>)],
+    plot: Rectangle,
     max: f64,
-    color: UiColor,
+    limit: f32,
+) -> impl Iterator<Item = Vec<Point>> {
+    let baseline = plot.y + plot.height;
+    values
+        .split(|(_, value)| value.is_none())
+        .filter(|segment| !segment.is_empty())
+        .map(move |segment| {
+            let points = segment.iter().filter_map(|&(position, value)| {
+                let ratio = (value? / max).clamp(0.0, 1.0) as f32;
+                Some(Point::new(
+                    plot.x + position * plot.width,
+                    baseline - plot.height * ratio,
+                ))
+            });
+            reveal_points(points, limit)
+        })
 }
 
-struct TrendState {
-    started: Instant,
-    now: Instant,
-}
-
-impl Default for TrendState {
-    fn default() -> Self {
-        let now = Instant::now();
-        Self { started: now, now }
-    }
-}
-
-impl canvas::Program<Message> for Trend {
-    type State = TrendState;
-
-    fn update(
-        &self,
-        state: &mut Self::State,
-        event: &Event,
-        _: Rectangle,
-        _: mouse::Cursor,
-    ) -> Option<canvas::Action<Message>> {
-        if let Event::Window(window::Event::RedrawRequested(at)) = event {
-            state.now = state.now.max(*at);
-            if state.now.saturating_duration_since(state.started) < CHART_ENTRANCE {
-                return Some(canvas::Action::request_redraw_at(
-                    *at + CHART_FRAME_INTERVAL,
-                ));
-            }
-        }
-        None
-    }
-
-    fn draw(
-        &self,
-        state: &Self::State,
-        renderer: &Renderer,
-        theme: &Theme,
-        bounds: Rectangle,
-        _: mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let w = frame.width();
-        let h = frame.height();
-        let progress = entrance_progress(state.now.saturating_duration_since(state.started));
-        let limit = 3.0 + (w - 6.0) * progress;
-        let dim = BORDER
-            .resolve(theme)
-            .scale_alpha(0.45 * (0.35 + 0.65 * progress));
-        for fraction in [0.25, 0.5, 0.75] {
-            let y = h - 3.0 - (h - 6.0) * fraction;
-            frame.stroke(
-                &canvas::Path::line(Point::new(0.0, y), Point::new(w, y)),
-                canvas::Stroke::default().with_width(1.0).with_color(dim),
-            );
-        }
-        frame.stroke(
-            &canvas::Path::line(Point::new(0.0, h - 3.0), Point::new(w, h - 3.0)),
-            canvas::Stroke::default()
-                .with_color(BORDER.resolve(theme).scale_alpha(0.35 + 0.65 * progress)),
-        );
-        for (values, color) in [(&self.secondary, SUCCESS), (&self.primary, self.color)] {
-            let mut current = Vec::new();
-            let mut segments: Vec<Vec<Point>> = Vec::new();
-            for &(position, value) in values {
-                if let Some(value) = value {
-                    let x = (w - 6.0) * position;
-                    let y = h - 3.0 - (h - 6.0) * (value / self.max).clamp(0.0, 1.0) as f32;
-                    current.push(Point::new(x + 3.0, y));
-                } else if !current.is_empty() {
-                    segments.push(std::mem::take(&mut current));
+// Canvas fallback aligns plateaus in logical coordinates. The shader maps
+// unrounded samples into the physical plot after applying the display scale.
+fn trend_segments(
+    values: &[(f32, Option<f64>)],
+    plot: Rectangle,
+    max: f64,
+    limit: f32,
+) -> impl Iterator<Item = Vec<Point>> {
+    revealed_segments(values, plot, max, limit).map(move |mut visible| {
+        // Only snap horizontal runs. Rounding every vertex would stair-step
+        // shallow slopes and collapse closely spaced samples.
+        for run in visible.chunk_by_mut(|a, b| a.y == b.y) {
+            if run.len() > 1 {
+                let y = plot.y + (run[0].y - plot.y).round();
+                for point in run {
+                    point.y = y;
                 }
             }
-            if !current.is_empty() {
-                segments.push(current);
-            }
-            let color = color.resolve(theme);
-            let line_color = color.scale_alpha(0.3 + 0.7 * progress);
-            let mut frontier = None;
-            for segment in &segments {
-                let visible = reveal_points(segment, limit);
-                if let Some(&point) = visible.last() {
-                    frontier = Some(point);
-                }
-                if visible.len() >= 2 {
-                    let fill = canvas::Path::new(|path| {
-                        path.move_to(Point::new(visible[0].x, h - 3.0));
-                        for point in &visible {
-                            path.line_to(*point);
-                        }
-                        path.line_to(Point::new(visible[visible.len() - 1].x, h - 3.0));
-                        path.close();
-                    });
-                    let gradient = iced::advanced::graphics::gradient::Linear::new(
-                        Point::new(0.0, 0.0),
-                        Point::new(0.0, h),
-                    )
-                    .add_stop(0.0, color.scale_alpha(0.26 * progress))
-                    .add_stop(1.0, color.scale_alpha(0.0));
-                    frame.fill(&fill, gradient);
-                    let trace = canvas::Path::new(|path| {
-                        path.move_to(visible[0]);
-                        for point in &visible[1..] {
-                            path.line_to(*point);
-                        }
-                    });
-                    frame.stroke(
-                        &trace,
-                        canvas::Stroke::default()
-                            .with_width(1.8)
-                            .with_color(line_color)
-                            .with_line_join(canvas::LineJoin::Round)
-                            .with_line_cap(canvas::LineCap::Round),
-                    );
-                }
-            }
-            if let Some(point) = frontier {
-                frame.fill(
-                    &canvas::Path::circle(point, 4.0),
-                    color.scale_alpha(0.25 * progress),
-                );
-                frame.fill(
-                    &canvas::Path::circle(point, 2.2),
-                    color.scale_alpha(0.4 + 0.6 * progress),
-                );
-            }
         }
-        vec![frame.into_geometry()]
-    }
+        visible
+    })
 }
 
 pub(super) fn size(bytes: f64) -> String {
@@ -1927,6 +1812,41 @@ mod tests {
     }
 
     #[test]
+    fn plot_aligns_fractional_layout_and_keeps_end_markers_inside() {
+        let bounds = Rectangle::new(Point::new(7.625, 28.25), Size::new(141.75, 34.0));
+        let plot = trend_plot(bounds);
+        for (origin, start, span, length) in [
+            (bounds.x, plot.x, plot.width, bounds.width),
+            (bounds.y, plot.y, plot.height, bounds.height),
+        ] {
+            assert_eq!((origin + start).fract(), 0.0);
+            assert_eq!((origin + start + span).fract(), 0.0);
+            assert!(start >= 3.5 && start + span + 3.5 <= length);
+        }
+    }
+
+    #[test]
+    fn trend_aligns_plateaus_without_rounding_peaks_or_bridging_gaps() {
+        let plot = Rectangle::new(Point::new(4.0, 3.75), Size::new(100.0, 26.0));
+        let values = vec![
+            (0.0, Some(20.0)),
+            (0.1, Some(20.0)),
+            (0.25, None),
+            (0.5, Some(0.0)),
+            (0.505, Some(95.0)),
+            (1.0, Some(0.0)),
+        ];
+        let segments: Vec<_> = trend_segments(&values, plot, 100.0, 104.0).collect();
+        assert_eq!(segments.len(), 2);
+        assert_eq!(
+            segments[0],
+            [Point::new(4.0, 24.75), Point::new(14.0, 24.75)]
+        );
+        assert_eq!(segments[1].len(), 3);
+        assert!(segments[1][1].distance(Point::new(54.5, 5.05)) < 0.001);
+    }
+
+    #[test]
     fn chart_entrance_starts_empty_and_settles_at_full_reveal() {
         assert_eq!(entrance_progress(Duration::ZERO), 0.0);
         assert_eq!(entrance_progress(CHART_ENTRANCE), 1.0);
@@ -1949,12 +1869,12 @@ mod tests {
             Point::new(20.0, 10.0),
             Point::new(30.0, 0.0),
         ];
-        assert!(reveal_points(&points, 5.0).is_empty());
-        assert_eq!(reveal_points(&points, 10.0), vec![Point::new(10.0, 4.0)]);
-        let partial = reveal_points(&points, 15.0);
+        assert!(reveal_points(points, 5.0).is_empty());
+        assert_eq!(reveal_points(points, 10.0), vec![Point::new(10.0, 4.0)]);
+        let partial = reveal_points(points, 15.0);
         assert_eq!(partial.len(), 2);
         assert_eq!(partial[1].x, 15.0);
         assert!((partial[1].y - 7.0).abs() < 0.001);
-        assert_eq!(reveal_points(&points, 100.0), points);
+        assert_eq!(reveal_points(points, 100.0), points);
     }
 }

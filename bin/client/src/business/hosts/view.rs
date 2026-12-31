@@ -3,6 +3,7 @@ use std::fmt;
 mod connection_icons;
 mod group_badge;
 mod host_editor;
+mod liquid_toggle;
 mod overlays;
 mod slide_in;
 mod test_animation;
@@ -11,15 +12,15 @@ use iced::{
     Border, Color, Element, Fill, Length, Padding, Point, Rectangle, Renderer, Shadow, Shrink,
     Theme, Vector, color, keyboard, mouse, touch,
     widget::{
-        Space, button, canvas, checkbox, column, container, grid, hover, mouse_area, opaque,
-        pick_list, pin, responsive, row, rule, scrollable, stack, text, tooltip,
+        Space, button, canvas, checkbox, column, container, grid, hover, mouse_area, opaque, pin,
+        responsive, row, rule, scrollable, stack, text, tooltip,
     },
 };
 
 use super::{
     Category, CategoryEditor, Collection, CredentialDraft, CredentialEdit, CredentialKind, Dialog,
-    Event, Group, Host, HostDisplay, Library, Message, NewHostButton, Scope, Status, WorkspacePage,
-    model::host_address, panel,
+    Event, Group, Host, HostDisplay, Library, Message, NewHostButton, Scope, Status,
+    TOAST_DURATION, WorkspacePage, model::host_address, panel,
 };
 use crate::config::HostSortKey;
 use crate::{
@@ -27,33 +28,36 @@ use crate::{
     style::{
         ACCENT, ACCENT_SURFACE, BORDER, FIELD, Icon, LARGE_PANEL, MUTED, ON_PRIMARY, PANEL, RED,
         SCRIM, SIDEBAR, TEXT, UiColor, caption, card, heading, icon, input, line_height,
-        panel::{PAGE_GAP, PAGE_INSET, PAGE_TOP_INSET, page_padding},
+        panel::{
+            NAV_ACTION_SIZE as SIDEBAR_ACTION_SIZE, NAV_FOOTER_GAP as SIDEBAR_FOOTER_GAP,
+            NAV_ICON_SIZE as SIDEBAR_GROUP_BADGE_SIZE, NAV_ITEM_GAP as SIDEBAR_ITEM_GAP,
+            NAV_ITEM_HEIGHT as SIDEBAR_ITEM_HEIGHT, NAV_MAIN_MIN, NAV_MIN_WIDTH,
+            NAV_ROW_PAD_X as SIDEBAR_ROW_PAD_X, NAV_ROW_PAD_X_COMPACT as SIDEBAR_ROW_PAD_X_COMPACT,
+            NAV_ROW_SPACING as SIDEBAR_ROW_SPACING,
+            NAV_ROW_SPACING_COMPACT as SIDEBAR_ROW_SPACING_COMPACT,
+            NAV_SECTION_GAP as SIDEBAR_SECTION_GAP, NAV_SECTION_HEIGHT as SIDEBAR_SECTION_HEIGHT,
+            NAV_WIDTH, PAGE_GAP, PAGE_INSET, PAGE_TOP_INSET, navigation_badge, navigation_compact,
+            navigation_pane, page_padding,
+        },
         primary, quiet, raw_caption, raw_heading, raw_text, secondary, section_heading, selected,
         status_dot::Light,
-        surface, ui_input, ui_text,
+        surface, ui_input, ui_pick_list, ui_text,
     },
-    system::{credentials::Secret, storage::hosts::SavedCredential},
+    system::{credentials::Secret, ssh::Auth, storage::hosts::SavedCredential},
 };
 
-const CONTENT_INSET: u32 = 20;
-const HEADER_TOP: u32 = 20;
-const ACTION_TOP: u32 = 6;
-const ACTION_HEIGHT: u32 = 38;
-const SIDEBAR_INSET: u16 = 8;
-const SIDEBAR_SECTION_GAP: u32 = 16;
-const SIDEBAR_FOOTER_GAP: u32 = 8;
-const SIDEBAR_ITEM_GAP: u32 = 2;
-const SIDEBAR_SECTION_HEIGHT: u32 = 40;
-const SIDEBAR_ITEM_HEIGHT: u32 = 32;
-const SIDEBAR_ROW_PAD_X: u16 = 8;
-const SIDEBAR_ROW_PAD_X_COMPACT: u16 = 6;
-const SIDEBAR_ROW_SPACING: u32 = 8;
-const SIDEBAR_ROW_SPACING_COMPACT: u32 = 6;
+const HEADER_TOP: u32 = 16;
+const WORKSPACE_PAD: u16 = 16;
+const WORKSPACE_PAD_COMPACT: u16 = 12;
+const WORKSPACE_HEADER_HEIGHT: u32 = 42;
+const WORKSPACE_HEADER_GAP: u32 = 12;
+const WORKSPACE_SECTION_GAP: u32 = 12;
+const WORKSPACE_TOOLBAR_HEIGHT: u32 = 32;
+const WORKSPACE_TOOLBAR_GAP: u32 = 8;
+const ACTION_HEIGHT: u32 = 34;
 const SIDEBAR_GROUP_INDENT: usize = 12;
-const SIDEBAR_GROUP_BADGE_SIZE: u32 = 16;
 const SIDEBAR_GROUP_BADGE_GAP: u32 = 7;
 const SIDEBAR_ACTION_GAP: u32 = 4;
-const SIDEBAR_ACTION_SIZE: u32 = 24;
 const FAVORITE_BLUE: UiColor = UiColor::new(color!(0x60a5fa), color!(0x2563eb));
 const CHECKBOX_SIZE: u32 = 16;
 const CONTEXT_MENU_WIDTH: u32 = 224;
@@ -156,7 +160,16 @@ impl Library {
         match &self.dialog {
             Some(Dialog::Host(editor)) => layout.push(self.host_dialog(editor)).into(),
             Some(Dialog::Credential(draft)) => layout.push(credential_form(draft)).into(),
-            Some(Dialog::Category(editor)) => layout.push(self.category_dialog(editor)).into(),
+            Some(Dialog::Category(editor)) => {
+                if let Some(manager) = editor.manager.as_ref() {
+                    layout
+                        .push(self.category_manager(manager))
+                        .push(self.category_dialog(editor))
+                        .into()
+                } else {
+                    layout.push(self.category_dialog(editor)).into()
+                }
+            }
             Some(Dialog::CategoryManager(manager)) => {
                 layout.push(self.category_manager(manager)).into()
             }
@@ -205,7 +218,12 @@ impl Library {
                     .align_right(Fill)
                     .padding(
                         Padding::ZERO
-                            .top(PAGE_TOP_INSET + HEADER_TOP + ACTION_TOP + ACTION_HEIGHT + 6)
+                            .top(
+                                PAGE_TOP_INSET
+                                    + u32::from(WORKSPACE_PAD)
+                                    + WORKSPACE_HEADER_HEIGHT
+                                    + 6,
+                            )
                             .right(
                                 PAGE_INSET as f32
                                     + workspace_inset(workspace)
@@ -227,7 +245,14 @@ impl Library {
                         .align_right(Fill)
                         .padding(
                             Padding::ZERO
-                                .top(PAGE_TOP_INSET + HEADER_TOP + ACTION_TOP + ACTION_HEIGHT + 6)
+                                .top(
+                                    PAGE_TOP_INSET
+                                        + u32::from(WORKSPACE_PAD)
+                                        + WORKSPACE_HEADER_HEIGHT
+                                        + WORKSPACE_HEADER_GAP
+                                        + WORKSPACE_TOOLBAR_HEIGHT
+                                        + 6,
+                                )
                                 .right(
                                     PAGE_INSET as f32
                                         + workspace_inset(workspace)
@@ -243,7 +268,7 @@ impl Library {
     }
 
     fn sidebar(&self, width: f32) -> View<'_> {
-        let compact = width < 150.0;
+        let compact = navigation_compact(width);
         let showing_hosts = self.workspace_page == WorkspacePage::Hosts;
         let all = &self.inventory.hosts;
         let collection_row = |glyph, collection: Collection| {
@@ -331,27 +356,67 @@ impl Library {
                     .align_y(iced::Center),
             );
         }
-        let credentials = Self::navigation_row(
-            Icon::Key,
-            "凭证库",
-            None,
-            !showing_hosts,
-            Event::ShowCredentials,
-            compact,
-        );
+        let credentials = column![
+            container(divider()).padding([0, row_pad_x]),
+            Self::sidebar_section_button("凭证库", !showing_hosts, Event::ShowCredentials, compact),
+        ]
+        .spacing(SIDEBAR_FOOTER_GAP);
         let navigation = panel_scroll(
             column![library, groups, tags].spacing(SIDEBAR_SECTION_GAP),
             compact,
         );
-        container(panel::view(
-            container(column![navigation, credentials].spacing(SIDEBAR_FOOTER_GAP))
-                .padding([SIDEBAR_INSET, if compact { 4 } else { SIDEBAR_INSET }])
+        navigation_pane(
+            column![navigation, credentials].spacing(SIDEBAR_FOOTER_GAP),
+            width,
+        )
+    }
+
+    fn sidebar_section_button<'a>(
+        label: &'static str,
+        active: bool,
+        event: Event,
+        compact: bool,
+    ) -> View<'a> {
+        let label_text = section_heading(label)
+            .width(Fill)
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .style(if active {
+                TEXT.text_style()
+            } else {
+                MUTED.text_style()
+            });
+        let content = row![
+            container(sidebar_icon(Icon::Key, if active { ACCENT } else { MUTED }))
+                .width(SIDEBAR_GROUP_BADGE_SIZE)
+                .height(SIDEBAR_GROUP_BADGE_SIZE)
+                .center_x(SIDEBAR_GROUP_BADGE_SIZE)
+                .center_y(SIDEBAR_GROUP_BADGE_SIZE),
+            label_text,
+        ]
+        .spacing(if compact {
+            SIDEBAR_ROW_SPACING_COMPACT
+        } else {
+            SIDEBAR_ROW_SPACING
+        })
+        .align_y(iced::Center);
+        button(
+            container(content)
                 .width(Fill)
                 .height(Fill)
-                .into(),
-        ))
-        .width(width)
-        .height(Fill)
+                .align_y(iced::Center),
+        )
+        .padding([
+            0,
+            if compact {
+                SIDEBAR_ROW_PAD_X_COMPACT
+            } else {
+                SIDEBAR_ROW_PAD_X
+            },
+        ])
+        .width(Fill)
+        .height(SIDEBAR_ITEM_HEIGHT)
+        .style(if active { selected } else { quiet })
+        .on_press(Message(event))
         .into()
     }
 
@@ -373,7 +438,11 @@ impl Library {
                 .wrapping(text::Wrapping::WordOrGlyph)
         };
         let mut content = row![
-            icon(glyph, if active { ACCENT } else { MUTED }, 15),
+            container(sidebar_icon(glyph, if active { ACCENT } else { MUTED }))
+                .width(SIDEBAR_GROUP_BADGE_SIZE)
+                .height(SIDEBAR_GROUP_BADGE_SIZE)
+                .center_x(SIDEBAR_GROUP_BADGE_SIZE)
+                .center_y(SIDEBAR_GROUP_BADGE_SIZE),
             label_text,
         ]
         .spacing(if compact {
@@ -521,6 +590,11 @@ impl Library {
         let filter = self.search.trim().to_lowercase();
         let visible = self.filtered_hosts();
         let compact = width < 270.0;
+        let pad = if compact {
+            WORKSPACE_PAD_COMPACT
+        } else {
+            WORKSPACE_PAD
+        };
         let summary = if self.refreshing_host_status {
             "正在刷新主机状态…".to_owned()
         } else {
@@ -528,50 +602,49 @@ impl Library {
         };
         let add_elapsed = self.new_host_elapsed(NewHostButton::Toolbar);
         let add_host = if compact {
-            connection_icons::add(ON_PRIMARY.into(), 18, add_elapsed)
+            connection_icons::add(ON_PRIMARY.into(), 16, add_elapsed)
         } else {
             add_host_label("新建主机", ON_PRIMARY.into(), add_elapsed)
         };
         let header = row![
-            column![workspace_heading(self.collection.title()), caption(summary)]
-                .spacing(5)
-                .width(Fill),
-            container(
-                row![
-                    tooltip(
-                        button(icon(Icon::More, TEXT, 18))
-                            .padding([0, 10])
-                            .height(ACTION_HEIGHT)
-                            .style(if matches!(self.dialog, Some(Dialog::HostActions)) {
-                                selected
-                            } else {
-                                secondary
-                            })
-                            .on_press(Message(Event::OpenHostActions)),
-                        container(caption("更多操作"))
-                            .padding(5)
-                            .style(|theme| card(theme, SIDEBAR, 5)),
-                        tooltip::Position::Top,
-                    ),
-                    button(
-                        container(add_host)
-                            .height(ACTION_HEIGHT)
-                            .center_y(ACTION_HEIGHT),
-                    )
-                    .padding([0, if compact { 10 } else { 14 }])
+            column![
+                workspace_heading(self.collection.title()),
+                caption(summary).size((config::typography().size - 1.0).max(11.0)),
+            ]
+            .spacing(4)
+            .width(Fill),
+            row![
+                button(
+                    container(icon(Icon::More, TEXT, 16))
+                        .width(Fill)
+                        .height(Fill)
+                        .center_x(Fill)
+                        .center_y(Fill),
+                )
+                .padding(0)
+                .width(ACTION_HEIGHT)
+                .height(ACTION_HEIGHT)
+                .style(if matches!(self.dialog, Some(Dialog::HostActions)) {
+                    selected
+                } else {
+                    secondary
+                })
+                .on_press(Message(Event::OpenHostActions)),
+                button(container(add_host).height(Fill).align_y(iced::Center),)
+                    .padding([0, if compact { 8 } else { 12 }])
+                    .height(ACTION_HEIGHT)
                     .style(primary)
                     .on_press(Message(if self.store.is_some() {
                         Event::AnimateNewHost(NewHostButton::Toolbar)
                     } else {
                         Event::Noop
                     })),
-                ]
-                .spacing(6)
-                .align_y(iced::Center)
-            )
-            .padding(Padding::ZERO.top(ACTION_TOP)),
+            ]
+            .spacing(8)
+            .align_y(iced::Center),
         ]
-        .spacing(if compact { 6 } else { 12 });
+        .align_y(iced::Center)
+        .spacing(if compact { 8 } else { 12 });
         let mut by_group = std::collections::HashMap::<_, Vec<_>>::new();
         for host in visible.iter().copied() {
             by_group.entry(host.group.id).or_default().push(host);
@@ -579,23 +652,7 @@ impl Library {
         let visible_groups = by_group.keys().copied().collect::<Vec<_>>();
         let ids = visible.iter().map(|host| host.id).collect::<Vec<_>>();
         let all_checked = ids.iter().all(|id| self.checked_hosts.contains(id));
-        let mut body = column![self.workspace_toolbar(visible_groups)].spacing(15);
-        if let Some(error) = &self.error {
-            body = body.push(
-                container(ui_text(error).style(RED.text_style()))
-                    .padding(12)
-                    .width(Fill)
-                    .style(|theme| card(theme, PANEL, 8)),
-            );
-        }
-        if let Some(notice) = &self.notice {
-            body = body.push(
-                container(ui_text(notice).wrapping(text::Wrapping::WordOrGlyph))
-                    .padding(12)
-                    .width(Fill)
-                    .style(|theme| card(theme, PANEL, 8)),
-            );
-        }
+        let mut body = column![].spacing(WORKSPACE_SECTION_GAP).width(Fill);
         if visible.is_empty() {
             let empty = if !filter.is_empty() {
                 column![
@@ -603,6 +660,7 @@ impl Library {
                     caption("试试其他名称、地址或标签。"),
                     button(ui_text("清除筛选"))
                         .style(secondary)
+                        .padding([6, 12])
                         .on_press(Message(Event::ClearFilters))
                 ]
             } else if self.store.is_some() {
@@ -616,7 +674,7 @@ impl Library {
                             self.new_host_elapsed(NewHostButton::EmptyState),
                         ))
                         .style(secondary)
-                        .padding([8, 12])
+                        .padding([6, 12])
                         .on_press(Message(Event::AnimateNewHost(NewHostButton::EmptyState)))
                     ],
                     Collection::Favorites => column![heading("暂无收藏的主机")],
@@ -632,13 +690,13 @@ impl Library {
                         container(icon(Icon::Server, ACCENT, 24))
                             .padding(12)
                             .style(|theme| surface(theme, ACCENT_SURFACE, 10)),
-                        empty.align_x(iced::Center).spacing(10),
+                        empty.align_x(iced::Center).spacing(8),
                     ]
                     .align_x(iced::Center)
                     .spacing(16),
                 )
                 .center_x(Fill)
-                .height(255)
+                .height(240)
                 .align_y(iced::Center)
                 .style(|theme| card(theme, LARGE_PANEL, 12)),
             );
@@ -666,17 +724,11 @@ impl Library {
                 }
             }
         }
-        let inset = iced::padding::horizontal(workspace_inset(width));
-        let results = panel_scroll(
-            container(body).padding(inset.bottom(24)).width(Fill),
-            compact,
-        );
-        let mut workspace = column![
-            container(header).padding(inset.top(HEADER_TOP).bottom(16)),
-            container(results.width(Fill)).padding(Padding::ZERO.right(4).bottom(8)),
-        ]
-        .width(Fill)
-        .height(Fill);
+        let results = panel_scroll(body, compact).width(Fill);
+        let mut workspace_col = column![header, self.workspace_toolbar(visible_groups), results,]
+            .spacing(WORKSPACE_HEADER_GAP)
+            .width(Fill)
+            .height(Fill);
         let checked_count = self.checked_hosts.len();
         if checked_count > 0 {
             let progress = self
@@ -686,24 +738,42 @@ impl Library {
                 .checked_hosts
                 .iter()
                 .all(|id| self.host(*id).is_some_and(|host| host.favorite));
-            workspace = workspace.push(slide_in::view(
+            workspace_col = workspace_col.push(slide_in::view(
                 host_selection_bar(checked_count, ids, all_checked, all_favorite),
                 progress,
             ));
         }
-        panel::view(workspace.into())
+        let base = container(workspace_col)
+            .padding(pad)
+            .width(Fill)
+            .height(Fill);
+        let content: View<'_> = if let Some((is_error, message)) = self
+            .error
+            .as_deref()
+            .map(|msg| (true, msg))
+            .or_else(|| self.notice.as_deref().map(|msg| (false, msg)))
+        {
+            let alpha = toast_opacity(self.toast_elapsed());
+            if alpha > 0.001 {
+                stack![base, workspace_toast(message, is_error, alpha)]
+                    .width(Fill)
+                    .height(Fill)
+                    .into()
+            } else {
+                base.into()
+            }
+        } else {
+            base.into()
+        };
+        panel::view(content)
     }
 
     fn workspace_toolbar(&self, groups: Vec<Option<i64>>) -> View<'_> {
         let all_collapsed =
             !groups.is_empty() && groups.iter().all(|id| self.collapsed_sections.contains(id));
         let toolbar = responsive(move |size| {
-            let control = |glyph, action, active| {
-                icon_button(glyph, action, active)
-                    .padding([5, if size.width < 185.0 { 4 } else { 7 }])
-            };
             let find = row![
-                icon(Icon::Search, MUTED, 16),
+                icon(Icon::Search, MUTED, 15),
                 ui_input(
                     if size.width < 210.0 {
                         "搜索主机"
@@ -713,7 +783,7 @@ impl Library {
                     &self.search,
                 )
                 .id("host-search")
-                .padding([8, 5])
+                .padding([0, 2])
                 .on_input(|value| Message(Event::Search(value)))
                 .style(|theme, status| {
                     let mut style = input(theme, status);
@@ -722,18 +792,24 @@ impl Library {
                 }),
             ]
             .align_y(iced::Center)
-            .spacing(4);
-            let search = container(find)
-                .padding([0, 8])
-                .width(Fill)
-                .max_width(280)
-                .style(|theme| card(theme, FIELD, 8));
-            let mut controls = row![].spacing(6).align_y(iced::Center);
+            .spacing(6);
+            let search = container(
+                container(find)
+                    .width(Fill)
+                    .height(Fill)
+                    .align_y(iced::Center),
+            )
+            .padding([0, 10])
+            .height(WORKSPACE_TOOLBAR_HEIGHT)
+            .width(Fill)
+            .max_width(300)
+            .style(|theme| card(theme, FIELD, 8));
+            let mut controls = row![].spacing(WORKSPACE_TOOLBAR_GAP).align_y(iced::Center);
             if self.collection == Collection::All
                 && self.scope == Scope::All
                 && self.search.trim().is_empty()
             {
-                controls = controls.push(control(
+                controls = controls.push(workspace_icon_button(
                     if all_collapsed {
                         Icon::Unfold
                     } else {
@@ -744,79 +820,91 @@ impl Library {
                 ));
             }
             let controls = controls
-                .push(control(
+                .push(workspace_icon_button(
                     Icon::Sort,
                     Event::OpenSortMenu,
                     matches!(self.dialog, Some(Dialog::HostSort)),
                 ))
-                .push(
-                    container(
-                        row![
-                            control(
-                                Icon::List,
-                                Event::SetDisplay(HostDisplay::List),
-                                self.display == HostDisplay::List
-                            ),
-                            control(
-                                Icon::Grid,
-                                Event::SetDisplay(HostDisplay::Cards),
-                                self.display == HostDisplay::Cards
-                            ),
-                        ]
-                        .spacing(2),
-                    )
-                    .padding(2)
-                    .style(|theme| surface(theme, FIELD, 7)),
-                );
+                .push(liquid_toggle::display_switcher(
+                    self.display,
+                    WORKSPACE_TOOLBAR_HEIGHT,
+                ));
             if size.width >= 440.0 {
                 row![container(search).width(Fill), controls]
                     .align_y(iced::Center)
-                    .spacing(8)
+                    .spacing(WORKSPACE_TOOLBAR_GAP)
                     .into()
             } else {
                 column![container(controls).align_right(Fill), search]
-                    .spacing(8)
+                    .spacing(WORKSPACE_TOOLBAR_GAP)
                     .into()
             }
         })
         .height(Shrink);
-        let mut content = column![toolbar].spacing(8);
+        let mut content = column![toolbar].spacing(WORKSPACE_TOOLBAR_GAP);
+        let mut filters = row![].spacing(WORKSPACE_TOOLBAR_GAP);
+        let mut has_filters = false;
         if let Some(group) = self.scope.group() {
-            content = content.push(
+            has_filters = true;
+            filters = filters.push(
                 button(
-                    row![
-                        icon(Icon::Close, MUTED, 12),
-                        raw_caption(self.inventory.path(group))
-                            .wrapping(text::Wrapping::WordOrGlyph),
-                    ]
-                    .spacing(6)
+                    container(
+                        row![
+                            icon(Icon::Close, MUTED, 12),
+                            raw_caption(self.inventory.path(group))
+                                .size((config::typography().size - 1.0).max(11.0))
+                                .wrapping(text::Wrapping::WordOrGlyph),
+                        ]
+                        .spacing(6)
+                        .align_y(iced::Center),
+                    )
+                    .height(Fill)
                     .align_y(iced::Center),
                 )
-                .style(secondary)
-                .padding([4, 8])
+                .style(|theme, status| {
+                    let mut style = secondary(theme, status);
+                    style.border.radius = 6.0.into();
+                    style
+                })
+                .height(26)
+                .padding([0, 8])
                 .on_press(Message(Event::ClearGroupFilter)),
             );
         }
         if let Some(tag) = self.scope.tag() {
-            content = content.push(
+            has_filters = true;
+            filters = filters.push(
                 button(
-                    row![
-                        icon(Icon::Close, MUTED, 12),
-                        caption(format!("标签：{tag}"))
-                    ]
-                    .spacing(6)
+                    container(
+                        row![
+                            icon(Icon::Close, MUTED, 12),
+                            caption(format!("标签：{tag}"))
+                                .size((config::typography().size - 1.0).max(11.0)),
+                        ]
+                        .spacing(6)
+                        .align_y(iced::Center),
+                    )
+                    .height(Fill)
                     .align_y(iced::Center),
                 )
-                .style(secondary)
-                .padding([4, 8])
+                .style(|theme, status| {
+                    let mut style = secondary(theme, status);
+                    style.border.radius = 6.0.into();
+                    style
+                })
+                .height(26)
+                .padding([0, 8])
                 .on_press(Message(Event::ClearTagFilter)),
             );
+        }
+        if has_filters {
+            content = content.push(filters.wrap());
         }
         content.into()
     }
 
     fn host_section<'a>(
-        &self,
+        &'a self,
         group: &Group,
         hosts: Vec<&'a Host>,
         compact: bool,
@@ -827,61 +915,95 @@ impl Library {
             .filter(|host| host.status == Status::Online)
             .count();
         let collapsible = self.scope == Scope::All;
-        let collapsed = collapsible && self.collapsed_sections.contains(&group.id);
+        let progress = if collapsible {
+            self.section_expand_progress(group.id)
+        } else {
+            1.0
+        };
         let summary = if compact {
             format!("{online}/{}", hosts.len())
         } else {
             format!("{online}/{} 在线", hosts.len())
         };
+        let color = group_color(group.color);
+        let indicator: View<'a> = if collapsible {
+            container(group_badge::chevron(color, progress, false))
+                .width(SIDEBAR_GROUP_BADGE_SIZE)
+                .height(SIDEBAR_GROUP_BADGE_SIZE)
+                .into()
+        } else {
+            container(group_badge::dot(color, false))
+                .width(SIDEBAR_GROUP_BADGE_SIZE)
+                .height(SIDEBAR_GROUP_BADGE_SIZE)
+                .into()
+        };
+        let summary_pill =
+            container(caption(summary).size(crate::style::type_size(crate::style::Type::Small)))
+                .padding([1, 6])
+                .style(|theme| {
+                    let light = !theme.extended_palette().is_dark;
+                    let fill = if light {
+                        blend(PANEL.resolve(theme), BORDER.resolve(theme), 0.35)
+                    } else {
+                        blend(PANEL.resolve(theme), FIELD.resolve(theme), 0.35)
+                    };
+                    container::Style::default().background(fill).border(Border {
+                        radius: 6.0.into(),
+                        ..Border::default()
+                    })
+                });
         let label = row![
-            dot(group_color(group.color)),
+            indicator,
             raw_heading(self.inventory.path(group)).wrapping(text::Wrapping::WordOrGlyph),
-            caption(summary),
+            summary_pill,
         ]
-        .spacing(7)
+        .spacing(8)
         .align_y(iced::Center);
         let header: View<'a> = if collapsible {
-            button(
-                row![
-                    icon(
-                        if collapsed {
-                            Icon::Chevron
-                        } else {
-                            Icon::ChevronDown
-                        },
-                        MUTED,
-                        14
-                    ),
-                    label,
-                ]
-                .spacing(5)
-                .align_y(iced::Center),
-            )
-            .padding([4, 5])
-            .style(quiet)
-            .on_press(Message(Event::ToggleSection(group.id)))
-            .into()
+            button(container(label).height(Fill).align_y(iced::Center))
+                .height(32)
+                .padding([0, 8])
+                .style(quiet)
+                .on_press(Message(Event::ToggleSection(group.id)))
+                .into()
         } else {
-            container(label).padding([4, 5]).into()
+            container(label)
+                .height(32)
+                .padding([0, 8])
+                .align_y(iced::Center)
+                .into()
         };
-        let mut section = column![header].spacing(6);
-        if !collapsed {
-            section = section.push(self.host_results(hosts, status_elapsed));
+        let mut section = column![header].spacing(8);
+        if progress > 0.001 {
+            let results = self.host_results(hosts, status_elapsed);
+            section = section.push(if progress < 0.999 {
+                slide_in::view(results, progress)
+            } else {
+                results
+            });
         }
         section.into()
     }
 
-    fn host_results<'a>(&self, hosts: Vec<&'a Host>, status_elapsed: f32) -> View<'a> {
+    fn host_results<'a>(&'a self, hosts: Vec<&'a Host>, status_elapsed: f32) -> View<'a> {
         match self.display {
             HostDisplay::Cards => grid(hosts.into_iter().map(|host| {
+                let credential_name = host.library_credential_id.and_then(|id| {
+                    self.inventory
+                        .credentials
+                        .iter()
+                        .find(|credential| credential.id == id)
+                        .map(|credential| credential.name.as_str())
+                });
                 host_card(
                     host,
+                    credential_name,
                     self.selected_host == Some(host.id),
                     self.checked_hosts.contains(&host.id),
                     status_elapsed,
                 )
             }))
-            .fluid(315)
+            .fluid(300)
             .spacing(12)
             .height(Shrink)
             .into(),
@@ -894,6 +1016,7 @@ impl Library {
                     status_elapsed,
                 )
             }))
+            .spacing(2)
             .into(),
         }
     }
@@ -951,7 +1074,7 @@ impl Library {
             body = body
                 .push(field(
                     "上级分组",
-                    pick_list(choices, parent, |choice| {
+                    ui_pick_list(choices, parent, |choice| {
                         Message(Event::GroupParent(choice.group.id))
                     })
                     .width(Fill)
@@ -1000,21 +1123,21 @@ impl Library {
 }
 
 fn pane_widths(page: f32, progress: f32) -> (f32, f32, f32) {
-    const SIDEBAR_MAX: f32 = 256.0;
-    const SIDEBAR_MIN: f32 = 160.0;
-    const WORKSPACE_MIN: f32 = 192.0;
+    const SIDEBAR_MAX: f32 = NAV_WIDTH;
+    const SIDEBAR_MIN: f32 = NAV_MIN_WIDTH;
+    const WORKSPACE_MIN: f32 = NAV_MAIN_MIN;
     const DETAILS_MAX: f32 = 288.0;
-    const DETAILS_MIN: f32 = 192.0;
+    const DETAILS_MIN: f32 = 160.0;
 
     let gap = PAGE_GAP as f32;
     let available = page - page_padding().x() - gap;
     let open_total = available - gap;
-    // Shrink details once workspace would dip below details; keep details >= 192.
+    // Shrink details once workspace would dip below details; keep details >= 160.
     let details = ((open_total - SIDEBAR_MAX) / 2.0)
         .max(open_total / 3.0)
         .clamp(DETAILS_MIN, DETAILS_MAX);
     let remaining = available - (details + gap) * progress;
-    // Shrink sidebar once workspace would dip below sidebar or its 192px minimum.
+    // Shrink sidebar once workspace would dip below the sidebar or its own minimum.
     let sidebar = (remaining / 2.0)
         .min(remaining - WORKSPACE_MIN)
         .clamp(SIDEBAR_MIN, SIDEBAR_MAX);
@@ -1024,9 +1147,9 @@ fn pane_widths(page: f32, progress: f32) -> (f32, f32, f32) {
 
 fn workspace_inset(width: f32) -> f32 {
     if width < 270.0 {
-        10.0
+        f32::from(WORKSPACE_PAD_COMPACT)
     } else {
-        CONTENT_INSET as f32
+        f32::from(WORKSPACE_PAD)
     }
 }
 
@@ -1186,6 +1309,7 @@ fn credential_form(draft: &CredentialDraft) -> View<'_> {
                     } else {
                         "尚未选择私钥"
                     },
+                    draft.private_key.is_some(),
                     !draft.saving
                 )
             ),
@@ -1243,23 +1367,38 @@ fn credential_form(draft: &CredentialDraft) -> View<'_> {
     dialog("新增凭证", body.into(), footer.into(), 450, 342)
 }
 
-fn private_key_input(label: &str, enabled: bool) -> View<'_> {
-    column![
+fn private_key_input(label: &str, selected_key: bool, enabled: bool) -> View<'_> {
+    let status = row![
+        icon(
+            if selected_key { Icon::Check } else { Icon::Key },
+            if selected_key { ACCENT } else { MUTED },
+            14,
+        ),
+        caption(label)
+            .style(if selected_key { TEXT } else { MUTED }.text_style())
+            .wrapping(text::Wrapping::WordOrGlyph),
+    ]
+    .spacing(6)
+    .align_y(iced::Center)
+    .width(Fill);
+    container(
         row![
+            status,
             button(ui_text("选择文件"))
                 .style(secondary)
-                .padding([7, 10])
+                .padding([5, 9])
                 .on_press_maybe(enabled.then_some(Message(Event::ChoosePrivateKey))),
             button(ui_text("粘贴私钥"))
                 .style(secondary)
-                .padding([7, 10])
+                .padding([5, 9])
                 .on_press_maybe(enabled.then_some(Message(Event::PastePrivateKey))),
         ]
         .align_y(iced::Center)
         .spacing(6),
-        caption(label),
-    ]
-    .spacing(4)
+    )
+    .padding([4, 8])
+    .width(Fill)
+    .style(|theme| card(theme, FIELD, 8))
     .into()
 }
 
@@ -1336,19 +1475,21 @@ fn host_list_header(ids: Vec<i64>, all_selected: bool, some_selected: bool) -> V
                     shaping: text::Shaping::Basic,
                 });
             }
+            let header_label =
+                |label| section_heading(label).size((config::typography().size - 1.0).max(11.0));
             let header = if size.width >= 640.0 {
                 host_list_columns([
-                    container(caption("名称"))
+                    container(header_label("名称"))
                         .padding(Padding::ZERO.left(15))
                         .into(),
-                    caption("地址").into(),
-                    caption("标签").into(),
-                    caption("延迟").into(),
-                    caption("上次连接").into(),
+                    header_label("地址").into(),
+                    header_label("标签").into(),
+                    header_label("延迟").into(),
+                    header_label("上次连接").into(),
                     Space::new().into(),
                 ])
             } else {
-                container(caption("名称 / 地址"))
+                container(header_label("名称 / 地址"))
                     .padding(Padding::ZERO.left(15))
                     .into()
             };
@@ -1358,10 +1499,12 @@ fn host_list_header(ids: Vec<i64>, all_selected: bool, some_selected: bool) -> V
                         .spacing(12)
                         .align_y(iced::Center),
                 )
-                .padding([4, 10])
+                .padding([0, 12])
+                .height(32)
+                .align_y(iced::Center)
                 .width(Fill),
                 container(select)
-                    .padding([0, 10])
+                    .padding([0, 12])
                     .height(Fill)
                     .align_y(iced::Center),
             )
@@ -1404,16 +1547,26 @@ fn host_list_row(
         .align_y(iced::Center)
         .spacing(8);
         let actions = row![
-            button(caption("编辑"))
-                .style(quiet)
-                .padding([4, 6])
-                .on_press(Message(Event::OpenHost(Some(host.id)))),
-            button(ui_text("连接").style(ACCENT.text_style()))
-                .style(quiet)
-                .padding([4, 6])
-                .on_press(Message(Event::Connect(host.id))),
+            button(
+                container(ui_text("编辑"))
+                    .height(Fill)
+                    .align_y(iced::Center),
+            )
+            .style(sidebar_icon_button_style)
+            .height(26)
+            .padding([0, 8])
+            .on_press(Message(Event::OpenHost(Some(host.id)))),
+            button(
+                container(ui_text("连接").style(ACCENT.text_style()))
+                    .height(Fill)
+                    .align_y(iced::Center),
+            )
+            .style(sidebar_icon_button_style)
+            .height(26)
+            .padding([0, 8])
+            .on_press(Message(Event::Connect(host.id))),
         ]
-        .spacing(2);
+        .spacing(4);
         let line = if wide {
             let tags = row(host.tags.iter().map(|tag| {
                 container(raw_caption(tag.as_str()).wrapping(text::Wrapping::WordOrGlyph))
@@ -1446,13 +1599,16 @@ fn host_list_row(
                 .align_y(iced::Center)
                 .width(Fill),
         )
-        .padding([6, 10])
+        .padding([8, 12])
         .width(Fill)
         .style(move |theme| {
             if active || checked {
-                surface(theme, ACCENT_SURFACE, 5)
+                let mut style = surface(theme, ACCENT_SURFACE, 8);
+                style.border.color = blend(BORDER.resolve(theme), ACCENT.resolve(theme), 0.36);
+                style.border.width = 1.0;
+                style
             } else if alternate {
-                surface(theme, PANEL, 5)
+                surface(theme, PANEL, 8)
             } else {
                 container::Style::default()
             }
@@ -1461,7 +1617,7 @@ fn host_list_row(
             id,
             content.into(),
             container(select)
-                .padding([0, 10])
+                .padding([0, 12])
                 .height(Fill)
                 .align_y(iced::Center)
                 .into(),
@@ -1547,36 +1703,94 @@ fn host_selection_bar(
     .into()
 }
 
-fn host_card(host: &Host, active: bool, checked: bool, status_elapsed: f32) -> View<'_> {
+fn host_card<'a>(
+    host: &'a Host,
+    credential_name: Option<&'a str>,
+    active: bool,
+    checked: bool,
+    status_elapsed: f32,
+) -> View<'a> {
     let id = host.id;
     let online = host.status == Status::Online;
-    let mut card_body = column![
+    let small = crate::style::type_size(crate::style::Type::Small);
+    let (auth_icon, auth_text) = match (credential_name, host.endpoint.auth) {
+        (Some(name), Auth::Password) => (Icon::Shield, raw_caption(name).size(small)),
+        (Some(name), _) => (Icon::Key, raw_caption(name).size(small)),
+        (None, Auth::IdentityFile) => (Icon::Key, caption("私钥").size(small)),
+        (None, Auth::Password) => (Icon::Shield, caption("密码").size(small)),
+        (None, Auth::Agent) => (Icon::Key, caption("SSH Agent").size(small)),
+        (None, Auth::Default) => (Icon::Link, caption("直连").size(small)),
+    };
+    let badge_pill = |glyph: Icon, label: text::Text<'a>| -> View<'a> {
+        container(
+            row![
+                icon(glyph, MUTED, 11),
+                label.wrapping(text::Wrapping::WordOrGlyph)
+            ]
+            .spacing(4)
+            .align_y(iced::Center),
+        )
+        .padding([2, 6])
+        .style(|theme| surface(theme, FIELD, 6))
+        .into()
+    };
+    let mut badges = row![badge_pill(auth_icon, auth_text)].spacing(4);
+    let hop_count = host.jump_ids.len() + host.options.inline_hops.len();
+    if let Some(proxy) = &host.options.proxy {
+        badges = badges.push(badge_pill(
+            Icon::Link,
+            raw_caption(proxy.kind.to_string()).size(small),
+        ));
+    } else if hop_count > 0 {
+        badges = badges.push(badge_pill(
+            Icon::Link,
+            caption(format!("跳板机 · {hop_count} 跳")).size(small),
+        ));
+    }
+    for tag in host.tags.iter().take(2) {
+        badges = badges.push(
+            container(raw_caption(tag.as_str()).size(small))
+                .padding([2, 6])
+                .style(|theme| surface(theme, FIELD, 6)),
+        );
+    }
+    let card_body = column![
         row![
-            container(icon(
-                Icon::Server,
-                if online || active { ACCENT } else { MUTED },
-                16,
+            container(host_system_icon(
+                host.options.system,
+                if online || active { ACCENT } else { MUTED }
             ))
-            .padding(8)
-            .style(move |theme| surface(
-                theme,
-                if online || active {
-                    ACCENT_SURFACE
+            .width(32)
+            .height(32)
+            .center_x(32)
+            .center_y(32)
+            .style(move |theme| {
+                let mut style = card(
+                    theme,
+                    if online || active {
+                        ACCENT_SURFACE
+                    } else {
+                        FIELD
+                    },
+                    9,
+                );
+                style.border.color = if online || active {
+                    blend(BORDER.resolve(theme), ACCENT.resolve(theme), 0.34)
                 } else {
-                    FIELD
-                },
-                8,
-            )),
+                    blend(PANEL.resolve(theme), BORDER.resolve(theme), 0.75)
+                };
+                style
+            }),
             Space::new().width(Fill),
-            control_icon(
+            card_action_icon(
                 favorite_icon(host.favorite),
                 favorite_action(host.favorite),
                 Event::ToggleFavorite(id),
-                false,
+                host.favorite,
             ),
-            control_icon(Icon::Sliders, "编辑主机", Event::OpenHost(Some(id)), false),
             Space::new().width(CHECKBOX_SIZE),
         ]
+        .height(32)
         .spacing(4)
         .align_y(iced::Center),
         column![
@@ -1586,47 +1800,34 @@ fn host_card(host: &Host, active: bool, checked: bool, status_elapsed: f32) -> V
                     ..config::typography().font()
                 })
                 .wrapping(text::Wrapping::WordOrGlyph),
-            raw_caption(host_address(host, false)).wrapping(text::Wrapping::WordOrGlyph),
+            raw_caption(host_address(host, false))
+                .size((config::typography().size - 1.0).max(11.0))
+                .wrapping(text::Wrapping::WordOrGlyph),
         ]
         .spacing(4),
-    ]
-    .spacing(10);
-    if !host.tags.is_empty() {
-        let mut tags = row![].spacing(4);
-        for tag in host.tags.iter().take(3) {
-            tags = tags.push(
-                container(
-                    raw_caption(tag.as_str())
-                        .size(crate::style::type_size(crate::style::Type::Small)),
-                )
-                .padding([2, 6])
-                .style(|theme| surface(theme, FIELD, 6)),
-            );
-        }
-        card_body = card_body.push(tags.wrap());
-    }
-    card_body = card_body.push(
+        badges.wrap(),
         row![
             status_light(host.status).dot(status_elapsed),
-            caption(host.status.label())
-                .size(crate::style::type_size(crate::style::Type::Small)),
+            caption(host.status.label()).size(small),
             Space::new().width(Fill),
             button(
-                caption("连接")
-                    .size(crate::style::type_size(crate::style::Type::Small))
-                    .style(ACCENT.text_style()),
+                container(caption("连接").size(small).style(ACCENT.text_style()))
+                    .height(Fill)
+                    .align_y(iced::Center),
             )
-            .padding([4, 12])
+            .height(26)
+            .padding([0, 12])
             .style(|theme, status| {
                 let mut style = selected(theme, status);
-                style.border.radius = 8.0.into();
+                style.border.radius = 6.0.into();
                 style
             })
             .on_press(Message(Event::Connect(id))),
         ]
-        .spacing(6)
+        .spacing(8)
         .align_y(iced::Center),
-    );
+    ]
+    .spacing(10);
     let content = container(card_body)
         .padding(12)
         .width(Fill)
@@ -1646,7 +1847,7 @@ fn host_card(host: &Host, active: bool, checked: bool, status_elapsed: f32) -> V
         content.into(),
         container(select)
             .align_right(Fill)
-            .padding(Padding::ZERO.top(18).right(12))
+            .padding(Padding::ZERO.top(20).right(12))
             .into(),
     )
 }
@@ -2059,6 +2260,179 @@ fn icon_button(glyph: Icon, action: Event, active: bool) -> button::Button<'stat
         .on_press(Message(action))
 }
 
+fn toast_opacity(elapsed: Option<iced::time::Duration>) -> f32 {
+    let Some(elapsed) = elapsed else {
+        return 1.0;
+    };
+    let total = TOAST_DURATION.as_secs_f32();
+    let t = elapsed.as_secs_f32();
+    if t >= total {
+        return 0.0;
+    }
+    let fade_in = 0.18;
+    let fade_out = 0.25;
+    if t < fade_in {
+        let inv = 1.0 - (t / fade_in);
+        1.0 - inv * inv * inv
+    } else if t > total - fade_out {
+        let p = ((t - (total - fade_out)) / fade_out).clamp(0.0, 1.0);
+        1.0 - p * p * p
+    } else {
+        1.0
+    }
+}
+
+fn workspace_toast<'a>(message: &'a str, is_error: bool, alpha: f32) -> View<'a> {
+    let accent = if is_error { RED } else { ACCENT };
+    let glyph = if is_error { Icon::Offline } else { Icon::Check };
+    let offset_top = 12.0 - (1.0 - alpha) * 6.0;
+    let pill = button(
+        row![
+            icon(glyph, accent, 15),
+            ui_text(message)
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .style(move |theme| {
+                    let base = if is_error {
+                        RED.resolve(theme)
+                    } else {
+                        TEXT.resolve(theme)
+                    };
+                    text::Style {
+                        color: Some(base.scale_alpha(alpha)),
+                    }
+                }),
+            icon(Icon::Close, MUTED, 12),
+        ]
+        .spacing(8)
+        .align_y(iced::Center),
+    )
+    .padding([8, 12])
+    .style(move |theme, status| {
+        let light = !theme.extended_palette().is_dark;
+        let base_bg = PANEL.resolve(theme);
+        let bg = if matches!(status, button::Status::Hovered) {
+            blend(base_bg, FIELD.resolve(theme), 0.4)
+        } else {
+            base_bg
+        };
+        let border_color = blend(BORDER.resolve(theme), accent.resolve(theme), 0.48);
+        button::Style {
+            background: Some(bg.scale_alpha(alpha).into()),
+            text_color: TEXT.resolve(theme).scale_alpha(alpha),
+            border: Border {
+                color: border_color.scale_alpha(alpha),
+                width: 1.0,
+                radius: 10.0.into(),
+            },
+            shadow: Shadow {
+                color: Color::BLACK.scale_alpha((if light { 0.12 } else { 0.36 }) * alpha),
+                offset: Vector::new(0.0, 4.0),
+                blur_radius: 14.0,
+            },
+            ..button::Style::default()
+        }
+    })
+    .on_press(Message(Event::DismissToast));
+    container(opaque(pill))
+        .width(Fill)
+        .center_x(Fill)
+        .padding(Padding::ZERO.top(offset_top.max(0.0)).left(16).right(16))
+        .into()
+}
+
+// Draw these compact icons on their native 16px grid, avoiding the previous 15px
+// raster scaled from a 24px view box and centered at fractional pixels.
+fn sidebar_icon<'a>(glyph: Icon, tint: UiColor) -> View<'a> {
+    let body = match glyph {
+        Icon::Server => {
+            r#"<rect x="2.25" y="2.25" width="11.5" height="4.5" rx="1.25"/><rect x="2.25" y="9.25" width="11.5" height="4.5" rx="1.25"/><path d="M5 4.5h.1M5 11.5h.1M8 4.5h3.5M8 11.5h3.5"/>"#
+        }
+        Icon::Star => {
+            r#"<path d="m8 1.75 1.92 4 4.4.63-3.18 3.11.76 4.37L8 11.8l-3.9 2.06.76-4.37-3.18-3.11 4.4-.63Z"/>"#
+        }
+        Icon::Clock => r#"<circle cx="8" cy="8" r="5.75"/><path d="M8 4.5V8l2.7 1.7"/>"#,
+        Icon::Offline => r#"<circle cx="8" cy="8" r="5.75"/><path d="m4 12 8-8"/>"#,
+        Icon::Tag => {
+            r#"<path d="M2.25 2.25h5.7l5.8 5.8-5.7 5.7-5.8-5.8Z"/><circle cx="5.2" cy="5.2" r=".65" fill="white" stroke="none"/>"#
+        }
+        Icon::Key => {
+            r#"<circle cx="10.5" cy="5.5" r="3.25"/><path d="m8.2 7.8-5.95 5.95V11l1.6-1.6h1.5V7.95"/>"#
+        }
+        _ => return icon(glyph, tint, 16),
+    };
+    let markup = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><g fill="none" stroke="white" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">{body}</g></svg>"#
+    );
+    iced::widget::svg(iced::widget::svg::Handle::from_memory(markup.into_bytes()))
+        .width(16)
+        .height(16)
+        .style(move |theme, _| iced::widget::svg::Style {
+            color: Some(tint.resolve(theme)),
+        })
+        .into()
+}
+
+fn host_system_icon<'a>(system: crate::system::ssh::HostSystem, tint: UiColor) -> View<'a> {
+    crate::style::system_icon(system, tint, 28)
+}
+
+fn workspace_icon_button(glyph: Icon, action: Event, active: bool) -> View<'static> {
+    let tint = if active { ACCENT } else { TEXT };
+    button(
+        container(icon(glyph, if active { tint } else { MUTED }, 15))
+            .width(Fill)
+            .height(Fill)
+            .center_x(Fill)
+            .center_y(Fill),
+    )
+    .padding(0)
+    .width(WORKSPACE_TOOLBAR_HEIGHT)
+    .height(WORKSPACE_TOOLBAR_HEIGHT)
+    .style(if active { selected } else { secondary })
+    .on_press(Message(action))
+    .into()
+}
+
+fn card_action_icon(
+    glyph: Icon,
+    label: &'static str,
+    action: Event,
+    highlighted: bool,
+) -> View<'static> {
+    let tint = if matches!(glyph, Icon::StarFilled) {
+        FAVORITE_BLUE
+    } else {
+        MUTED
+    };
+    tooltip(
+        button(
+            container(icon(glyph, tint, 14))
+                .width(Fill)
+                .height(Fill)
+                .center_x(Fill)
+                .center_y(Fill),
+        )
+        .padding(0)
+        .width(28)
+        .height(28)
+        .style(move |theme, status| {
+            let mut style = sidebar_icon_button_style(theme, status);
+            style.border.radius = 7.0.into();
+            if highlighted && matches!(status, button::Status::Active) {
+                style.background =
+                    Some(blend(PANEL.resolve(theme), ACCENT_SURFACE.resolve(theme), 0.68).into());
+            }
+            style
+        })
+        .on_press(Message(action)),
+        container(caption(label))
+            .padding(5)
+            .style(|theme| card(theme, SIDEBAR, 5)),
+        tooltip::Position::Top,
+    )
+    .into()
+}
+
 fn blend(base: Color, tint: Color, amount: f32) -> Color {
     Color::from_rgb(
         base.r + (tint.r - base.r) * amount,
@@ -2089,37 +2463,7 @@ fn sidebar_action_button(glyph: Icon, action: Event) -> button::Button<'static, 
 }
 
 fn sidebar_count_badge<'a>(count: usize, active: bool) -> View<'a> {
-    container(
-        caption(count.to_string())
-            .size(crate::style::type_size(crate::style::Type::Small))
-            .style(if active {
-                ACCENT.text_style()
-            } else {
-                MUTED.text_style()
-            }),
-    )
-    .padding([1, 6])
-    .style(move |theme| {
-        let light = !theme.extended_palette().is_dark;
-        let fill = if active {
-            blend(
-                ACCENT_SURFACE.resolve(theme),
-                ACCENT.resolve(theme),
-                if light { 0.14 } else { 0.16 },
-            )
-        } else if light {
-            blend(PANEL.resolve(theme), BORDER.resolve(theme), 0.35)
-        } else {
-            blend(PANEL.resolve(theme), FIELD.resolve(theme), 0.35)
-        };
-        container::Style::default()
-            .background(fill)
-            .border(Border {
-                radius: 6.0.into(),
-                ..Border::default()
-            })
-    })
-    .into()
+    navigation_badge(count, active)
 }
 
 fn section_title(label: &'static str, kind: Category, enabled: bool, pad_x: u16) -> View<'static> {
@@ -2128,9 +2472,19 @@ fn section_title(label: &'static str, kind: Category, enabled: bool, pad_x: u16)
     } else {
         Event::Noop
     };
-    let mut actions = row![sidebar_action_button(Icon::Plus, add_action)]
-        .spacing(SIDEBAR_ACTION_GAP)
-        .align_y(iced::Center);
+    let add_tip = match kind {
+        Category::Group => "新建分组",
+        Category::Tag => "新建标签",
+    };
+    let mut actions = row![tooltip(
+        sidebar_action_button(Icon::Plus, add_action),
+        container(caption(add_tip))
+            .padding(5)
+            .style(|theme| card(theme, SIDEBAR, 5)),
+        tooltip::Position::Top,
+    )]
+    .spacing(SIDEBAR_ACTION_GAP)
+    .align_y(iced::Center);
     if matches!(kind, Category::Group) {
         actions = actions.push(tooltip(
             sidebar_action_button(Icon::Sliders, Event::OpenCategoryManager(Category::Group)),
@@ -2240,7 +2594,7 @@ fn add_host_label(
     elapsed: Option<iced::time::Duration>,
 ) -> View<'static> {
     row![
-        connection_icons::add(color, 15, elapsed),
+        connection_icons::add(color, 16, elapsed),
         ui_text(label).style(color.text_style())
     ]
     .spacing(6)
@@ -2283,9 +2637,10 @@ fn pane_widths_shrink_details_then_sidebar_against_workspace() {
     assert_eq!((s, w, d), (240.0, 240.0, 240.0));
     let (s, w, d) = pane_widths(overhead_open + 576.0, 1.0);
     assert_eq!((s, w, d), (192.0, 192.0, 192.0));
-    // Below 576: details and workspace hold at 192 while sidebar gives up space down to 160.
-    let (s, w, d) = pane_widths(overhead_open + 560.0, 1.0);
-    assert_eq!((s, w, d), (176.0, 192.0, 192.0));
-    let (s, w, d) = pane_widths(overhead_open + 544.0, 1.0);
-    assert_eq!((s, w, d), (160.0, 192.0, 192.0));
+    // Sidebar reaches 160 while workspace holds at 192.
+    let (s, w, d) = pane_widths(overhead_open + 528.0, 1.0);
+    assert_eq!((s, w, d), (160.0, 192.0, 176.0));
+    // At the narrowest width, all three panes reach 160.
+    let (s, w, d) = pane_widths(overhead_open + 480.0, 1.0);
+    assert_eq!((s, w, d), (160.0, 160.0, 160.0));
 }

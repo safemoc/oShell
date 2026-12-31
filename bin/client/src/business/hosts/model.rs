@@ -108,10 +108,10 @@ impl Auth {
 impl fmt::Display for Auth {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&crate::i18n::localize(match self {
-            Self::Default => "系统默认",
+            Self::Default => "直连",
             Self::Password => "密码",
             Self::Agent => "SSH Agent",
-            Self::IdentityFile => "私钥文件",
+            Self::IdentityFile => "私钥",
         }))
     }
 }
@@ -540,6 +540,7 @@ mod tests {
             status: Status::Unknown,
             favorite: false,
             last_used_order: None,
+            recent_sessions: Vec::new(),
             credential_id: Some("secret-id".into()),
             library_credential_id: None,
         };

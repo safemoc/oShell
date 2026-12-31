@@ -138,7 +138,16 @@ unset __oshell_rc
 "#;
     let launch = r#"rc=$1; shift; exec "$SHELL" --rcfile <(printf '%s' "$rc") -i"#;
     let wrapper = format!(
-        r#"SHELL=${{SHELL:-/bin/sh}}
+        r#"__oshell_kernel=$(command uname -s 2>/dev/null)
+__oshell_distro=''
+if [ "$__oshell_kernel" = Linux ]; then
+    __oshell_release=/etc/os-release
+    [ -r "$__oshell_release" ] || __oshell_release=/usr/lib/os-release
+    __oshell_distro=$(command sed -n 's/^ID=//p' "$__oshell_release" 2>/dev/null | command head -n 1 | command tr -cd '[:alnum:]_.-')
+fi
+printf '\033]2;{marker}:system:%s:%s\007' "$__oshell_kernel" "$__oshell_distro"
+unset __oshell_kernel __oshell_distro __oshell_release
+SHELL=${{SHELL:-/bin/sh}}
 export SHELL
 case "${{SHELL##*/}}" in
 bash) exec "$SHELL" -c {} oshell {} ;;

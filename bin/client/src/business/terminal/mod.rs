@@ -37,7 +37,7 @@ use crate::{
     style::{self, Icon, MUTED, RED, SIDEBAR, TEXT, icon, quiet, selected, ui_text},
     system::{
         credentials::Secret,
-        ssh::{ConnectionResult, SshSession},
+        ssh::{ConnectionResult, HostHardware, HostSystem, SshSession},
         terminal::{
             ShellHook, color_palette,
             metrics::{Sample, Target},
@@ -108,8 +108,8 @@ fn top_pane_order(state: &pane_grid::State<PaneState>) -> Vec<pane_grid::Pane> {
 const PANE_GRID_MIN_SIZE: f32 = 50.0;
 const DRAWER_MAX_WIDTH: f32 = 384.0;
 const DRAWER_MIN_WIDTH: f32 = 192.0;
-const DRAWER_GAP: f32 = 8.0;
-const HEADER_SPACING: f32 = 8.0;
+const DRAWER_GAP: f32 = style::panel::PAGE_GAP as f32;
+const HEADER_SPACING: f32 = style::panel::PAGE_GAP as f32;
 // Seven 27px buttons separated by the toolbar's 8px gaps.
 const TOOLBAR_WIDTH: f32 = 7.0 * 27.0 + 6.0 * HEADER_SPACING;
 const MIN_TAB_VIEWPORT: f32 = 56.0;
@@ -372,6 +372,16 @@ pub(crate) enum Message {
     SurfaceReady(u64, Size),
     Latest(u64),
     CheckConnections,
+    HostSystemDetected {
+        saved: (i64, i64),
+        system: HostSystem,
+        target: Target,
+    },
+    HostHardwareDetected {
+        saved: (i64, i64),
+        system: HostSystem,
+        hardware: HostHardware,
+    },
     VisibleCommandTick,
     CancelVisibleCommand(u64),
     EditSshInput(Secret),
@@ -1237,6 +1247,17 @@ impl Terminals {
                                     title,
                                 )) => {
                                     let event = title.strip_prefix(&hook.marker);
+                                    if let Some(data) =
+                                        event.and_then(|s| s.strip_prefix(":system:"))
+                                    {
+                                        if let Some((request, _)) = session.ssh.as_ref() {
+                                            hosts.remember_host_system(
+                                                request.saved_connection(),
+                                                HostSystem::from_login_marker(data),
+                                            );
+                                        }
+                                        return false;
+                                    }
                                     if let Some(data) = event.and_then(|s| s.strip_prefix(":cwd:"))
                                     {
                                         if let Some(path) =
@@ -1331,6 +1352,44 @@ impl Terminals {
             Message::CheckConnections => {
                 return (Navigation::Stay, self.check_connections(hosts));
             }
+            Message::HostSystemDetected {
+                saved,
+                system,
+                target,
+            } => {
+                hosts.remember_host_system(saved, system);
+                if system != HostSystem::Unknown {
+                    return (
+                        Navigation::Stay,
+                        Task::perform(
+                            async move {
+                                tokio::task::spawn_blocking(move || {
+                                    crate::system::terminal::metrics::detect_host_hardware(
+                                        target, system,
+                                    )
+                                })
+                                .await
+                                .unwrap_or_default()
+                            },
+                            move |hardware| Message::HostHardwareDetected {
+                                saved,
+                                system,
+                                hardware,
+                            },
+                        ),
+                    );
+                }
+                Navigation::Stay
+            }
+            Message::HostHardwareDetected {
+                saved,
+                system,
+                hardware,
+            } => {
+                hosts.remember_host_hardware(saved, system, hardware);
+                Navigation::Stay
+            }
+
             Message::EditSshInput(input) => {
                 if let Some(prompt) = &mut self.ssh_prompt {
                     prompt.pending.edit(input);
@@ -1783,9 +1842,35 @@ impl Terminals {
 
     fn check_connections(&mut self, hosts: &mut Library) -> Task<Message> {
         let mut focus = false;
+        let mut tasks = Vec::new();
         for session in &mut self.sessions {
             if let Some((request, ssh)) = &mut session.ssh {
                 if let Some(result) = ssh.observe(false, false) {
+                    if matches!(result, ConnectionResult::Connected) {
+                        let saved = request.saved_connection();
+                        hosts.remember_host_system(saved, ssh.host_system_hint());
+                        if let Some(socket) = ssh.monitor_socket() {
+                            let target = Target::Remote {
+                                socket,
+                                endpoint: request.endpoint.clone(),
+                            };
+                            let hardware_target = target.clone();
+                            tasks.push(Task::perform(
+                                async move {
+                                    tokio::task::spawn_blocking(move || {
+                                        crate::system::terminal::metrics::detect_host_system(target)
+                                    })
+                                    .await
+                                    .unwrap_or(HostSystem::Unknown)
+                                },
+                                move |system| Message::HostSystemDetected {
+                                    saved,
+                                    system,
+                                    target: hardware_target.clone(),
+                                },
+                            ));
+                        }
+                    }
                     hosts.record(request, result);
                 }
                 if self.ssh_prompt.is_none()
@@ -1804,10 +1889,11 @@ impl Terminals {
             }
         }
         if focus {
-            iced::widget::operation::focus(iced::widget::Id::new(SSH_INPUT_ID))
-        } else {
-            Task::none()
+            tasks.push(iced::widget::operation::focus(iced::widget::Id::new(
+                SSH_INPUT_ID,
+            )));
         }
+        Task::batch(tasks)
     }
 
     fn add_terminal(
@@ -1897,7 +1983,13 @@ impl Terminals {
                 self.terminal_error = Some(error.clone());
                 return_to_hosts = true;
             }
+            if matches!(result, ConnectionResult::Connected) {
+                hosts.remember_host_system(request.saved_connection(), ssh.host_system_hint());
+            }
             hosts.record(request, result);
+        }
+        if let Some((request, _)) = &ssh {
+            hosts.record_session_end(request);
         }
         drop(terminal);
         let mut sibling_active = None;
@@ -2251,6 +2343,7 @@ impl Terminals {
         &'a self,
         id: u64,
         commands: &Commands,
+        hosts: &Library,
         shortcuts: iced_term::TerminalShortcuts,
         map: fn(Message) -> M,
         shortcut_content: [Option<Element<'a, M>>; 2],
@@ -2313,7 +2406,17 @@ impl Terminals {
                     } else {
                         session.title.as_str()
                     };
-                    Some(self.monitor.view(target, label, drawer_width).map(map))
+                    let system = session
+                        .ssh
+                        .as_ref()
+                        .map_or_else(HostSystem::local, |(request, _)| {
+                            hosts.host_system(request.saved_host())
+                        });
+                    Some(
+                        self.monitor
+                            .view(target, label, drawer_width, system)
+                            .map(map),
+                    )
                 }),
                 _ => shortcut,
             };
@@ -2422,7 +2525,7 @@ impl Terminals {
         };
         style::panel::continuous(
             container(terminal)
-                .padding(8)
+                .padding(style::panel::NAV_INSET)
                 .width(Fill)
                 .height(Fill)
                 .clip(true)

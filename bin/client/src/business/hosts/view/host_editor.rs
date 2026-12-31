@@ -1,5 +1,5 @@
 use iced::{
-    Fill, Length, Padding, Theme, color,
+    Fill, Length, Padding, Theme,
     widget::{
         Space, button, checkbox, column, container, mouse_area, opaque, responsive, row,
         scrollable, stack, text, text_input,
@@ -17,9 +17,9 @@ use super::{
 use crate::{
     config,
     style::{
-        ACCENT, FIELD, Icon, LARGE_PANEL, MUTED, PANEL, RED, SCRIM, SUCCESS, TEXT, UiColor,
-        caption, card, heading, icon, input, primary, quiet, raw_text, secondary, section_heading,
-        selected, surface, ui_editor, ui_input, ui_pick_list, ui_text,
+        ACCENT, FIELD, Icon, LARGE_PANEL, MUTED, PANEL, RED, SCRIM, SUCCESS, TEXT, caption, card,
+        heading, icon, input, primary, quiet, raw_text, secondary, section_heading, selected,
+        surface, ui_editor, ui_input, ui_pick_list, ui_text,
     },
     system::{
         credentials::Secret,
@@ -29,7 +29,6 @@ use crate::{
 
 const MAX_WIDTH: f32 = 1000.0;
 const MAX_HEIGHT: u32 = 580;
-const EDITOR_FIELD: UiColor = UiColor::new(color!(0x303237), color!(0xf0f2f5));
 
 impl Library {
     pub(super) fn host_dialog<'a>(&'a self, editor: &'a Editor) -> View<'a> {
@@ -378,20 +377,18 @@ impl Library {
             Auth::Password | Auth::IdentityFile => {
                 let key = draft.auth == Auth::IdentityFile;
                 if key {
+                    let (key_ready, key_status) = if draft.private_key.is_some() {
+                        (true, "已选私钥")
+                    } else if super::super::identity::managed(&draft.key_path) {
+                        (true, "由 oShell 管理")
+                    } else if !draft.key_path.is_empty() {
+                        (true, "旧版文件引用")
+                    } else {
+                        (false, "尚未选择私钥")
+                    };
                     fields.push(layout.field(
                         "私钥",
-                        super::private_key_input(
-                            if draft.private_key.is_some() {
-                                "已选私钥"
-                            } else if super::super::identity::managed(&draft.key_path) {
-                                "由 oShell 管理"
-                            } else if !draft.key_path.is_empty() {
-                                "旧版文件引用"
-                            } else {
-                                "尚未选择私钥"
-                            },
-                            true,
-                        ),
+                        super::private_key_input(key_status, key_ready, true),
                     ));
                 }
                 let saved = draft.id.and_then(|id| self.host(id)).is_some_and(|host| {
@@ -412,7 +409,7 @@ impl Library {
                 } else if key {
                     "可选，未加密的私钥可留空"
                 } else {
-                    ""
+                    "输入 SSH 登录密码"
                 };
                 fields.push(
                     layout.field(
@@ -467,7 +464,7 @@ impl Library {
                 } else if saved && !draft.clear_password {
                     "已保存的密码由系统凭据库管理。"
                 } else {
-                    "留空可在连接时输入密码。"
+                    "密码由系统凭据库加密保存；无密码可选择直连。"
                 }
             }
             Auth::Agent => "这是已保存的认证方式。切换后，不再提供此选项。",
@@ -1158,7 +1155,7 @@ impl EditorLayout {
             section_heading(title),
             container(rows)
                 .width(Fill)
-                .style(|theme| surface(theme, LARGE_PANEL, 10)),
+                .style(|theme| card(theme, LARGE_PANEL, 10)),
         ]
         .spacing(self.vertical(4, 8))
         .width(Fill)
@@ -1191,10 +1188,5 @@ impl EditorLayout {
 }
 
 fn editor_input(theme: &Theme, status: text_input::Status) -> text_input::Style {
-    let mut style = input(theme, status);
-    style.background = EDITOR_FIELD.resolve(theme).into();
-    if !matches!(status, text_input::Status::Focused { .. }) {
-        style.border.width = 0.0;
-    }
-    style
+    input(theme, status)
 }

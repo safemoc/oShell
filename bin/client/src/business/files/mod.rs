@@ -477,7 +477,7 @@ impl Files {
             .flat_map(|listing| &listing.entries)
             .filter(|entry| needle.is_empty() || entry.name.to_lowercase().contains(&needle))
             .collect();
-        let mut list = column![].spacing(0);
+        let mut list = column![].spacing(style::panel::NAV_ITEM_GAP);
         for entry in matches.iter().take(ROWS) {
             list = list.push(self.file_row(entry, wide));
         }
@@ -507,7 +507,7 @@ impl Files {
         } else {
             format!("{} 项", matches.len())
         };
-        let mut pane = column![top, navigation, actions].spacing(7);
+        let mut pane = column![top, navigation, actions].spacing(style::panel::PAGE_GAP);
         if let Some((action, entry)) = self.local_action.as_ref().zip(self.editable_local_entry()) {
             pane = pane.push(file_action_prompt(action, &entry.name, false));
         }
@@ -560,7 +560,9 @@ impl Files {
             cells = cells.push(caption(kind).width(44));
         }
         let line = container(cells)
-            .padding([5, 6])
+            .padding([0, style::panel::NAV_ROW_PAD_X])
+            .height(style::panel::NAV_ITEM_HEIGHT - 1)
+            .align_y(iced::Center)
             .clip(true)
             .width(Fill)
             .style(move |theme| {
@@ -653,16 +655,12 @@ fn host_picker(hosts: Vec<HostChoice>, selected: Option<i64>) -> Element<'static
         .into()
 }
 
-fn pane_card<'a>(pane: iced::widget::Column<'a, Message>, narrow: bool) -> Element<'a, Message> {
+fn pane_card<'a>(pane: iced::widget::Column<'a, Message>, _narrow: bool) -> Element<'a, Message> {
     style::panel::continuous(
         container(pane)
             .width(Fill)
             .height(Fill)
-            .padding(if narrow {
-                style::SPACE_SM
-            } else {
-                style::SPACE_MD
-            })
+            .padding(style::panel::NAV_INSET)
             .into(),
         HOSTS_PANEL,
     )
@@ -744,7 +742,7 @@ fn pane_heading<'a>(
 ) -> Element<'a, Message> {
     container(row![title, controls].spacing(6).align_y(iced::Center))
         .width(Fill)
-        .height(32)
+        .height(style::panel::NAV_SECTION_HEIGHT)
         .align_y(iced::Center)
         .into()
 }
@@ -811,7 +809,9 @@ fn table_header(wide: bool) -> Element<'static, Message> {
     }
     container(cols)
         .width(Fill)
-        .padding([5, 6])
+        .padding([0, style::panel::NAV_ROW_PAD_X])
+        .height(style::panel::NAV_ITEM_HEIGHT)
+        .align_y(iced::Center)
         .style(|t| surface(t, CANVAS, 5))
         .into()
 }

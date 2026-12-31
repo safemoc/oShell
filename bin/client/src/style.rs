@@ -5,13 +5,14 @@ pub(crate) mod status_dot;
 use std::borrow::Borrow;
 
 use iced::{
-    Border, Color, Element, Fill, Font, Length, Pixels, Shadow, Theme, Vector,
+    Border, Color, Element, Fill, Font, Length, Pixels, Point, Rectangle, Renderer, Shadow, Theme,
+    Vector,
     animation::{Animation, Easing},
-    color, font,
+    color, font, mouse,
     overlay::menu,
     theme::Palette,
     time::Duration,
-    widget::{button, container, pick_list, svg, text, text_editor, text_input},
+    widget::{button, canvas, container, pick_list, svg, text, text_editor, text_input},
 };
 
 use crate::config;
@@ -510,7 +511,14 @@ pub(crate) fn secondary(theme: &Theme, status: button::Status) -> button::Style 
     } else {
         (mix(field, border, 0.55), mix(field, border, 0.85))
     };
-    let mut style = painted(theme, status, Some(field), hover, pressed, TEXT.resolve(theme));
+    let mut style = painted(
+        theme,
+        status,
+        Some(field),
+        hover,
+        pressed,
+        TEXT.resolve(theme),
+    );
     if status != button::Status::Disabled {
         style.border.color = border;
         style.border.width = 1.0;
@@ -540,7 +548,11 @@ pub(crate) fn selected(theme: &Theme, status: button::Status) -> button::Style {
         },
     );
     if status != button::Status::Disabled {
-        style.border.color = mix(BORDER.resolve(theme), accent, if light { 0.28 } else { 0.36 });
+        style.border.color = mix(
+            BORDER.resolve(theme),
+            accent,
+            if light { 0.28 } else { 0.36 },
+        );
         style.border.width = 1.0;
     }
     style
@@ -619,99 +631,172 @@ pub(crate) enum Icon {
 
 pub(crate) fn icon<'a, M: 'a>(kind: Icon, color: impl Into<UiColor>, size: u32) -> Element<'a, M> {
     let color = color.into();
-    let path = match kind {
-        Icon::Plus => "M12 5v14M5 12h14",
-        Icon::Check => "m5 12 4 4L19 6",
-        Icon::Server => "M4 3h16v7H4zM4 14h16v7H4zM8 7h.01M8 18h.01M13 7h4M13 18h4",
-        Icon::Tag => "M3 4h8l10 10-7 7L3 10zM7.5 8h.01",
-        Icon::Star | Icon::StarFilled => {
-            "m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-2.9-5.6 2.9 1.1-6.2L3 9.6l6.2-.9z"
+    if matches!(kind, Icon::Plus) {
+        return canvas(PlusGlyph { color }).width(size).height(size).into();
+    }
+    let body: &'static str = match kind {
+        Icon::Plus => unreachable!(),
+        Icon::Check => {
+            r#"<path d="M20 6.5 9.5 17 4.5 12" stroke="white" fill="none" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>"#
         }
-        Icon::Clock => "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0zM12 7v5l3 2",
-        Icon::Offline => "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0zM6 18 18 6",
-        Icon::More => "M5 12h.1M12 12h.1M19 12h.1",
-        Icon::Trash => "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7",
-        Icon::Download => "M12 3v12m-4-4 4 4 4-4M4 15v5h16v-5",
-        Icon::ArrowDownToLine => "M12 3v12m-4-4 4 4 4-4M5 20h14",
-        Icon::Key => "M13 8a5 5 0 1 1-10 0 5 5 0 0 1 10 0zm-1 4 8 8m-2-2 3-3m-5 1 2-2",
-        Icon::Refresh => "M20 4v5h-5M4 20v-5h5M20 9a8 8 0 0 0-14-3m-2 9a8 8 0 0 0 14 3",
-        Icon::Sort => "M8 20V4m-4 4 4-4 4 4m4-4v16m-4-4 4 4 4-4",
-        Icon::List => "M9 6h11M9 12h11M9 18h11M4 6h.1M4 12h.1M4 18h.1",
-        Icon::Grid => "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z",
-        Icon::Fold => "m8 5 4 4 4-4m-8 14 4-4 4 4",
-        Icon::Unfold => "m8 9 4-4 4 4m-8 6 4 4 4-4",
-        Icon::ChevronDown => "m6 9 6 6 6-6",
-        Icon::Search => "M15.5 15.5 21 21M17 10.5a6.5 6.5 0 1 1-13 0 6.5 6.5 0 0 1 13 0z",
-        Icon::Close | Icon::WindowClose => "M6 6l12 12M18 6 6 18",
-        Icon::Terminal => "M4 5h16v14H4zM8 9l3 3-3 3m6 0h3",
+        Icon::Server => {
+            r#"<rect x="3" y="3" width="18" height="7" rx="2" stroke="white" fill="none" stroke-width="1.75"/><rect x="3" y="14" width="18" height="7" rx="2" stroke="white" fill="none" stroke-width="1.75"/><circle cx="7" cy="6.5" r="1.15" fill="white"/><circle cx="7" cy="17.5" r="1.15" fill="white"/><path d="M12.5 6.5h4.5M12.5 17.5h4.5" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round"/>"#
+        }
+        Icon::Tag => {
+            r#"<path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><circle cx="7.5" cy="7.5" r="1.25" fill="white"/>"#
+        }
+        Icon::Star => {
+            r#"<path d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+        }
+        Icon::StarFilled => {
+            r#"<path d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z" fill="white" stroke="white" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>"#
+        }
+        Icon::Clock => {
+            r#"<circle cx="12" cy="12" r="9" stroke="white" fill="none" stroke-width="1.75"/><path d="M12 7v5l3.2 2" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+        }
+        Icon::Offline => {
+            r#"<circle cx="12" cy="12" r="9" stroke="white" fill="none" stroke-width="1.75"/><path d="m5.7 18.3 12.6-12.6" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round"/>"#
+        }
+        Icon::More => {
+            r#"<circle cx="5.5" cy="12" r="1.5" fill="white"/><circle cx="12" cy="12" r="1.5" fill="white"/><circle cx="18.5" cy="12" r="1.5" fill="white"/>"#
+        }
+        Icon::Trash => {
+            r#"<path d="M3.5 6h17M18.5 6v13a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2V6M8.5 6V4.2A1.7 1.7 0 0 1 10.2 2.5h3.6a1.7 1.7 0 0 1 1.7 1.7V6M10 10.5v6M14 10.5v6" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+        }
+        Icon::Download => {
+            r#"<path d="M12 3.5v11.5m-4-4 4 4 4-4M20.5 15v3.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V15" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+        }
+        Icon::ArrowDownToLine => {
+            r#"<path d="M12 3.5v11.5m-4-4 4 4 4-4M5 20h14" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+        }
+        Icon::Key => {
+            r#"<path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><circle cx="16.5" cy="7.5" r="1.15" fill="white"/>"#
+        }
+        Icon::Refresh => {
+            r#"<path d="M3 12a9 9 0 0 1 15.36-6.36L21 8M21 3v5h-5M21 12a9 9 0 0 1-15.36 6.36L3 16M8 16H3v5" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+        }
+        Icon::Sort => {
+            r#"<path d="m20.5 15.5-3.5 3.5-3.5-3.5M17 19V5M3.5 8.5 7 5l3.5 3.5M7 5v14" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+        }
+        Icon::List => {
+            r#"<circle cx="4.5" cy="6" r="1.25" fill="white"/><circle cx="4.5" cy="12" r="1.25" fill="white"/><circle cx="4.5" cy="18" r="1.25" fill="white"/><path d="M9 6h11M9 12h11M9 18h11" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round"/>"#
+        }
+        Icon::Grid => {
+            r#"<rect x="3.5" y="3.5" width="6.5" height="6.5" rx="1.6" stroke="white" fill="none" stroke-width="1.75"/><rect x="14" y="3.5" width="6.5" height="6.5" rx="1.6" stroke="white" fill="none" stroke-width="1.75"/><rect x="3.5" y="14" width="6.5" height="6.5" rx="1.6" stroke="white" fill="none" stroke-width="1.75"/><rect x="14" y="14" width="6.5" height="6.5" rx="1.6" stroke="white" fill="none" stroke-width="1.75"/>"#
+        }
+        Icon::Fold => {
+            r#"<path d="m7.5 4.5 4.5 4.5 4.5-4.5m-9 15 4.5-4.5 4.5 4.5" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+        }
+        Icon::Unfold => {
+            r#"<path d="m7.5 9 4.5-4.5L16.5 9m-9 6 4.5 4.5 4.5-4.5" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+        }
+        Icon::ChevronDown => {
+            r#"<path d="m6 9 6 6 6-6" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+        }
+        Icon::Search => {
+            r#"<circle cx="10.8" cy="10.8" r="6.3" stroke="white" fill="none" stroke-width="1.75"/><path d="m15.3 15.3 5.2 5.2" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round"/>"#
+        }
+        Icon::Close => {
+            r#"<path d="M6.5 6.5 17.5 17.5M17.5 6.5 6.5 17.5" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round"/>"#
+        }
+        Icon::WindowClose => {
+            r#"<path d="M6.75 6.75l10.5 10.5M17.25 6.75 6.75 17.25" stroke="white" fill="none" stroke-width="1.5" stroke-linecap="round"/>"#
+        }
+        Icon::Terminal => {
+            r#"<rect x="3" y="4" width="18" height="16" rx="2.5" stroke="white" fill="none" stroke-width="1.75"/><path d="m7.5 9.5 3 2.5-3 2.5m5.5 0h3.5" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+        }
         Icon::Folder => {
-            "M3 19V6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"
+            r#"<path d="M3 18a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.8a2 2 0 0 1-1.6-.8l-.8-1.2A2 2 0 0 0 7.2 3.2H5A2 2 0 0 0 3 5.2z" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
         }
-        Icon::FolderMove => "M3 8V6h6l2 2h10v12H3v-3m0-4h11m-3-3 3 3-3 3",
-        Icon::Split => "M4 4h16v16H4zM12 4v16",
-        Icon::Activity => "M2 12h5l3-8 4 16 3-8h5",
-        Icon::Pause => "M9 5v14m6-14v14",
-        Icon::Play => "m8 5 11 7-11 7z",
-        Icon::Pencil => "m4 16-1 5 5-1L21 7l-4-4L4 16zm10-10 4 4M4 16l4 4",
-        Icon::Clipboard => "M8 5H5v16h14V5h-3m-8-2h8v5H8zM8 12h8m-8 4h6",
-        Icon::Copy => "M8 8h12v12H8zM16 4H4v12",
-        Icon::CopyPlus => "M8 8h12v12H8zM16 4H4v12m7-2h6m-3-3v6",
-        Icon::Code => "m8 6-6 6 6 6m8-12 6 6-6 6m-3-12-2 12",
+        Icon::FolderMove => {
+            r#"<path d="M3 8.5V5.5a2 2 0 0 1 2-2h3.5l2 2H19a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-1.5M3 13h10.5m-3-3 3 3-3 3" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+        }
+        Icon::Split => {
+            r#"<rect x="3" y="4" width="18" height="16" rx="2.5" stroke="white" fill="none" stroke-width="1.75"/><path d="M12 4v16" stroke="white" fill="none" stroke-width="1.75"/>"#
+        }
+        Icon::Activity => {
+            r#"<path d="M2.5 12h4.5l2.8-7.5 4.4 15 2.8-7.5h4.5" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+        }
+        Icon::Pause => {
+            r#"<rect x="6.5" y="5" width="3.5" height="14" rx="1" stroke="white" fill="none" stroke-width="1.75"/><rect x="14" y="5" width="3.5" height="14" rx="1" stroke="white" fill="none" stroke-width="1.75"/>"#
+        }
+        Icon::Play => {
+            r#"<path d="M7 5.2a1 1 0 0 1 1.53-.85l10.5 6.8a1 1 0 0 1 0 1.7l-10.5 6.8A1 1 0 0 1 7 18.8z" stroke="white" fill="none" stroke-width="1.75" stroke-linejoin="round"/>"#
+        }
+        Icon::Pencil => {
+            r#"<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497zM15 5l4 4" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+        }
+        Icon::Clipboard => {
+            r#"<rect x="8.5" y="2.5" width="7" height="3.5" rx="1" stroke="white" fill="none" stroke-width="1.75"/><path d="M15.5 4H18a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2.5M8.5 11.5h7M8.5 15.5h5" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+        }
+        Icon::Copy => {
+            r#"<rect x="8.5" y="8.5" width="12.5" height="12.5" rx="2" stroke="white" fill="none" stroke-width="1.75"/><path d="M5 15.5H4.5a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2V5" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round"/>"#
+        }
+        Icon::CopyPlus => {
+            r#"<rect x="8.5" y="8.5" width="12.5" height="12.5" rx="2" stroke="white" fill="none" stroke-width="1.75"/><path d="M5 15.5H4.5a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2V5M14.75 12v5.5M12 14.75h5.5" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round"/>"#
+        }
+        Icon::Code => {
+            r#"<path d="m8 6-6 6 6 6m8-12 6 6-6 6m-2.5-13-3 14" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+        }
         Icon::Notebook => {
-            "M6 3h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6zm-3 4h5m-5 5h5m-5 5h5m3-8h5m-5 4h5"
+            r#"<rect x="5" y="3" width="15" height="18" rx="2" stroke="white" fill="none" stroke-width="1.75"/><path d="M2.5 7H5M2.5 12H5M2.5 17H5M9.5 8.5h6M9.5 12.5h6M9.5 16.5h4" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round"/>"#
         }
         Icon::Database => {
-            "M20 6a8 3 0 1 1-16 0 8 3 0 1 1 16 0zM4 6v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0"
+            r#"<ellipse cx="12" cy="5.5" rx="8" ry="3" stroke="white" fill="none" stroke-width="1.75"/><path d="M4 5.5v13c0 1.66 3.58 3 8 3s8-1.34 8-3v-13M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3" stroke="white" fill="none" stroke-width="1.75"/>"#
         }
         Icon::Sparkles => {
-            "M10 4l2.1 5.9L18 12l-5.9 2.1L10 20l-2.1-5.9L2 12l5.9-2.1zM19 3v6m-3-3h6m-3 10v4m-2-2h4"
+            r#"<path d="M10 4l2.1 5.9L18 12l-5.9 2.1L10 20l-2.1-5.9L2 12l5.9-2.1zM19 3v6m-3-3h6m-3 10v4m-2-2h4" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
         }
         Icon::Tools => {
-            "M12 3 3.5 7.5v9L12 21l8.5-4.5v-9zM3.5 7.5 12 12l8.5-4.5M12 12v9M8 5l8.5 4.5"
+            r#"<path d="M12 3 3.5 7.5v9L12 21l8.5-4.5v-9zM3.5 7.5 12 12l8.5-4.5M12 12v9M8 5l8.5 4.5" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
         }
-        Icon::Tasks => "m3 6 2 2 4-4m3 2h9M3 13h5m4 0h9M3 19h5m4 0h9",
+        Icon::Tasks => {
+            r#"<path d="m3.5 6.5 2 2 3.5-3.5M12 6.5h8.5M3.5 12.5l2 2 3.5-3.5M12 12.5h8.5M4 18.5h4.5M12 18.5h8.5" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+        }
         Icon::Settings => {
-            "M9.5 3h5l.6 2.1 2 .9 2-.8 2.5 4.3-1.5 1.5v2l1.5 1.5-2.5 4.3-2-.8-2 .9-.6 2.1h-5l-.6-2.1-2-.9-2 .8-2.5-4.3 1.5-1.5v-2L2.4 9.5l2.5-4.3 2 .8 2-.9zM15 12a3 3 0 1 0-6 0 3 3 0 1 0 6 0z"
+            r#"<path d="M9.5 3h5l.6 2.1 2 .9 2-.8 2.5 4.3-1.5 1.5v2l1.5 1.5-2.5 4.3-2-.8-2 .9-.6 2.1h-5l-.6-2.1-2-.9-2 .8-2.5-4.3 1.5-1.5v-2L2.4 9.5l2.5-4.3 2 .8 2-.9z" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" stroke="white" fill="none" stroke-width="1.75"/>"#
         }
-        Icon::Sliders => "M4 6h4m4 0h8M4 12h10m4 0h2M4 18h2m4 0h10M8 4v4m6 2v4m-8 2v4",
-        Icon::Keyboard => "M3 6h18v12H3zM7 10h.01m3.5 0h.01m3.5 0h.01m3.5 0h.01M7 14h.01m3.5 0h7",
-        Icon::Shield => "M12 3l7 3v5c0 5-3 8-7 10-4-2-7-5-7-10V6zM9 12l2 2 4-4",
-        Icon::Cloud => "M7 18a4 4 0 0 1 0-8 5 5 0 0 1 9.7 1.2A3.5 3.5 0 0 1 17 18z",
+        Icon::Sliders => {
+            r#"<path d="M21 5h-7M10 5H3M21 12h-3M14 12H3M21 19h-9M8 19H3" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round"/><circle cx="12" cy="5" r="2" stroke="white" fill="none" stroke-width="1.75"/><circle cx="16" cy="12" r="2" stroke="white" fill="none" stroke-width="1.75"/><circle cx="10" cy="19" r="2" stroke="white" fill="none" stroke-width="1.75"/>"#
+        }
+        Icon::Keyboard => {
+            r#"<rect x="2.5" y="5.5" width="19" height="13" rx="2" stroke="white" fill="none" stroke-width="1.75"/><path d="M6.5 9.5h.01M10 9.5h.01M14 9.5h.01M17.5 9.5h.01M8 14.5h8" stroke="white" fill="none" stroke-width="1.9" stroke-linecap="round"/>"#
+        }
+        Icon::Shield => {
+            r#"<path d="M12 2.8 19 5.8v5.4c0 4.8-3.1 7.9-7 9.9-3.9-2-7-5.1-7-9.9V5.8zM9 12.2l2 2 4.2-4.2" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+        }
+        Icon::Cloud => {
+            r#"<path d="M7 18a4 4 0 0 1-.5-7.97A5.5 5.5 0 0 1 17.2 11a3.5 3.5 0 0 1-.2 7z" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+        }
         Icon::Link => {
-            "M10 13a5 5 0 0 0 7 0l2-2a5 5 0 0 0-7-7l-1 1M14 11a5 5 0 0 0-7 0l-2 2a5 5 0 0 0 7 7l1-1"
+            r#"<path d="M10 13a5 5 0 0 0 7.07 0l2.12-2.12a5 5 0 0 0-7.07-7.07L10.7 5.2M14 11a5 5 0 0 0-7.07 0L4.8 13.12a5 5 0 0 0 7.07 7.07l1.41-1.41" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
         }
-        Icon::Info => "M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0zM12 11v5m0-8h.01",
-        Icon::Chevron => "m9 6 6 6-6 6",
-        Icon::ChevronUp => "m6 15 6-6 6 6",
-        Icon::ChevronLeft => "m15 6-6 6 6 6",
-        Icon::Minimize => "M6 14h12",
-        Icon::Maximize => "M6 6h12v12H6z",
-        Icon::Bulb | Icon::BulbLit => "M9.5 17v-1.8a4.8 4.8 0 1 1 5 0V17zM10 20h4",
-    };
-    let rays = if matches!(kind, Icon::BulbLit) {
-        "M12 1.5v1M5 4.5l.8.8m13.2-.8-.8.8M2 10h1.5m17 0H22M4.5 16l1-.7m13 0 1 .7M7.5 21.5l.6-1m7.8 0 .6 1"
-    } else {
-        ""
-    };
-    let markup = if matches!(kind, Icon::Plus) {
-        // A filled cross avoids subpixel loss of one arm at small icon sizes.
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="white" d="M10.5 4h3v6.5H20v3h-6.5V20h-3v-6.5H4v-3h6.5z"/></svg>"#.to_owned()
-    } else if matches!(kind, Icon::Maximize) {
+        Icon::Info => {
+            r#"<circle cx="12" cy="12" r="9" stroke="white" fill="none" stroke-width="1.75"/><path d="M12 11.5v5" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round"/><circle cx="12" cy="8" r="1.1" fill="white"/>"#
+        }
+        Icon::Chevron => {
+            r#"<path d="m9 6 6 6-6 6" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+        }
+        Icon::ChevronUp => {
+            r#"<path d="m6 15 6-6 6 6" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+        }
+        Icon::ChevronLeft => {
+            r#"<path d="m15 6-6 6 6 6" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+        }
+        Icon::Minimize => r#"<path fill="white" d="M6 13.5h12V15H6z"/>"#,
         // Align the frame to the 16px icon grid so its color stays crisp.
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="white" fill-rule="evenodd" d="M6 6h12v12H6zM7.5 7.5v9h9v-9z"/></svg>"#.to_owned()
-    } else if matches!(kind, Icon::Minimize) {
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="white" d="M6 13.5h12V15H6z"/></svg>"#.to_owned()
-    } else if matches!(kind, Icon::WindowClose) {
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6.75 6.75l10.5 10.5M17.25 6.75 6.75 17.25" stroke="white" fill="none" stroke-width="1.5" stroke-linecap="round"/></svg>"#.to_owned()
-    } else if matches!(kind, Icon::StarFilled) {
-        format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="white" d="{path}"/></svg>"#
-        )
-    } else {
-        format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{path}{rays}" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
-        )
+        Icon::Maximize => {
+            r#"<path fill="white" fill-rule="evenodd" d="M6 6h12v12H6zM7.5 7.5v9h9v-9z"/>"#
+        }
+        Icon::Bulb => {
+            r#"<path d="M9.5 17v-1.8a4.8 4.8 0 1 1 5 0V17zM10 20h4" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+        }
+        Icon::BulbLit => {
+            r#"<path d="M9.5 17v-1.8a4.8 4.8 0 1 1 5 0V17zM10 20h4M12 1.5v1M5 4.5l.8.8m13.2-.8-.8.8M2 10h1.5m17 0H22M4.5 16l1-.7m13 0 1 .7M7.5 21.5l.6-1m7.8 0 .6 1" stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+        }
     };
+    let markup =
+        format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{body}</svg>"#);
     svg(svg::Handle::from_memory(markup.into_bytes()))
         .width(size)
         .height(size)
@@ -719,6 +804,47 @@ pub(crate) fn icon<'a, M: 'a>(kind: Icon, color: impl Into<UiColor>, size: u32) 
             color: Some(color.resolve(theme)),
         })
         .into()
+}
+
+struct PlusGlyph {
+    color: UiColor,
+}
+
+impl<M> canvas::Program<M> for PlusGlyph {
+    type State = ();
+
+    fn draw(
+        &self,
+        _: &Self::State,
+        renderer: &Renderer,
+        theme: &Theme,
+        bounds: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let extent = bounds.width.min(bounds.height);
+        let center = Point::new(bounds.width * 0.5, bounds.height * 0.5);
+        let half_span = (extent * 0.3125).max(3.5);
+        let stroke = canvas::Stroke::default()
+            .with_color(self.color.resolve(theme))
+            .with_width((extent * 0.115).clamp(1.6, 2.0))
+            .with_line_cap(canvas::LineCap::Round);
+        frame.stroke(
+            &canvas::Path::line(
+                Point::new(center.x, center.y - half_span),
+                Point::new(center.x, center.y + half_span),
+            ),
+            stroke,
+        );
+        frame.stroke(
+            &canvas::Path::line(
+                Point::new(center.x - half_span, center.y),
+                Point::new(center.x + half_span, center.y),
+            ),
+            stroke,
+        );
+        vec![frame.into_geometry()]
+    }
 }
 
 #[cfg(test)]
@@ -828,4 +954,39 @@ mod appearance_tests {
             }
         }
     }
+}
+
+pub(crate) fn system_icon<'a, M: 'a>(
+    system: crate::system::ssh::HostSystem,
+    tint: UiColor,
+    size: u32,
+) -> Element<'a, M> {
+    use crate::system::ssh::HostSystem;
+    let asset: &'static [u8] = match system {
+        HostSystem::Unknown => return icon(Icon::Server, tint, size.saturating_sub(2)),
+        HostSystem::Other => return icon(Icon::Terminal, tint, size.saturating_sub(2)),
+        HostSystem::Linux => include_bytes!("business/hosts/view/icons/os/linux.svg"),
+        HostSystem::Ubuntu => include_bytes!("business/hosts/view/icons/os/ubuntu.svg"),
+        HostSystem::Debian => include_bytes!("business/hosts/view/icons/os/debian.svg"),
+        HostSystem::Centos => include_bytes!("business/hosts/view/icons/os/centos.svg"),
+        HostSystem::Fedora => include_bytes!("business/hosts/view/icons/os/fedora.svg"),
+        HostSystem::Rhel => include_bytes!("business/hosts/view/icons/os/rhel.svg"),
+        HostSystem::Rocky => include_bytes!("business/hosts/view/icons/os/rocky.svg"),
+        HostSystem::AlmaLinux => include_bytes!("business/hosts/view/icons/os/alma.svg"),
+        HostSystem::Arch => include_bytes!("business/hosts/view/icons/os/arch.svg"),
+        HostSystem::Alpine => include_bytes!("business/hosts/view/icons/os/alpine.svg"),
+        HostSystem::OpenSuse => include_bytes!("business/hosts/view/icons/os/opensuse.svg"),
+        HostSystem::Kali => include_bytes!("business/hosts/view/icons/os/kali.svg"),
+        HostSystem::Windows => include_bytes!("business/hosts/view/icons/os/windows.svg"),
+        HostSystem::Macos => include_bytes!("business/hosts/view/icons/os/macos.svg"),
+        HostSystem::FreeBsd => include_bytes!("business/hosts/view/icons/os/freebsd.svg"),
+    };
+    iced::widget::svg(iced::widget::svg::Handle::from_memory(asset))
+        .width(size)
+        .height(size)
+        .style(move |theme, _| iced::widget::svg::Style {
+            // macOS is monochrome; all distribution marks retain their original color.
+            color: (system == HostSystem::Macos).then(|| TEXT.resolve(theme)),
+        })
+        .into()
 }

@@ -1,24 +1,27 @@
 use iced::{
     Fill, Length, Padding, Shrink,
     widget::{
-        Space, button, column, container, mouse_area, opaque, pick_list, pin, responsive, row,
-        scrollable, stack, text,
+        Space, button, column, container, mouse_area, opaque, pin, responsive, row, scrollable,
+        stack, text,
     },
 };
 
 use super::{
-    GROUP_COLORS, GroupChoice, PAGE_INSET, View, control_icon, dialog, divider, dot, field,
-    group_color, icon_button, labeled, panel, panel_scroll, selection_checkbox, status_light,
+    FAVORITE_BLUE, GROUP_COLORS, GroupChoice, PAGE_INSET, View, blend, control_icon, dialog,
+    divider, dot, favorite_action, favorite_icon, field, group_color, icon_button, labeled, panel,
+    panel_scroll, selection_checkbox, status_light,
 };
 use crate::{
     business::hosts::{
-        Category, CategoryManager, Dialog, Event, Group, Host, Library, Message, TagEditor,
+        Category, CategoryManager, DetailCopy, Dialog, Event, Group, Host, Library, Message,
+        Status, TagEditor,
         model::{ssh_command, valid_name},
     },
     style::{
-        ACCENT, BORDER, FIELD, Icon, MUTED, ON_PRIMARY, PANEL, RED, SCRIM, SIDEBAR, TEXT, UiColor,
-        caption, card, heading, icon, input, line_height, primary, quiet, raw_caption, raw_heading,
-        raw_text, secondary, selected, surface, ui_input, ui_text,
+        ACCENT, ACCENT_SURFACE, BORDER, FIELD, Icon, MUTED, ON_PRIMARY, PANEL, RED, SCRIM, SIDEBAR,
+        TEXT, UiColor, caption, card, heading, icon, input, line_height, primary, quiet,
+        raw_caption, raw_heading, raw_text, secondary, selected, surface, ui_input, ui_pick_list,
+        ui_text,
     },
 };
 
@@ -28,12 +31,19 @@ impl Library {
         let tabs = row([("分组", Category::Group), ("标签", Category::Tag)].map(
             |(label, kind)| {
                 let active = manager.kind == kind;
-                button(container(ui_text(label)).center_x(Fill))
-                    .width(Fill)
-                    .padding([3, 8])
-                    .style(if active { secondary } else { quiet })
-                    .on_press(Message(Event::SetCategoryManagerTab(kind)))
-                    .into()
+                button(
+                    container(ui_text(label).style(if active {
+                        ACCENT.text_style()
+                    } else {
+                        MUTED.text_style()
+                    }))
+                    .center_x(Fill),
+                )
+                .width(Fill)
+                .padding([3, 8])
+                .style(if active { selected } else { quiet })
+                .on_press(Message(Event::SetCategoryManagerTab(kind)))
+                .into()
             },
         ))
         .spacing(3);
@@ -49,12 +59,14 @@ impl Library {
         .style(|theme, status| {
             let mut style = input(theme, status);
             style.border.width = 0.0;
+            style.background = iced::Color::TRANSPARENT.into();
             style
         });
         let controls = row![
-            container(row![icon(Icon::Search, MUTED, 13), search].align_y(iced::Center))
-                .padding([0, 7])
-                .style(|theme| card(theme, FIELD, 6)),
+            container(row![icon(Icon::Search, MUTED, 14), search].align_y(iced::Center))
+                .padding([1, 7])
+                .width(Fill)
+                .style(|theme| card(theme, FIELD, 7)),
             outline_action(
                 Icon::Plus,
                 "",
@@ -149,16 +161,19 @@ impl Library {
                 icon_button(Icon::Close, Event::CloseDialog, false)
             ]
             .align_y(iced::Center),
-            caption("修改仅在此窗口预览").size(12),
             container(tabs)
-                .padding(2)
-                .style(|theme| surface(theme, SIDEBAR, 7)),
+                .padding(3)
+                .style(|theme| card(theme, FIELD, 8)),
             panels,
+            container(match manager.edit_error.as_deref() {
+                Some(error) => View::from(ui_text(error).style(RED.text_style())),
+                None => View::from(Space::new().height(0)),
+            }),
             container(
                 button(labeled(Icon::Check, "完成", ON_PRIMARY.into()))
                     .style(primary)
                     .padding([6, 10])
-                    .on_press(Message(Event::CloseDialog))
+                    .on_press(Message(Event::ApplyCategoryManager))
             )
             .align_right(Fill),
         ]
@@ -251,7 +266,7 @@ impl Library {
             ),
             field(
                 "上级分组",
-                pick_list(choices, parent, |choice: GroupChoice| Message(
+                ui_pick_list(choices, parent, |choice: GroupChoice| Message(
                     Event::GroupParent(choice.group.id)
                 ))
                 .width(Fill)
@@ -542,6 +557,57 @@ impl Library {
         .into()
     }
 
+    fn recent_sessions<'a>(&self, host: &'a Host) -> View<'a> {
+        let mut entries = column![];
+        if host.recent_sessions.is_empty() {
+            entries = entries.push(container(caption("暂无会话记录")).padding([7, 9]));
+        } else {
+            for (index, session) in host.recent_sessions.iter().take(5).enumerate() {
+                if index > 0 {
+                    entries = entries.push(divider());
+                }
+                let active = self
+                    .active_session_attempts
+                    .contains(&(host.id, session.attempt));
+                let status = if active {
+                    "进行中".to_owned()
+                } else if let Some(seconds) = session.duration_seconds {
+                    if seconds >= 3600 {
+                        format!("已结束 · {}小时{}分", seconds / 3600, (seconds % 3600) / 60)
+                    } else if seconds >= 60 {
+                        format!("已结束 · {}分{}秒", seconds / 60, seconds % 60)
+                    } else {
+                        format!("已结束 · {}秒", seconds)
+                    }
+                } else {
+                    "已结束".to_owned()
+                };
+                entries = entries.push(
+                    container(
+                        column![
+                            raw_heading(session.started_at.as_str())
+                                .size(12)
+                                .wrapping(text::Wrapping::WordOrGlyph),
+                            row![
+                                dot(if active { crate::style::SUCCESS } else { MUTED }),
+                                caption(status)
+                            ]
+                            .spacing(5)
+                            .align_y(iced::Center)
+                        ]
+                        .spacing(4),
+                    )
+                    .width(Fill)
+                    .padding([6, 9]),
+                );
+            }
+        }
+        container(entries)
+            .width(Fill)
+            .style(|theme| card(theme, PANEL, 10))
+            .into()
+    }
+
     pub(super) fn host_details<'a>(&'a self, host: &'a Host) -> View<'a> {
         let endpoint = &host.endpoint;
         let id = host.id;
@@ -556,10 +622,24 @@ impl Library {
             self.dialog,
             Some(Dialog::HostDetailActions(..) | Dialog::HostTags(_))
         );
+        let online = host.status == Status::Online;
         let overview = column![
-            container(icon(Icon::Server, MUTED, 22))
-                .padding(10)
-                .style(|theme| card(theme, PANEL, 12)),
+            container(crate::style::system_icon(
+                host.options.system,
+                if online { ACCENT } else { MUTED },
+                34
+            ))
+            .width(42)
+            .height(42)
+            .center_x(42)
+            .center_y(42)
+            .style(move |theme| {
+                let mut style = card(theme, if online { ACCENT_SURFACE } else { PANEL }, 12);
+                if online {
+                    style.border.color = blend(BORDER.resolve(theme), ACCENT.resolve(theme), 0.36);
+                }
+                style
+            }),
             raw_heading(&host.name)
                 .size(18)
                 .align_x(iced::Center)
@@ -568,28 +648,68 @@ impl Library {
                 .align_y(iced::Center)
                 .spacing(6),
             row![
-                button(ui_text("打开终端").color(ON_PRIMARY))
-                    .style(primary)
-                    .padding([5, 9])
-                    .on_press(Message(Event::Connect(id))),
-                button(ui_text("文件"))
-                    .style(secondary)
-                    .padding([5, 9])
-                    .on_press(Message(Event::OpenHostFiles(id))),
-                outline_action(
-                    if host.favorite {
-                        Icon::StarFilled
-                    } else {
-                        Icon::Star
-                    },
-                    "",
-                    TEXT,
-                    Event::ToggleFavorite(id),
+                button(
+                    container(ui_text("打开终端").color(ON_PRIMARY))
+                        .height(Fill)
+                        .align_y(iced::Center),
+                )
+                .style(primary)
+                .height(30)
+                .padding([0, 10])
+                .on_press(Message(Event::Connect(id))),
+                button(
+                    container(ui_text("文件"))
+                        .height(Fill)
+                        .align_y(iced::Center),
+                )
+                .style(secondary)
+                .height(30)
+                .padding([0, 10])
+                .on_press(Message(Event::OpenHostFiles(id))),
+                iced::widget::tooltip(
+                    button(
+                        container(icon(
+                            favorite_icon(host.favorite),
+                            if host.favorite { FAVORITE_BLUE } else { MUTED },
+                            15,
+                        ))
+                        .width(Fill)
+                        .height(Fill)
+                        .center_x(Fill)
+                        .center_y(Fill),
+                    )
+                    .width(30)
+                    .height(30)
+                    .padding(0)
+                    .style(if host.favorite { selected } else { secondary })
+                    .on_press(Message(Event::ToggleFavorite(id))),
+                    container(caption(favorite_action(host.favorite)))
+                        .padding(5)
+                        .style(|theme| card(theme, SIDEBAR, 5)),
+                    iced::widget::tooltip::Position::Top,
                 ),
-                button(icon(Icon::More, TEXT, 17))
+                iced::widget::tooltip(
+                    button(
+                        container(icon(
+                            Icon::More,
+                            if actions_open { ACCENT } else { TEXT },
+                            15,
+                        ))
+                        .width(Fill)
+                        .height(Fill)
+                        .center_x(Fill)
+                        .center_y(Fill),
+                    )
+                    .width(30)
+                    .height(30)
+                    .padding(0)
                     .style(if actions_open { selected } else { secondary })
-                    .padding([4, 7])
                     .on_press(Message(Event::OpenHostDetailActions(id))),
+                    container(caption("更多操作"))
+                        .padding(5)
+                        .style(|theme| card(theme, SIDEBAR, 5)),
+                    iced::widget::tooltip::Position::Top,
+                ),
             ]
             .spacing(5)
             .align_y(iced::Center)
@@ -598,24 +718,6 @@ impl Library {
         .spacing(6)
         .align_x(iced::Center)
         .width(Fill);
-        let availability = container(
-            column![
-                row![
-                    heading("—").size(18),
-                    caption("ms").size(12),
-                    Space::new().width(Fill),
-                    caption("暂无延迟数据").size(12)
-                ]
-                .spacing(5)
-                .align_y(iced::Center),
-                Space::new().height(25),
-                divider(),
-            ]
-            .spacing(4),
-        )
-        .padding(10)
-        .width(Fill)
-        .style(|theme| card(theme, PANEL, 10));
         let chain = match super::super::resolve_route(
             &self.inventory,
             Some(id),
@@ -635,10 +737,11 @@ impl Library {
             },
             Err(_) => crate::i18n::localize("连接链路配置无效。"),
         };
+        let copy = |field| Some(Event::CopyDetailField(id, field));
         let connection = detail_box(
             [
-                ("地址", endpoint.address.clone()),
-                ("端口", endpoint.port.to_string()),
+                ("地址", endpoint.address.clone(), copy(DetailCopy::Address)),
+                ("端口", endpoint.port.to_string(), copy(DetailCopy::Port)),
                 (
                     "用户",
                     if endpoint.user.is_empty() {
@@ -646,15 +749,63 @@ impl Library {
                     } else {
                         endpoint.user.clone()
                     },
+                    copy(DetailCopy::User),
                 ),
-                ("认证", endpoint.auth.to_string()),
-                ("连接链路", chain),
+                (
+                    "认证",
+                    endpoint.auth.to_string(),
+                    (endpoint.auth == crate::system::ssh::Auth::Password)
+                        .then(|| Event::CopyDetailField(id, DetailCopy::Password)),
+                ),
+                ("连接链路", chain, None),
             ],
             command.map(|command| (command, Event::CopyHostSshCommand(id))),
         );
+        let hw = &host.options.hardware;
+        let kernel = detail_box(
+            [(
+                "内核",
+                hw.kernel
+                    .clone()
+                    .unwrap_or_else(|| crate::i18n::localize("未采集")),
+                None,
+            )],
+            None,
+        );
+        let hardware = responsive(move |size| {
+            // At narrow drawer widths the unit or label can wrap; keep all
+            // three tiles the same height without clipping either line.
+            let height = if size.width < 185.0 {
+                74
+            } else if size.width < 254.0 {
+                60
+            } else {
+                44
+            };
+            row![
+                hardware_tile(
+                    "核心数",
+                    hw.logical_cores
+                        .map_or_else(|| "—".into(), |n| n.to_string()),
+                ),
+                hardware_tile(
+                    "内存大小",
+                    hw.memory_bytes.map_or_else(|| "—".into(), hardware_size),
+                ),
+                hardware_tile(
+                    "硬盘大小",
+                    hw.disk_bytes.map_or_else(|| "—".into(), hardware_size),
+                ),
+            ]
+            .spacing(5)
+            .width(Fill)
+            .height(height)
+            .into()
+        })
+        .height(Shrink);
         let info = detail_box(
             [
-                ("分组", self.inventory.path(&host.group)),
+                ("分组", self.inventory.path(&host.group), None),
                 (
                     "标签",
                     if host.tags.is_empty() {
@@ -662,29 +813,27 @@ impl Library {
                     } else {
                         host.tags.join(" · ")
                     },
+                    None,
                 ),
-                ("配置", crate::i18n::localize("未采集")),
-                ("运行时间", crate::i18n::localize("未采集")),
+                (
+                    "备注",
+                    if host.notes.trim().is_empty() {
+                        crate::i18n::localize("暂无备注")
+                    } else {
+                        host.notes.clone()
+                    },
+                    None,
+                ),
             ],
             None,
         );
-        let notes = container(
-            if host.notes.trim().is_empty() {
-                caption("暂无备注")
-            } else {
-                raw_caption(&host.notes)
-            }
-            .wrapping(text::Wrapping::WordOrGlyph),
-        )
-        .padding(10)
-        .width(Fill)
-        .style(|theme| card(theme, PANEL, 10));
+        let recent = self.recent_sessions(host);
         let content = column![
-            field("可达性", availability),
+            kernel,
+            hardware,
             field("连接", connection),
             field("信息", info),
-            field("备注", notes),
-            field("最近会话", detail_box([("上次连接", "—".to_owned())], None)),
+            field("最近会话", recent),
         ]
         .spacing(9)
         .padding(Padding::ZERO.bottom(4));
@@ -887,10 +1036,15 @@ fn category_row<'a>(
 fn category_summary<'a>(glyph: Icon, color: UiColor, name: &'a str, count: String) -> View<'a> {
     row![
         container(icon(glyph, color, 17))
-            .padding(9)
+            .width(36)
+            .height(36)
+            .center_x(36)
+            .center_y(36)
             .style(move |theme| {
-                let mut style = card(theme, PANEL, 9);
-                style.border.color = color.resolve(theme);
+                let resolved = color.resolve(theme);
+                let mut style = card(theme, PANEL, 10);
+                style.background = Some(blend(PANEL.resolve(theme), resolved, 0.14).into());
+                style.border.color = blend(BORDER.resolve(theme), resolved, 0.38);
                 style
             }),
         column![
@@ -901,7 +1055,7 @@ fn category_summary<'a>(glyph: Icon, color: UiColor, name: &'a str, count: Strin
         ]
         .spacing(3),
     ]
-    .spacing(9)
+    .spacing(10)
     .align_y(iced::Center)
     .into()
 }
@@ -924,29 +1078,68 @@ fn outline_action(glyph: Icon, label: &'static str, color: UiColor, event: Event
         .into()
 }
 
+fn hardware_tile<'a>(label: &'static str, value: String) -> View<'a> {
+    container(
+        column![
+            caption(label)
+                .size(11)
+                .align_x(iced::Center)
+                .width(Fill)
+                .wrapping(text::Wrapping::WordOrGlyph),
+            raw_heading(value)
+                .size(12)
+                .align_x(iced::Center)
+                .width(Fill)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        ]
+        .spacing(3),
+    )
+    .width(Fill)
+    .height(Fill)
+    .center_y(Fill)
+    .padding([7, 4])
+    .style(|theme| card(theme, PANEL, 10))
+    .into()
+}
+
+fn hardware_size(bytes: u64) -> String {
+    let mut value = bytes as f64;
+    let mut unit = "B";
+    for next in ["KiB", "MiB", "GiB", "TiB", "PiB"] {
+        if value < 1024.0 {
+            break;
+        }
+        value /= 1024.0;
+        unit = next;
+    }
+    format!("{value:.1} {unit}")
+}
+
 fn detail_box<'a>(
-    fields: impl IntoIterator<Item = (&'static str, String)>,
+    fields: impl IntoIterator<Item = (&'static str, String, Option<Event>)>,
     command: Option<(String, Event)>,
 ) -> View<'a> {
     let mut content = column![];
-    for (index, (label, value)) in fields.into_iter().enumerate() {
+    let with_copy = command.is_some();
+    for (index, (label, value, copy)) in fields.into_iter().enumerate() {
         if index > 0 {
             content = content.push(divider());
         }
-        content = content.push(
-            container(
-                row![
-                    caption(label),
-                    raw_heading(value)
-                        .width(Fill)
-                        .align_x(iced::Right)
-                        .wrapping(text::Wrapping::WordOrGlyph),
-                ]
-                .spacing(6)
-                .align_y(iced::Center),
-            )
-            .padding([4, 9]),
-        );
+        let mut item = row![
+            caption(label),
+            raw_heading(value)
+                .width(Fill)
+                .align_x(iced::Right)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        ]
+        .spacing(6)
+        .align_y(iced::Center);
+        if let Some(copy) = copy {
+            item = item.push(icon_button(Icon::Copy, copy, false).padding([4, 5]));
+        } else if with_copy {
+            item = item.push(Space::new().width(25));
+        }
+        content = content.push(container(item).padding([4, 9]));
     }
     if let Some((command, copy)) = command {
         content = content.push(divider()).push(

@@ -390,7 +390,7 @@ impl Files {
         let mut pane = column![pane_heading(title.into(), controls.into()), nav, actions]
             .width(Fill)
             .height(Fill)
-            .spacing(7);
+            .spacing(style::panel::PAGE_GAP);
         if let Some((action, entry)) = self.sftp.action.as_ref().zip(self.sftp.editable()) {
             pane = pane.push(file_action_prompt(action, &entry.name, true));
         }
@@ -404,7 +404,7 @@ impl Files {
             }
         }
         if let Some(dir) = &self.sftp.directory {
-            let mut entries = column![].width(Fill);
+            let mut entries = column![].width(Fill).spacing(style::panel::NAV_ITEM_GAP);
             for entry in dir.entries.iter().take(ROWS) {
                 entries = entries.push(self.remote_row(entry, wide));
             }
@@ -483,7 +483,9 @@ impl Files {
         let line = container(cells)
             .clip(true)
             .width(Fill)
-            .padding([5, 6])
+            .padding([0, style::panel::NAV_ROW_PAD_X])
+            .height(style::panel::NAV_ITEM_HEIGHT - 1)
+            .align_y(iced::Center)
             .style(move |theme| {
                 if chosen {
                     surface(theme, PANEL, 5)

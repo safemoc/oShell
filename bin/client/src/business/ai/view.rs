@@ -49,9 +49,14 @@ impl Assistant {
             .height(Fill);
         let mut chat_width = self.width;
         if self.history && history_available {
-            let width = style::panel::sidebar_width(self.width, 280.0, 192.0, 192.0);
+            let width = style::panel::sidebar_width(
+                self.width,
+                style::panel::NAV_WIDTH,
+                style::panel::NAV_MIN_WIDTH,
+                style::panel::NAV_MAIN_MIN,
+            );
             chat_width -= width + style::panel::PAGE_GAP as f32;
-            layout = layout.push(style::panel::pane(sidebar(self, compact, width).map(map)));
+            layout = layout.push(sidebar(self, compact, width).map(map));
         }
         let tight = chat_width < 400.0;
         let header = row![toolbar(self, tight, history_available).map(map)]
@@ -74,35 +79,42 @@ impl Assistant {
 }
 
 fn sidebar(ai: &Assistant, compact: bool, width: f32) -> Element<'_, Message> {
-    let heading_row = row![
-        column![
-            heading("AI").size(style::type_size(style::Type::Title)),
-            caption("对话工作区").size(style::type_size(style::Type::Small))
+    use style::panel as layout;
+    let narrow = layout::navigation_compact(width);
+    let heading_row = layout::navigation_header(
+        row![
+            column![
+                style::section_heading("AI"),
+                caption("对话工作区").size(style::type_size(style::Type::Small))
+            ]
+            .spacing(2)
+            .width(Fill),
+            action_icon(
+                Icon::Trash,
+                "清空对话历史",
+                (!ai.chats.is_empty() && ai.pending.is_none() && !ai.operation_running())
+                    .then_some(Message::RequestClearHistory)
+            ),
         ]
-        .spacing(2)
-        .width(Fill),
-        action_icon(
-            Icon::Trash,
-            "清空对话历史",
-            (!ai.chats.is_empty() && ai.pending.is_none() && !ai.operation_running())
-                .then_some(Message::RequestClearHistory)
-        ),
-    ]
-    .align_y(Center)
-    .padding([0, 4]);
-    let create = button(
+        .align_y(Center),
+        narrow,
+    );
+    let create = iced::widget::button(
         container(
             row![
-                icon(Icon::Plus, TEXT, 14),
+                icon(Icon::Plus, TEXT, layout::NAV_ICON_SIZE),
                 heading("新建对话").size(style::type_size(style::Type::Body))
             ]
             .align_y(Center)
-            .spacing(6),
+            .spacing(layout::NAV_ROW_SPACING),
         )
-        .center_x(Fill),
+        .center_x(Fill)
+        .align_y(Center)
+        .height(Fill),
     )
     .width(Fill)
-    .padding([7, 6])
+    .height(layout::NAV_ITEM_HEIGHT)
+    .padding([0, layout::navigation_row_padding(narrow)])
     .style(|t, s| bordered(t, s, true))
     .on_press_maybe((!ai.operation_running()).then_some(Message::New));
     let field = ui_input("搜索会话", &ai.query)
@@ -113,7 +125,7 @@ fn sidebar(ai: &Assistant, compact: bool, width: f32) -> Element<'_, Message> {
         .on_input(Message::Search)
         .style(style::inline_input);
     let search = container(
-        row![icon(Icon::Search, MUTED, 13), field]
+        row![icon(Icon::Search, MUTED, 14), field]
             .extend((!ai.query.is_empty()).then(|| {
                 action_icon(
                     Icon::Close,
@@ -124,62 +136,58 @@ fn sidebar(ai: &Assistant, compact: bool, width: f32) -> Element<'_, Message> {
             .align_y(Center)
             .padding([0, 7]),
     )
+    .height(layout::NAV_ITEM_HEIGHT)
+    .align_y(Center)
     .style(|t| surface(t, FIELD, 6));
-    let mut items = column![].spacing(4).width(Fill);
+    let mut items = column![].spacing(layout::NAV_ITEM_GAP).width(Fill);
     for (index, chat) in ai.matching_chats().rev() {
-        let leading = if ai.active == Some(index) {
-            ACCENT
-        } else {
-            MUTED
-        };
+        let active = ai.active == Some(index);
         let title = shorten(chat.title(), if compact { 14 } else { 19 });
-        items = items.push(
-            button(
-                row![
-                    icon(Icon::Notebook, leading, 14),
-                    raw_heading(title).size(style::type_size(style::Type::Body))
-                ]
-                .spacing(7)
-                .align_y(Center),
-            )
-            .width(Fill)
-            .padding([6, 7])
-            .style(if ai.active == Some(index) {
-                secondary
-            } else {
-                quiet
-            })
-            .on_press_maybe((!ai.operation_running()).then_some(Message::Select(index))),
-        );
+        items = items.push(layout::navigation_item(
+            row![
+                icon(
+                    Icon::Notebook,
+                    if active { ACCENT } else { MUTED },
+                    layout::NAV_ICON_SIZE
+                ),
+                raw_text(title)
+                    .size(style::type_size(style::Type::Body))
+                    .width(Fill)
+            ]
+            .spacing(layout::navigation_row_spacing(narrow))
+            .align_y(Center),
+            narrow,
+            active,
+            (!ai.operation_running()).then_some(Message::Select(index)),
+        ));
     }
     if !ai.query.trim().is_empty() && ai.matching_chats().next().is_none() {
         items = items.push(
-            container(caption("没有匹配的会话").size(style::type_size(style::Type::Small)))
-                .padding([6, 5]),
+            container(caption("没有匹配的会话"))
+                .padding([0, layout::navigation_row_padding(narrow)])
+                .height(layout::NAV_ITEM_HEIGHT)
+                .align_y(Center),
         );
     }
-    let content = column![
-        heading_row,
-        container(create).width(Fill),
-        search,
-        scrollable(items).height(Fill),
-    ]
-    .spacing(9)
-    .padding([13, 12])
-    .height(Fill);
+    let controls = column![heading_row, create, search].spacing(layout::NAV_ITEM_GAP);
+    let content = column![controls, scrollable(items).height(Fill)]
+        .spacing(layout::NAV_SECTION_GAP)
+        .height(Fill);
     let status = row![
         ui_text("●").size(9).style(SUCCESS.text_style()),
         caption("会话仅保留至应用退出")
             .size(style::type_size(style::Type::Small))
-            .width(Fill),
+            .width(Fill)
     ]
     .align_y(Center)
-    .spacing(6)
-    .padding([5, 11]);
-    column![content, rule::horizontal(1).style(divider), status]
-        .height(Fill)
-        .width(width)
-        .into()
+    .spacing(layout::NAV_ROW_SPACING)
+    .padding([0, layout::navigation_row_padding(narrow)]);
+    layout::navigation_pane(
+        column![content, rule::horizontal(1).style(divider), status]
+            .spacing(layout::NAV_FOOTER_GAP)
+            .height(Fill),
+        width,
+    )
 }
 
 #[cfg(test)]
@@ -200,7 +208,7 @@ fn history_sidebar_shrinks_with_the_chat_card() {
         ))
         .unwrap();
     let mut assistant = Assistant::default();
-    for (width, expected_sidebar) in [(1200.0, 280.0), (508.0, 250.0), (320.0, 192.0)] {
+    for (width, expected_sidebar) in [(1200.0, 256.0), (508.0, 250.0), (320.0, 160.0)] {
         drop(assistant.update(Message::Resize(width)));
         let mut view = assistant.view(true, |message| message, None, None);
         let mut tree = Tree::new(view.as_widget());
@@ -427,7 +435,8 @@ fn connection_settings(ai: &Assistant) -> Element<'_, Message> {
         .padding([5, 8])
         .on_input(Message::EditBaseUrl);
     let configured = !ai.mode_locked() && !ai.key_busy;
-    let keys_available = configured && !ai.connection_changed() && super::openai::endpoint(&ai.base_url).is_ok();
+    let keys_available =
+        configured && !ai.connection_changed() && super::openai::endpoint(&ai.base_url).is_ok();
     let mut controls = column![
         heading("模型接口 · OpenAI 兼容"),
         caption("可使用任意 OpenAI Chat Completions 兼容服务。保留服务商要求的路径前缀（如 /v1）；远程接口使用 HTTPS。"),
@@ -537,7 +546,8 @@ fn transcript<'a>(
         ));
         if index + 1 == chat.turns.len()
             && turn.role == "assistant"
-            && agent_enabled && chat.mode == Mode::Agent
+            && agent_enabled
+            && chat.mode == Mode::Agent
             && pending.is_none()
         {
             if let Some(command) = proposed_shell(&turn.content) {
