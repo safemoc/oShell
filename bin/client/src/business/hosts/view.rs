@@ -1364,7 +1364,7 @@ fn credential_form(draft: &CredentialDraft) -> View<'_> {
         );
     }
     let footer = footer.push(actions);
-    dialog("新增凭证", body.into(), footer.into(), 450, 342)
+    dialog("新增凭证", body.into(), footer.into(), 540, 460)
 }
 
 fn private_key_input(label: &str, selected_key: bool, enabled: bool) -> View<'_> {

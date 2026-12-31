@@ -48,7 +48,7 @@ pub(crate) enum Message {
     Filter(Filter),
     Search(String),
     Select(usize),
-    BackToList,
+    MarkdownLink,
     ToggleMenu,
     ToggleSort,
     New,
@@ -172,7 +172,7 @@ impl Saved {
 pub(crate) struct Notes {
     store: Option<Store>,
     scope: Option<String>,
-    reading: bool,
+    markdown_cache: std::cell::OnceCell<Vec<iced::widget::markdown::Item>>,
     host_options: Vec<HostChoice>,
     storage_message: Option<&'static str>,
     notes: Vec<Note>,
@@ -192,7 +192,7 @@ impl Default for Notes {
         Self {
             store: None,
             scope: None,
-            reading: false,
+            markdown_cache: std::cell::OnceCell::new(),
             host_options: vec![],
             storage_message: None,
             notes: vec![],
@@ -291,6 +291,7 @@ impl Notes {
     }
 
     pub(crate) fn quick_open(&mut self, id: usize) {
+        self.markdown_cache.take();
         self.filter = Filter::All;
         self.query.clear();
         self.selected = Some(id);
@@ -408,7 +409,6 @@ impl Notes {
     pub(crate) fn set_scope(&mut self, host: Option<&str>) {
         if self.scope.as_deref() != host {
             self.scope = host.map(str::to_owned);
-            self.reading = false;
             self.filter = Filter::All;
             self.query.clear();
             self.draft = None;
@@ -449,6 +449,7 @@ impl Notes {
     }
 
     fn reconcile(&mut self) {
+        self.markdown_cache.take();
         let visible = self.visible();
         if !visible.iter().any(|note| Some(note.id) == self.selected) {
             self.selected = visible.first().map(|note| note.id);
@@ -503,6 +504,9 @@ impl Notes {
     }
 
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
+        if matches!(&message, Message::Select(_) | Message::Save) {
+            self.markdown_cache.take();
+        }
         match message {
             Message::Resize(width) => self.width = width,
             Message::Filter(filter) => {
@@ -518,12 +522,8 @@ impl Notes {
                 self.confirm_delete = false;
                 self.reconcile();
             }
-            Message::BackToList => {
-                self.reading = false;
-                self.confirm_delete = false;
-            }
+            Message::MarkdownLink => {}
             Message::Select(id) => {
-                self.reading = true;
                 self.selected = Some(id);
                 self.show_menu = false;
                 self.confirm_delete = false;
@@ -580,7 +580,6 @@ impl Notes {
             }
             Message::Save => {
                 self.save();
-                self.reading = self.draft.is_none() && self.current().is_some();
             }
             Message::Cancel => {
                 self.draft = None;
@@ -601,7 +600,6 @@ impl Notes {
             Message::Delete => self.confirm_delete = self.selected.is_some(),
             Message::ConfirmDelete => {
                 if self.confirm_delete {
-                    self.reading = false;
                     self.notes.retain(|note| Some(note.id) != self.selected);
                     self.persist();
                     self.confirm_delete = false;
@@ -612,8 +610,16 @@ impl Notes {
         Task::none()
     }
 
-    pub(crate) fn terminal_view(&self, width: f32) -> Element<'_, Message> {
-        view::terminal(self, width)
+    fn markdown_items(&self) -> &[iced::widget::markdown::Item] {
+        self.markdown_cache.get_or_init(|| {
+            self.current().map_or_else(Vec::new, |note| {
+                iced::widget::markdown::parse(&note.body).collect()
+            })
+        })
+    }
+
+    pub(crate) fn terminal_view(&self, theme: &iced::Theme) -> Element<'_, Message> {
+        view::terminal(self, theme.clone())
     }
 
     pub(crate) fn view(&self) -> Element<'_, Message> {
@@ -702,8 +708,6 @@ mod tests {
         let note = notes.current().unwrap();
         assert_eq!(note.host_id.as_deref(), Some(LOCAL_HOST));
         assert_eq!(notes.visible().len(), 1);
-        send(&mut notes, Message::BackToList);
-        assert!(!notes.reading);
         notes.set_scope(Some("fixture-host"));
         assert_eq!(notes.visible()[0].title, "远程");
         notes.set_scope(None);
@@ -742,6 +746,31 @@ mod tests {
         assert_eq!(notes.visible().len(), 1);
         send(&mut notes, Message::Pin);
         assert!(notes.current().is_none());
+    }
+
+    #[test]
+    fn terminal_markdown_cache_changes_with_selected_and_filtered_notes() {
+        use iced::widget::markdown::Item;
+        let mut notes = Notes::default();
+        notes.set_scope(Some(LOCAL_HOST));
+        for (title, body) in [
+            ("first", "# Heading\\n\\n- one"),
+            ("second", "regular text"),
+        ] {
+            send(&mut notes, Message::New);
+            send(&mut notes, Message::Title(title.into()));
+            notes.draft.as_mut().unwrap().body = text_editor::Content::with_text(body);
+            send(&mut notes, Message::Save);
+        }
+        assert!(matches!(notes.markdown_items()[0], Item::Paragraph(_)));
+        send(&mut notes, Message::Select(0));
+        assert!(matches!(notes.markdown_items()[0], Item::Heading(..)));
+        send(&mut notes, Message::Search("second".into()));
+        assert!(matches!(notes.markdown_items()[0], Item::Paragraph(_)));
+        send(&mut notes, Message::Search("missing".into()));
+        assert!(notes.markdown_items().is_empty());
+        notes.set_scope(Some("other-host"));
+        assert!(notes.markdown_items().is_empty());
     }
 
     #[test]

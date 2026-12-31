@@ -693,6 +693,9 @@ impl Desktop {
             Message::WindowMaximized(maximized) => self.maximized = maximized,
             Message::Terminal(message) => {
                 let opening_drawer = matches!(&message, terminal::Message::ToggleDrawer(_));
+                if opening_drawer {
+                    self.drawer_files.dismiss_context();
+                }
                 let (navigation, task) = self.terminals.update(
                     message,
                     self.page.terminal(),
@@ -736,6 +739,10 @@ impl Desktop {
             Message::Escape if self.terminals.has_prompt() => {
                 return self.update(Message::Terminal(terminal::Message::CancelSshPrompt));
             }
+            Message::Escape
+                if self.page.terminal().is_some()
+                    && self.terminals.open_drawer() == Some(terminal::Drawer::Files)
+                    && self.drawer_files.dismiss_context() => {}
             Message::Escape
                 if self.page.terminal().is_some()
                     && self.terminals.open_drawer() == Some(terminal::Drawer::Files)
@@ -1259,10 +1266,7 @@ impl Desktop {
         }
         Some(match drawer? {
             terminal::Drawer::Monitor => return None,
-            terminal::Drawer::Notes => self
-                .notes
-                .terminal_view(self.terminals.drawer_width())
-                .map(Message::Notes),
+            terminal::Drawer::Notes => self.notes.terminal_view(&self.theme).map(Message::Notes),
             terminal::Drawer::Commands => {
                 let id = self.page.terminal()?;
                 self.commands

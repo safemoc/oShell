@@ -40,7 +40,7 @@ use crate::{
         ssh::{ConnectionResult, HostHardware, HostSystem, SshSession},
         terminal::{
             ShellHook, color_palette,
-            metrics::{Sample, Target},
+            metrics::{Sample, ServiceSnapshot, Target},
             open_local,
         },
     },
@@ -392,6 +392,12 @@ pub(crate) enum Message {
     RefreshMonitor,
     ToggleMonitorCollection,
     SelectMonitorTab(monitor::Tab),
+    FilterMonitorServices(String),
+    MonitorServices {
+        id: u64,
+        request: u64,
+        result: Result<ServiceSnapshot, String>,
+    },
     SelectMonitorCpuRange(monitor::CpuRange),
     ProcessMenu(process_menu::EventMessage),
     SortMonitorProcesses(monitor::ProcessSort),
@@ -1413,7 +1419,26 @@ impl Terminals {
                 Navigation::Stay
             }
             Message::SelectMonitorTab(tab) => {
+                self.dismiss_process_menu();
                 self.monitor.select(tab);
+                return (Navigation::Stay, self.refresh_monitor(active));
+            }
+            Message::FilterMonitorServices(filter) => {
+                self.monitor.service_filter = filter;
+                Navigation::Stay
+            }
+            Message::MonitorServices {
+                id,
+                request,
+                result,
+            } => {
+                let visible = self.monitor_open() && active.is_some() && self.ssh_prompt.is_none();
+                if visible {
+                    self.monitor.sync(self.monitor_target(active));
+                    self.monitor.receive_services(id, request, result);
+                } else {
+                    self.monitor.discard_pending();
+                }
                 Navigation::Stay
             }
             Message::SelectMonitorCpuRange(range) => {

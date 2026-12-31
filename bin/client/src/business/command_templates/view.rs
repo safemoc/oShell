@@ -33,7 +33,7 @@ pub(super) fn render(state: &Commands) -> Element<'_, Message> {
 
 pub(super) fn picker(state: &Commands, width: f32) -> Element<'_, Message> {
     let compact = width < 300.0;
-    let mut list = column![].spacing(3).width(Fill);
+    let mut list = column![].spacing(8).width(Fill);
     let visible = state.visible();
     for snippet in &visible {
         list = list.push(snippet_card(state, snippet, false));
@@ -41,32 +41,7 @@ pub(super) fn picker(state: &Commands, width: f32) -> Element<'_, Message> {
     if visible.is_empty() {
         list = list.push(caption("没有匹配的命令"));
     }
-    let heading: Element<'_, Message> = if compact {
-        column![
-            heading("命令库"),
-            row![
-                plain("收藏", Message::Filter(Filter::Favorites)),
-                plain("最近使用", Message::Filter(Filter::Recent)),
-                plain("全部命令", Message::Filter(Filter::Library)),
-            ]
-            .spacing(3)
-            .wrap(),
-        ]
-        .spacing(5)
-        .into()
-    } else {
-        row![
-            heading("命令库").width(Fill),
-            plain("收藏", Message::Filter(Filter::Favorites)),
-            plain("最近使用", Message::Filter(Filter::Recent)),
-            plain("全部命令", Message::Filter(Filter::Library))
-        ]
-        .align_y(Center)
-        .spacing(3)
-        .into()
-    };
     let mut body = column![
-        heading,
         field("搜索命令", &state.query, Message::Search),
         scrollable(list).height(Fill),
     ]

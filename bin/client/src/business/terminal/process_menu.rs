@@ -1,13 +1,15 @@
+#[path = "resource_menu.rs"]
+mod resource_menu;
 use super::{Message, Terminals, monitor};
 use crate::{
     style::{self, BORDER, Icon, MUTED, RED, TEXT, heading, icon, quiet, raw_text, ui_text},
-    system::terminal::metrics::{Process, ProcessAction, Target},
+    system::terminal::metrics::{MonitorResource, Process, ProcessAction, ResourceAction, Target},
 };
 use iced::{
     Color, Element, Event, Fill, Point, Rectangle, Renderer, Shadow, Task, Theme, Vector, mouse,
     widget::{
-        Space, button, canvas, column, container, mouse_area, opaque, pin, responsive, row,
-        rule, scrollable, stack,
+        Space, button, canvas, column, container, mouse_area, opaque, pin, responsive, row, rule,
+        scrollable, stack,
     },
 };
 
@@ -16,6 +18,9 @@ pub(crate) enum EventMessage {
     Position(Point),
     Open(u64, Process, Option<f32>),
     More,
+    OpenResource(u64, MonitorResource),
+    ResourceChoose(ResourceAction),
+    ResourceDone(u64, Result<String, String>),
     Copy,
     Choose(ProcessAction),
     Confirm,
@@ -43,6 +48,7 @@ pub(super) struct Menu {
     position: Point,
     selection: Option<Selection>,
     request: u64,
+    resource: Option<resource_menu::Selection>,
 }
 
 fn msg(event: EventMessage) -> Message {
@@ -51,7 +57,9 @@ fn msg(event: EventMessage) -> Message {
 
 impl Terminals {
     pub(crate) fn dismiss_process_menu(&mut self) -> bool {
-        self.process_menu.selection.take().is_some()
+        let process = self.process_menu.selection.take().is_some();
+        let resource = self.process_menu.resource.take().is_some();
+        process || resource
     }
 
     pub(super) fn process_event(
@@ -64,6 +72,13 @@ impl Terminals {
         if !self.monitor_open() || self.ssh_prompt.is_some() {
             self.dismiss_process_menu();
             return Task::none();
+        }
+        if matches!(
+            event,
+            OpenResource(..) | ResourceChoose(_) | ResourceDone(..)
+        ) || (self.process_menu.resource.is_some() && matches!(event, Copy | Confirm | Close))
+        {
+            return self.resource_event(event, active, current);
         }
         let menu = &mut self.process_menu;
         match event {
@@ -84,6 +99,7 @@ impl Terminals {
                         )
                     },
                 );
+                menu.resource = None;
                 menu.selection = Some(Selection {
                     session: id,
                     host,
@@ -188,6 +204,16 @@ impl Terminals {
             content,
             Element::from(canvas(PositionCapture).width(Fill).height(Fill)).map(map)
         ];
+        if let Some(sel) = self
+            .process_menu
+            .resource
+            .as_ref()
+            .filter(|s| Some(s.session) == self.monitor_target(Some(id)))
+        {
+            return base
+                .push(resource_menu::overlay(self.process_menu.position, sel).map(map))
+                .into();
+        }
         let Some(sel) = self
             .process_menu
             .selection
@@ -282,7 +308,9 @@ fn context(at: Point, more: bool, process: &Process) -> Element<'static, Message
                             .style(MUTED.text_style())
                             .wrapping(iced::widget::text::Wrapping::None)
                             .width(Fill),
-                    ].spacing(9).align_y(iced::Center)
+                    ]
+                    .spacing(9)
+                    .align_y(iced::Center)
                 )
                 .clip(true)
                 .padding([6, 8]),
@@ -292,9 +320,13 @@ fn context(at: Point, more: bool, process: &Process) -> Element<'static, Message
             ]
             .spacing(1);
             if pid > 1 {
-                items = items
-                    .push(divider())
-                    .push(item(Icon::Close, "结束进程", Choose(Terminate), true, false));
+                items = items.push(divider()).push(item(
+                    Icon::Close,
+                    "结束进程",
+                    Choose(Terminate),
+                    true,
+                    false,
+                ));
                 if more {
                     items = items
                         .push(item(Icon::Pause, "暂停", Choose(Stop), false, false))
@@ -306,8 +338,8 @@ fn context(at: Point, more: bool, process: &Process) -> Element<'static, Message
             }
             let margin = 6.0;
             let width = 216_f32.min((bounds.width - margin * 2.0).max(0.0));
-            let height = (if more { 288_f32 } else { 216_f32 })
-                .min((bounds.height - margin * 2.0).max(0.0));
+            let height =
+                (if more { 288_f32 } else { 216_f32 }).min((bounds.height - margin * 2.0).max(0.0));
             let menu = container(scrollable(items).height(iced::Shrink))
                 .width(width)
                 .max_height(height)
@@ -320,8 +352,12 @@ fn context(at: Point, more: bool, process: &Process) -> Element<'static, Message
                     })
                 });
             pin(opaque(menu))
-                .x(at.x.clamp(margin, (bounds.width - width - margin).max(margin)))
-                .y(at.y.clamp(margin, (bounds.height - height - margin).max(margin)))
+                .x(at
+                    .x
+                    .clamp(margin, (bounds.width - width - margin).max(margin)))
+                .y(at
+                    .y
+                    .clamp(margin, (bounds.height - height - margin).max(margin)))
                 .into()
         })
     ]

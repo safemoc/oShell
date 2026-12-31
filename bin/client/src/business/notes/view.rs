@@ -40,21 +40,115 @@ pub(super) fn render(notes: &Notes) -> Element<'_, Message> {
         .into()
 }
 
-pub(super) fn terminal(notes: &Notes, width: f32) -> Element<'_, Message> {
-    let mut pane = column![].spacing(4).width(Fill).height(Fill);
-    if let Some(message) = notes.storage_message {
-        pane = pane.push(caption(message));
-    }
-    if notes.draft.is_some() {
-        pane = pane.push(detail(notes));
-    } else if notes.reading && notes.current().is_some() {
-        pane = pane
-            .push(control("返回列表", Message::BackToList))
-            .push(detail(notes));
-    } else {
-        pane = pane.push(list(notes, &notes.visible(), width));
-    }
-    style::panel::pane(container(pane).padding(6))
+pub(super) fn terminal(notes: &Notes, theme: Theme) -> Element<'_, Message> {
+    use iced::widget::{markdown, responsive};
+    style::panel::pane(
+        container(responsive(move |size| {
+            let search = ui_input("搜索笔记", &notes.query)
+                .id(SEARCH_ID)
+                .on_input(Message::Search)
+                .padding([5, 3])
+                .size(style::type_size(style::Type::Body))
+                .width(Fill)
+                .style(style::inline_input);
+            let mut search_row = row![icon(Icon::Search, MUTED, 13), search]
+                .spacing(4)
+                .align_y(iced::Center);
+            if !notes.query.is_empty() {
+                search_row = search_row.push(round_icon(
+                    Icon::Close,
+                    "清空搜索",
+                    Message::Search(String::new()),
+                ));
+            }
+            let search = container(search_row)
+                .padding(Padding::ZERO.left(8).right(3))
+                .width(Fill)
+                .style(|theme| {
+                    style::surface(theme, tone(theme, color!(0x2c2c2f), color!(0xeceef2)), 7)
+                });
+
+            let visible = notes.visible();
+            let mut entries = column![].spacing(2).width(Fill);
+            for note in &visible {
+                let selected = Some(note.id) == notes.selected;
+                entries = entries.push(
+                    button(
+                        row![
+                            icon(
+                                Icon::Notebook,
+                                if selected { style::ACCENT } else { MUTED },
+                                15
+                            ),
+                            raw_text(note.title.clone())
+                                .width(Fill)
+                                .wrapping(Wrapping::WordOrGlyph),
+                            if note.pinned {
+                                pin_icon(true, 13)
+                            } else {
+                                Space::new().into()
+                            },
+                        ]
+                        .spacing(7)
+                        .align_y(iced::Center),
+                    )
+                    .padding([7, 8])
+                    .width(Fill)
+                    .style(move |theme, status| row_style(theme, status, selected, true))
+                    .on_press(Message::Select(note.id)),
+                );
+            }
+            if visible.is_empty() {
+                entries = entries.push(
+                    container(caption(if notes.query.trim().is_empty() {
+                        "还没有笔记"
+                    } else {
+                        "没有匹配的笔记"
+                    }))
+                    .padding(8),
+                );
+            }
+            // Keep the list at 256 logical pixels unless the window is very short.
+            let list_height = 256.0_f32.min((size.height - 104.0).max(48.0));
+            let list = container(scrollable(entries).width(Fill).height(Fill))
+                .padding(6)
+                .width(Fill)
+                .height(list_height)
+                .style(|t| style::card(t, style::TERMINAL_MONITOR_PANEL, 9));
+
+            let preview: Element<'_, Message> =
+                if notes.current().is_some_and(|n| !n.body.trim().is_empty()) {
+                    let mut md_style = markdown::Style::from(&theme);
+                    md_style.font = crate::config::typography().font();
+                    let settings = markdown::Settings::with_text_size(
+                        style::type_size(style::Type::Body),
+                        md_style,
+                    );
+                    markdown::view(notes.markdown_items(), settings).map(|_| Message::MarkdownLink)
+                } else {
+                    caption(if notes.current().is_some() {
+                        "暂无正文"
+                    } else {
+                        "请选择笔记"
+                    })
+                    .into()
+                };
+            column![
+                search,
+                list,
+                scrollable(container(preview).padding(8).width(Fill))
+                    .width(Fill)
+                    .height(Fill),
+            ]
+            .spacing(8)
+            .width(Fill)
+            .height(Fill)
+            .into()
+        }))
+        .padding(6)
+        .width(Fill)
+        .height(Fill),
+    )
 }
 
 fn tone(theme: &Theme, dark: Color, light: Color) -> Color {

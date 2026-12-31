@@ -762,19 +762,21 @@ impl Library {
             command.map(|command| (command, Event::CopyHostSshCommand(id))),
         );
         let hw = &host.options.hardware;
-        let kernel = detail_box(
-            [(
-                "内核",
+        let kernel = container(
+            raw_heading(
                 hw.kernel
-                    .clone()
-                    .unwrap_or_else(|| crate::i18n::localize("未采集")),
-                None,
-            )],
-            None,
-        );
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or("-"),
+            )
+            .width(Fill)
+            .align_x(iced::Center)
+            .wrapping(text::Wrapping::WordOrGlyph),
+        )
+        .padding([4, 9]);
         let hardware = responsive(move |size| {
             // At narrow drawer widths the unit or label can wrap; keep all
-            // three tiles the same height without clipping either line.
+            // three columns the same height without clipping either line.
             let height = if size.width < 185.0 {
                 74
             } else if size.width < 254.0 {
@@ -786,30 +788,35 @@ impl Library {
                 hardware_tile(
                     "核心数",
                     hw.logical_cores
-                        .map_or_else(|| "—".into(), |n| n.to_string()),
+                        .map_or_else(|| "-".into(), |n| n.to_string()),
                 ),
+                hardware_divider(),
                 hardware_tile(
                     "内存大小",
-                    hw.memory_bytes.map_or_else(|| "—".into(), hardware_size),
+                    hw.memory_bytes.map_or_else(|| "-".into(), hardware_size),
                 ),
+                hardware_divider(),
                 hardware_tile(
                     "硬盘大小",
-                    hw.disk_bytes.map_or_else(|| "—".into(), hardware_size),
+                    hw.disk_bytes.map_or_else(|| "-".into(), hardware_size),
                 ),
             ]
-            .spacing(5)
             .width(Fill)
             .height(height)
             .into()
         })
         .height(Shrink);
+        let hardware = container(column![kernel, divider(), hardware])
+            .width(Fill)
+            .height(Shrink)
+            .style(|theme| card(theme, PANEL, 10));
         let info = detail_box(
             [
                 ("分组", self.inventory.path(&host.group), None),
                 (
                     "标签",
                     if host.tags.is_empty() {
-                        "—".to_owned()
+                        "-".to_owned()
                     } else {
                         host.tags.join(" · ")
                     },
@@ -818,7 +825,7 @@ impl Library {
                 (
                     "备注",
                     if host.notes.trim().is_empty() {
-                        crate::i18n::localize("暂无备注")
+                        "-".to_owned()
                     } else {
                         host.notes.clone()
                     },
@@ -829,7 +836,6 @@ impl Library {
         );
         let recent = self.recent_sessions(host);
         let content = column![
-            kernel,
             hardware,
             field("连接", connection),
             field("信息", info),
@@ -1098,8 +1104,16 @@ fn hardware_tile<'a>(label: &'static str, value: String) -> View<'a> {
     .height(Fill)
     .center_y(Fill)
     .padding([7, 4])
-    .style(|theme| card(theme, PANEL, 10))
     .into()
+}
+
+fn hardware_divider<'a>() -> iced::widget::rule::Rule<'a, iced::Theme> {
+    iced::widget::rule::vertical(1).style(|theme| iced::widget::rule::Style {
+        color: BORDER.resolve(theme),
+        radius: 0.0.into(),
+        fill_mode: iced::widget::rule::FillMode::Padded(6),
+        snap: true,
+    })
 }
 
 fn hardware_size(bytes: u64) -> String {

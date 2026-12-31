@@ -1,5 +1,6 @@
 //! 文件管理：左侧本机目录与右侧远程工作区。
 use crate::style::control::button;
+mod context;
 mod remote;
 use crate::{
     style::{
@@ -37,6 +38,10 @@ impl fmt::Display for HostChoice {
 #[derive(Debug, Clone)]
 pub(crate) enum Message {
     Resize(f32),
+    ContextPosition(iced::Point),
+    ContextOpen(context::Target),
+    ContextPick(context::Action),
+    ContextClose,
     Search(String),
     ChangePath(String),
     Submit,
@@ -101,6 +106,8 @@ enum LocalAction {
 }
 
 pub(crate) struct Files {
+    context_menu: Option<context::Target>,
+    context_position: iced::Point,
     home: PathBuf,
     path: PathBuf,
     path_input: String,
@@ -127,6 +134,8 @@ impl Default for Files {
     fn default() -> Self {
         let home = transfer::home();
         Self {
+            context_menu: None,
+            context_position: iced::Point::ORIGIN,
             path: home.clone(),
             path_input: home.to_string_lossy().into(),
             home,
@@ -156,6 +165,7 @@ impl Files {
     // A transfer or initial SFTP home lookup can delay a change; only keep the latest.
     pub(crate) fn follow_directory(&mut self, cwd: Option<&str>, reopen: bool) -> Task<Message> {
         if reopen || self.terminal_dir.as_deref() != cwd {
+            self.dismiss_context();
             self.terminal_dir = cwd.map(str::to_owned);
             self.pending_dir = self.terminal_dir.clone();
         }
@@ -186,6 +196,7 @@ impl Files {
         }
     }
     fn load(&mut self, path: PathBuf, direction: Move) -> Task<Message> {
+        self.dismiss_context();
         self.local_action = None;
         self.request = self.request.wrapping_add(1);
         self.loading = true;
@@ -204,7 +215,18 @@ impl Files {
         )
     }
     pub(crate) fn update(&mut self, msg: Message) -> Task<Message> {
+        if !matches!(
+            &msg,
+            Message::ContextPosition(_) | Message::ContextOpen(_) | Message::ContextPick(_)
+        ) {
+            self.dismiss_context();
+        }
         match msg {
+            Message::ContextPosition(position) => self.context_position = position,
+            Message::ContextOpen(target) => self.open_context(target),
+            Message::ContextPick(action) => return self.pick_context(action),
+            Message::ContextClose => {}
+
             Message::IndependentPrompt(nonce, prompt) => {
                 return self.independent_prompt(nonce, prompt);
             }
@@ -415,7 +437,8 @@ impl Files {
     }
 
     pub(crate) fn terminal_view(&self, host: HostChoice, width: f32) -> Element<'_, Message> {
-        let base = self.remote_pane(vec![host], width >= 560.0, width < 560.0, true);
+        let base =
+            self.context_layer(self.remote_pane(vec![host], width >= 560.0, width < 560.0, true));
         if let Some(prompt) = self.independent_overlay() {
             iced::widget::stack![base, prompt].into()
         } else {
@@ -424,7 +447,7 @@ impl Files {
     }
 
     pub(crate) fn terminal_local_view(&self, width: f32) -> Element<'_, Message> {
-        self.local_pane(width >= 560.0, width < 560.0, true)
+        self.context_layer(self.local_pane(width >= 560.0, width < 560.0, true))
     }
 
     fn local_pane(&self, wide: bool, narrow: bool, terminal: bool) -> Element<'_, Message> {
@@ -479,7 +502,7 @@ impl Files {
             .collect();
         let mut list = column![].spacing(style::panel::NAV_ITEM_GAP);
         for entry in matches.iter().take(ROWS) {
-            list = list.push(self.file_row(entry, wide));
+            list = list.push(self.file_row(entry, wide, terminal));
         }
         if matches.is_empty() {
             let message = if self.loading {
@@ -522,7 +545,7 @@ impl Files {
         )
     }
 
-    fn file_row<'a>(&self, entry: &'a Entry, wide: bool) -> Element<'a, Message> {
+    fn file_row<'a>(&self, entry: &'a Entry, wide: bool, terminal: bool) -> Element<'a, Message> {
         let chosen = self.selected.as_ref() == Some(&entry.path);
         let kind = match entry.kind {
             Kind::Folder => "文件夹",
@@ -573,6 +596,11 @@ impl Files {
                 }
             });
         let mut area = mouse_area(line).on_press(Message::Select(entry.path.clone()));
+        if terminal {
+            area = area.on_right_press(Message::ContextOpen(context::Target::Local(
+                entry.path.clone(),
+            )));
+        }
         if entry.kind == Kind::Folder {
             area = area.on_double_click(Message::Go(entry.path.clone()));
         }

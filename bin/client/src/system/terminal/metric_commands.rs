@@ -1,4 +1,7 @@
-use super::{Cpu, Process, Sample, Target, run};
+use super::{
+    Cpu, MonitorResource, Process, ResourceAction, Sample, Service, ServiceManager,
+    ServiceSnapshot, ServiceState, Target, run,
+};
 use std::{collections::HashMap, process::Command, thread};
 
 #[derive(Clone, Copy)]
@@ -38,20 +41,30 @@ impl Target {
                 if !endpoint.user.is_empty() {
                     c.args(["-l", &endpoint.user]);
                 }
-                // Only fixed probes below become command arguments. No input from the terminal is
-                // used. The only glob is the fixed process-stat path on Linux.
+                // Fixed probes or validated resource operations use this existing SSH channel.
                 let invocation = if program == "sh" {
-                    // The script is fixed. Only validated numeric IDs and a fixed action follow it.
+                    // Shell-quote every positional argument, including exact resource names.
                     format!(
                         "env LC_ALL=C sh -c '{}' {}",
                         args[1].replace('\'', "'\\''"),
-                        args[2..].join(" ")
+                        args[2..]
+                            .iter()
+                            .map(|arg| format!("'{}'", arg.replace('\'', "'\\''")))
+                            .collect::<Vec<_>>()
+                            .join(" ")
                     )
                 } else if program == "powershell.exe" {
-                    format!(
-                        "powershell.exe -NoProfile -NonInteractive -Command \"{}\"",
-                        args[3]
-                    )
+                    if args[2] == "-EncodedCommand" {
+                        format!(
+                            "powershell.exe -NoProfile -NonInteractive -EncodedCommand {}",
+                            args[3]
+                        )
+                    } else {
+                        format!(
+                            "powershell.exe -NoProfile -NonInteractive -Command \"{}\"",
+                            args[3]
+                        )
+                    }
                 } else {
                     format!("env LC_ALL=C {program} {}", args.join(" "))
                 };
@@ -274,6 +287,321 @@ pub(super) fn sample(target: &Target) -> Result<Sample, String> {
     } else {
         Ok(result)
     }
+}
+
+// Read-only, bounded service collection, only called by the Services tab.
+pub(super) fn services(target: &Target) -> Result<ServiceSnapshot, String> {
+    let (manager, mut services) = match target.platform() {
+        Some(Os::Linux) => {
+            let script = r#"
+command -v systemctl >/dev/null 2>&1 || exit 1
+echo __OSHELL_UNITS__
+systemctl show --type=service --all --no-pager --property=Id,ActiveState,SubState,UnitFileState,ActiveEnterTimestampMonotonic '*.service' 2>/dev/null || exit 1
+echo __OSHELL_FILES__
+systemctl list-unit-files --type=service --no-legend --no-pager 2>/dev/null || :
+echo __OSHELL_UPTIME__
+cat /proc/uptime
+"#;
+            let raw = target
+                .call("sh", &["-c", script], false)
+                .ok_or("无法读取 systemd 服务，系统可能不支持或当前用户无权限")?;
+            (
+                ServiceManager::Systemd,
+                parse_systemd_services(&raw).ok_or("无法解析 systemd 服务列表")?,
+            )
+        }
+        Some(Os::Windows) => {
+            let raw = target
+                .powershell(
+                    "Get-CimInstance Win32_Service | Format-List Name,DisplayName,State,StartMode",
+                )
+                .ok_or("无法读取 Windows 服务，请检查当前用户权限")?;
+            (ServiceManager::Windows, parse_windows_services(&raw))
+        }
+        Some(Os::Mac) => {
+            let raw = target
+                .call("launchctl", &["list"], false)
+                .ok_or("无法读取 launchd 服务，请检查当前用户权限")?;
+            (ServiceManager::Launchd, parse_macos_services(&raw))
+        }
+        None => return Err("当前系统或 SSH 共享通道不支持服务采集".into()),
+    };
+    services.sort_by(|a, b| a.state.cmp(&b.state).then(a.name.cmp(&b.name)));
+    Ok(ServiceSnapshot { manager, services })
+}
+
+// Control only the selected resource using fixed operations and exact identities.
+fn resource_name(value: &str) -> Option<String> {
+    (!value.is_empty() && value.chars().count() <= 256 && !value.chars().any(char::is_control))
+        .then(|| value.to_owned())
+}
+
+fn safe_unix_name(name: &str) -> bool {
+    !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.@:-\\".contains(&b))
+}
+
+fn powershell_resource_script(
+    resource: &MonitorResource,
+    action: ResourceAction,
+) -> Option<String> {
+    use ResourceAction::*;
+    let name = resource.name().replace('\'', "''");
+    let operation = match resource {
+        MonitorResource::Service(ServiceManager::Windows, _) => match action {
+            Details => "Format-List Name,DisplayName,Status,StartType",
+            Start => "Start-Service -ErrorAction Stop -PassThru",
+            Stop => "Stop-Service -ErrorAction Stop -PassThru",
+            Restart => "Restart-Service -ErrorAction Stop -PassThru",
+            _ => return None,
+        },
+        MonitorResource::Interface(_) => match action {
+            Details => "Format-List Name,InterfaceDescription,Status,MacAddress,LinkSpeed,ifIndex",
+            Enable => "Enable-NetAdapter -Confirm:$false -ErrorAction Stop -PassThru",
+            Disable => "Disable-NetAdapter -Confirm:$false -ErrorAction Stop -PassThru",
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let getter = if matches!(resource, MonitorResource::Interface(_)) {
+        "Get-NetAdapter -IncludeHidden"
+    } else {
+        "Get-Service"
+    };
+    Some(format!(
+        "$ErrorActionPreference='Stop'; $r=@({getter} | Where-Object {{ $_.Name -ceq '{name}' }}); if ($r.Count -ne 1) {{ throw 'Resource no longer available' }}; $r | {operation} | Out-String; Write-Output '__OSHELL_OK__'"
+    ))
+}
+
+pub(super) fn resource_action(
+    target: &Target,
+    resource: &MonitorResource,
+    action: ResourceAction,
+) -> Result<String, String> {
+    use ResourceAction::*;
+    let name = resource.name();
+    if resource_name(name).is_none() {
+        return Err("资源名称无效".into());
+    }
+    let os = target.platform().ok_or("当前设备不可用或不支持该操作")?;
+    let raw = match os {
+        Os::Windows => {
+            use base64::Engine as _;
+            let script =
+                powershell_resource_script(resource, action).ok_or("该系统不支持此操作")?;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(
+                script
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            );
+            target.call(
+                "powershell.exe",
+                &["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded],
+                false,
+            )
+        }
+        Os::Linux | Os::Mac => {
+            if !safe_unix_name(name) {
+                return Err("该资源名称不支持安全操作".into());
+            }
+            let script = match (resource, os, action) {
+                (MonitorResource::Service(ServiceManager::Systemd, _), Os::Linux, Details) => {
+                    "systemctl show --no-pager --property=Id,Description,LoadState,ActiveState,SubState,UnitFileState,MainPID -- \"$1\""
+                }
+                (MonitorResource::Service(ServiceManager::Systemd, _), Os::Linux, Start) => {
+                    "systemctl --no-ask-password --no-block start -- \"$1\""
+                }
+                (MonitorResource::Service(ServiceManager::Systemd, _), Os::Linux, Stop) => {
+                    "systemctl --no-ask-password --no-block stop -- \"$1\""
+                }
+                (MonitorResource::Service(ServiceManager::Systemd, _), Os::Linux, Restart) => {
+                    "systemctl --no-ask-password --no-block restart -- \"$1\""
+                }
+                (MonitorResource::Service(ServiceManager::Systemd, _), Os::Linux, Enable) => {
+                    "systemctl --no-ask-password enable -- \"$1\""
+                }
+                (MonitorResource::Service(ServiceManager::Systemd, _), Os::Linux, Disable) => {
+                    "systemctl --no-ask-password disable -- \"$1\""
+                }
+                (MonitorResource::Service(ServiceManager::Launchd, _), Os::Mac, Details) => {
+                    "launchctl list \"$1\""
+                }
+                (MonitorResource::Service(ServiceManager::Launchd, _), Os::Mac, Start) => {
+                    "launchctl start \"$1\""
+                }
+                (MonitorResource::Service(ServiceManager::Launchd, _), Os::Mac, Stop) => {
+                    "launchctl stop \"$1\""
+                }
+                (MonitorResource::Interface(_), Os::Linux, Details) => {
+                    "ip -details address show dev \"$1\""
+                }
+                (MonitorResource::Interface(_), Os::Linux, Enable) => "ip link set dev \"$1\" up",
+                (MonitorResource::Interface(_), Os::Linux, Disable) => {
+                    "ip link set dev \"$1\" down"
+                }
+                (MonitorResource::Interface(_), Os::Mac, Details) => "ifconfig \"$1\"",
+                (MonitorResource::Interface(_), Os::Mac, Enable) => "ifconfig \"$1\" up",
+                (MonitorResource::Interface(_), Os::Mac, Disable) => "ifconfig \"$1\" down",
+                _ => return Err("该系统不支持此操作".into()),
+            };
+            let script = format!("{script} && printf '\\n__OSHELL_OK__\\n'");
+            target.call("sh", &["-c", &script, "oshell", name], false)
+        }
+    };
+    let raw = raw.ok_or("操作未确认成功：请检查权限、资源状态及连接；未自动提权或重试。")?;
+    let info = raw
+        .trim()
+        .strip_suffix("__OSHELL_OK__")
+        .ok_or("未收到操作确认")?
+        .trim();
+    if action == Details {
+        Ok(info
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+            .collect())
+    } else {
+        Ok("操作请求已提交，请核对刷新后的实际状态。".into())
+    }
+}
+
+fn optional_clean(value: &str) -> Option<String> {
+    let text = clean(value.trim());
+    (!text.is_empty() && text != "-").then_some(text)
+}
+
+fn parse_systemd_services(raw: &str) -> Option<Vec<Service>> {
+    use ServiceState::*;
+    let (_, rest) = raw.split_once("__OSHELL_UNITS__\n")?;
+    let (units, rest) = rest.split_once("__OSHELL_FILES__\n")?;
+    let (files, uptime) = rest.split_once("__OSHELL_UPTIME__\n")?;
+    let uptime = uptime
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .map(|s| s as u64);
+    let mut rows = HashMap::new();
+    for block in units.split("\n\n") {
+        let fields: HashMap<_, _> = block.lines().filter_map(|l| l.split_once('=')).collect();
+        let Some(name) = fields.get("Id").and_then(|v| resource_name(v)) else {
+            continue;
+        };
+        let state = match fields.get("ActiveState").copied() {
+            Some("active") if fields.get("SubState").copied() == Some("running") => Running,
+            Some("active") => Active,
+            Some("inactive") => Stopped,
+            Some("failed") => Failed,
+            Some("activating" | "reloading") => Starting,
+            Some("deactivating") => Stopping,
+            _ => Unknown,
+        };
+        let started = fields
+            .get("ActiveEnterTimestampMonotonic")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v > 0);
+        let duration = if matches!(state, Running | Active) {
+            uptime
+                .zip(started)
+                .and_then(|(now, start)| now.checked_sub(start / 1_000_000))
+        } else {
+            None
+        };
+        rows.insert(
+            name.clone(),
+            Service {
+                name,
+                display_name: None,
+                state,
+                start_mode: fields.get("UnitFileState").and_then(|v| optional_clean(v)),
+                uptime: duration,
+            },
+        );
+    }
+    for line in files.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(name) = parts
+            .next()
+            .filter(|n| n.ends_with(".service"))
+            .and_then(resource_name)
+        else {
+            continue;
+        };
+        let mode = parts.next().and_then(optional_clean);
+        rows.entry(name.clone())
+            .and_modify(|s| {
+                if s.start_mode.is_none() {
+                    s.start_mode = mode.clone();
+                }
+            })
+            .or_insert(Service {
+                name,
+                display_name: None,
+                state: Unloaded,
+                start_mode: mode,
+                uptime: None,
+            });
+    }
+    Some(rows.into_values().collect())
+}
+
+fn parse_windows_services(raw: &str) -> Vec<Service> {
+    use ServiceState::*;
+    properties(raw)
+        .into_iter()
+        .filter_map(|p| {
+            let name = resource_name(p.get("Name")?)?;
+            let display_name = p
+                .get("DisplayName")
+                .and_then(|v| optional_clean(v))
+                .filter(|n| n != &name);
+            let state = match p.get("State").copied() {
+                Some("Running") => Running,
+                Some("Stopped") => Stopped,
+                Some("Start Pending" | "Continue Pending") => Starting,
+                Some("Stop Pending") => Stopping,
+                Some("Paused" | "Pause Pending") => Paused,
+                _ => Unknown,
+            };
+            // Win32_Service has no authoritative service start timestamp. Process
+            // start times would misrepresent services sharing a single process.
+            Some(Service {
+                name,
+                display_name,
+                state,
+                start_mode: p.get("StartMode").and_then(|v| optional_clean(v)),
+                uptime: None,
+            })
+        })
+        .collect()
+}
+
+fn parse_macos_services(raw: &str) -> Vec<Service> {
+    use ServiceState::*;
+    raw.lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let pid = parts.next()?;
+            let exit = parts.next()?.parse::<i64>().ok()?;
+            let name = resource_name(parts.next()?)?;
+            let state = if pid.parse::<u32>().is_ok_and(|p| p > 0) {
+                Running
+            } else if exit != 0 {
+                Failed
+            } else {
+                Stopped
+            };
+            Some(Service {
+                name,
+                display_name: None,
+                state,
+                start_mode: None,
+                uptime: None,
+            })
+        })
+        .collect()
 }
 
 fn gather<const N: usize>(jobs: [impl FnOnce() -> Option<String> + Send; N]) -> [String; N] {
@@ -664,7 +992,7 @@ fn windows(target: &Target) -> Sample {
         .iter()
         .filter_map(|p| {
             Some((
-                clean(p.get("Name")?),
+                resource_name(p.get("Name")?)?,
                 p.get("ReceivedBytes")?.parse().ok()?,
                 p.get("SentBytes")?.parse().ok()?,
             ))
@@ -703,6 +1031,54 @@ fn properties(text: &str) -> Vec<HashMap<&str, &str>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_parsing_distinguishes_loaded_running_and_unloaded_units() {
+        let raw = "__OSHELL_UNITS__\nId=alpha.service\nActiveState=active\nSubState=running\nUnitFileState=enabled\nActiveEnterTimestampMonotonic=10000000\n\nId=failed.service\nActiveState=failed\nSubState=failed\nUnitFileState=\nActiveEnterTimestampMonotonic=0\n\nId=oneshot.service\nActiveState=active\nSubState=exited\nUnitFileState=static\nActiveEnterTimestampMonotonic=20000000\n__OSHELL_FILES__\nalpha.service enabled enabled\nfailed.service disabled enabled\nbeta.service masked enabled\n__OSHELL_UPTIME__\n100.2 1000\n";
+        let services = parse_systemd_services(raw).unwrap();
+        assert_eq!(services.len(), 4);
+        let get = |n: &str| services.iter().find(|s| s.name == n).unwrap();
+        assert_eq!(get("alpha.service").state, ServiceState::Running);
+        assert_eq!(get("alpha.service").uptime, Some(90));
+        assert_eq!(get("failed.service").state, ServiceState::Failed);
+        assert_eq!(
+            get("failed.service").start_mode.as_deref(),
+            Some("disabled")
+        );
+        assert_eq!(get("failed.service").uptime, None);
+        assert_eq!(get("beta.service").state, ServiceState::Unloaded);
+        assert_eq!(get("oneshot.service").state, ServiceState::Active);
+        assert_eq!(get("oneshot.service").uptime, Some(80));
+        assert!(parse_systemd_services("not available").is_none());
+    }
+
+    #[test]
+    fn windows_and_macos_service_status_does_not_invent_runtime() {
+        let win = parse_windows_services(
+            "Name : Example\nDisplayName : Example service\nState : Running\nStartMode : Auto\n\nName : Stopped\nState : Stopped\nStartMode : Manual\n",
+        );
+        assert_eq!(win.len(), 2);
+        assert_eq!(win[0].state, ServiceState::Running);
+        assert_eq!(win[0].display_name.as_deref(), Some("Example service"));
+        assert_eq!(win[0].start_mode.as_deref(), Some("Auto"));
+        assert_eq!(win[0].uptime, None);
+        assert_eq!(win[1].state, ServiceState::Stopped);
+        let mac = parse_macos_services(
+            "PID\tStatus\tLabel\n345\t0\tcom.example.active\n-\t0\tcom.example.idle\n-\t12\tcom.example.failed\n",
+        );
+        assert_eq!(
+            mac.iter().map(|s| s.state).collect::<Vec<_>>(),
+            vec![
+                ServiceState::Running,
+                ServiceState::Stopped,
+                ServiceState::Failed
+            ]
+        );
+        assert!(
+            mac.iter()
+                .all(|s| s.start_mode.is_none() && s.uptime.is_none())
+        );
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -804,4 +1180,19 @@ mod tests {
         assert!(result.interfaces.iter().any(|i| i.0 == "lo"));
         assert!(!result.processes.is_empty());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn resource_actions_treat_names_as_data_not_commands() {
+    assert!(!safe_unix_name("-bad"));
+    assert!(!safe_unix_name("x;echo unsafe"));
+    assert!(!safe_unix_name("a*"));
+    assert!(safe_unix_name("foo@bar.service"));
+    assert!(safe_unix_name(r"foo\\x2dbar.service"));
+    let input = MonitorResource::Interface("Ethernet ' test".into());
+    let script = powershell_resource_script(&input, ResourceAction::Details).unwrap();
+    assert!(script.contains("Name -ceq 'Ethernet '' test'"));
+    assert!(script.contains("Count -ne 1"));
+    assert!(powershell_resource_script(&input, ResourceAction::Restart).is_none());
 }

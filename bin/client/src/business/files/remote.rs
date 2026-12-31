@@ -205,6 +205,7 @@ impl Files {
     }
 
     pub(crate) fn remote_error(&mut self, error: &'static str) {
+        self.dismiss_context();
         self.sftp.reset();
         self.sftp.error = Some(error.into());
     }
@@ -252,6 +253,7 @@ impl Files {
     }
 
     pub(crate) fn bind_terminal(&mut self, host: Option<i64>) {
+        self.dismiss_context();
         self.cancel_independent();
         self.sftp.reset();
         self.remote = host;
@@ -406,7 +408,7 @@ impl Files {
         if let Some(dir) = &self.sftp.directory {
             let mut entries = column![].width(Fill).spacing(style::panel::NAV_ITEM_GAP);
             for entry in dir.entries.iter().take(ROWS) {
-                entries = entries.push(self.remote_row(entry, wide));
+                entries = entries.push(self.remote_row(entry, wide, terminal));
             }
             if dir.entries.is_empty() {
                 entries = entries.push(container(caption("此目录为空")).padding(12));
@@ -448,7 +450,12 @@ impl Files {
         pane_card(pane, narrow)
     }
 
-    fn remote_row<'a>(&self, entry: &'a RemoteEntry, wide: bool) -> Element<'a, Message> {
+    fn remote_row<'a>(
+        &self,
+        entry: &'a RemoteEntry,
+        wide: bool,
+        terminal: bool,
+    ) -> Element<'a, Message> {
         let chosen = self.sftp.selected.as_ref() == Some(&entry.path);
         let folder = entry.kind == Kind::Folder;
         let name = row![
@@ -494,6 +501,11 @@ impl Files {
                 }
             });
         let mut item = mouse_area(line).on_press(Message::RemoteSelect(entry.path.clone()));
+        if terminal {
+            item = item.on_right_press(Message::ContextOpen(super::context::Target::Remote(
+                entry.path.clone(),
+            )));
+        }
         if folder && self.sftp.can_browse() {
             item = item.on_double_click(Message::RemoteGo(entry.path.clone()));
         }
@@ -740,6 +752,14 @@ impl Pane {
             self.test_notice = Some(result);
         }
     }
+    pub(super) fn context_entry(&self, path: &str) -> Option<&RemoteEntry> {
+        self.directory
+            .as_ref()?
+            .entries
+            .iter()
+            .find(|entry| entry.path == path)
+    }
+
     fn selected_entry(&self) -> Option<&RemoteEntry> {
         let path = self.selected.as_ref()?;
         self.directory
@@ -856,6 +876,48 @@ mod tests {
             limited: false,
             skipped: 0,
         })
+    }
+
+    #[test]
+    fn remote_context_menu_targets_selected_entry_without_performing_mutation() {
+        use super::super::context::{Action, Target as ContextTarget};
+        let mut files = Files::default();
+        files.bind_terminal(Some(7));
+        files.sftp.target = Some(Target::multiplexed(
+            PathBuf::from("/tmp/fixture-nonexistent"),
+            Endpoint {
+                address: "127.0.0.1".into(),
+                port: 22,
+                user: "fixture".into(),
+                auth: Default::default(),
+                key_path: String::new(),
+            },
+        ));
+        let file = RemoteEntry {
+            name: "test.txt".into(),
+            path: "/fixture/test.txt".into(),
+            kind: Kind::File,
+            bytes: Some(1),
+            modified: None,
+        };
+        files.sftp.loaded(
+            files.sftp.nonce,
+            Move::New,
+            directory("/fixture", vec![file]),
+        );
+        files.open_context(ContextTarget::Remote("/fixture/test.txt".into()));
+        assert_eq!(files.sftp.selected.as_deref(), Some("/fixture/test.txt"));
+        drop(files.pick_context(Action::Rename));
+        assert!(matches!(
+            files.sftp.action,
+            Some(LocalAction::Rename { .. })
+        ));
+        assert!(!files.sftp.editing);
+        files.open_context(ContextTarget::Remote("/fixture/test.txt".into()));
+        files.bind_terminal(Some(8));
+        drop(files.pick_context(Action::Delete));
+        assert!(files.sftp.action.is_none());
+        assert!(!files.sftp.editing);
     }
 
     #[test]

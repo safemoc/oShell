@@ -24,7 +24,10 @@ use crate::{
         TERMINAL_MONITOR_PANEL, UiColor, caption, heading, icon, panel, quiet, raw_caption,
         raw_heading, raw_text, selected, status_dot::Light, surface, ui_text,
     },
-    system::terminal::metrics::{Cpu, Sample, Target, collect},
+    system::terminal::metrics::{
+        Cpu, MonitorResource, Sample, ServiceSnapshot, ServiceState, Target, collect,
+        collect_services,
+    },
 };
 
 pub(super) const SAMPLE_INTERVAL: Duration = Duration::from_secs(3);
@@ -33,12 +36,13 @@ const CHART_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const CHART_ENTRANCE: Duration = Duration::from_millis(560);
 const OVERVIEW_PROCESS_ROWS: usize = 6;
 const PROCESS_PAGE_LIMIT: usize = 100;
+const SERVICE_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Tab {
     #[default]
     Overview,
-    Processes,
+    Services,
     Network,
 }
 
@@ -97,6 +101,12 @@ pub(super) struct Monitor {
     error: Option<String>,
     tab: Tab,
     history: VecDeque<Reading>,
+    service_request: u64,
+    service_waiting: bool,
+    service_last: Option<Instant>,
+    service_data: Option<ServiceSnapshot>,
+    service_error: Option<String>,
+    pub(super) service_filter: String,
 }
 
 impl Monitor {
@@ -111,10 +121,19 @@ impl Monitor {
         self.process_cpu.clear();
         self.error = None;
         self.history.clear();
+        self.service_data = None;
+        self.service_error = None;
+        self.service_last = None;
+        self.service_filter.clear();
     }
 
     pub(super) fn discard_pending(&mut self) {
         self.discard_inflight |= self.waiting;
+        if self.service_waiting {
+            self.service_request = self.service_request.wrapping_add(1);
+            self.service_waiting = false;
+            self.service_last = None;
+        }
     }
 
     pub(super) fn target(&self) -> Option<u64> {
@@ -132,8 +151,63 @@ impl Monitor {
         }
     }
 
+    pub(super) fn invalidate_services(&mut self) {
+        self.service_request = self.service_request.wrapping_add(1);
+        self.service_waiting = false;
+        self.service_last = None;
+    }
+
     pub(super) fn select(&mut self, tab: Tab) {
+        if self.tab != tab && tab == Tab::Services {
+            self.service_last = None;
+        }
         self.tab = tab;
+    }
+
+    fn refresh_services(&mut self, id: u64, target: Target) -> Task<Message> {
+        if self.tab != Tab::Services
+            || self.service_waiting
+            || self
+                .service_last
+                .is_some_and(|t| t.elapsed() < SERVICE_INTERVAL)
+        {
+            return Task::none();
+        }
+        self.service_waiting = true;
+        self.service_last = Some(Instant::now());
+        self.service_request = self.service_request.wrapping_add(1);
+        let request = self.service_request;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || collect_services(target))
+                    .await
+                    .unwrap_or_else(|_| Err("服务采集失败".into()))
+            },
+            move |result| Message::MonitorServices {
+                id,
+                request,
+                result,
+            },
+        )
+    }
+
+    pub(super) fn receive_services(
+        &mut self,
+        id: u64,
+        request: u64,
+        result: Result<ServiceSnapshot, String>,
+    ) {
+        if request != self.service_request || self.active != Some(id) || !self.collecting() {
+            return;
+        }
+        self.service_waiting = false;
+        match result {
+            Ok(snapshot) => {
+                self.service_data = Some(snapshot);
+                self.service_error = None;
+            }
+            Err(error) => self.service_error = Some(error),
+        }
     }
 
     pub(super) fn sync(&mut self, active: Option<u64>) {
@@ -159,13 +233,14 @@ impl Monitor {
                 return Task::none();
             }
         };
+        let services = self.refresh_services(id, target.clone());
         if self.waiting {
-            return Task::none();
+            return services;
         }
         self.waiting = true;
         self.request = self.request.wrapping_add(1);
         let request = self.request;
-        Task::perform(
+        let metrics = Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || collect(target))
                     .await
@@ -176,7 +251,8 @@ impl Monitor {
                 request,
                 result,
             },
-        )
+        );
+        Task::batch([metrics, services])
     }
 
     pub(super) fn receive(
@@ -352,17 +428,6 @@ impl Monitor {
         let error = if current { self.error.as_deref() } else { None };
         let collecting = self.collecting();
         let light = status_light(collecting, error.is_some());
-        let header = row![
-            row![
-                icon(Icon::Activity, ACCENT, 15),
-                heading("系统监控").size(14)
-            ]
-            .spacing(6)
-            .align_y(iced::Center),
-            Space::new().width(Fill),
-        ]
-        .align_y(iced::Center)
-        .spacing(4);
         let uptime = data
             .and_then(|s| s.uptime)
             .map_or_else(|| "—".into(), format_uptime);
@@ -426,7 +491,7 @@ impl Monitor {
         );
         let tabs = row![
             tab_button("概览", Icon::Grid, Tab::Overview, self.tab),
-            tab_button("进程", Icon::List, Tab::Processes, self.tab),
+            tab_button("服务", Icon::List, Tab::Services, self.tab),
             tab_button("网络", Icon::Cloud, Tab::Network, self.tab),
         ]
         .spacing(3);
@@ -489,7 +554,7 @@ impl Monitor {
                     .push(storage_card(data, collecting && error.is_none()))
                     .push(self.process_list(id, data));
             }
-            Tab::Processes => content = content.push(self.process_list(id, data)),
+            Tab::Services => content = content.push(self.service_list(id, current)),
             Tab::Network => {
                 let rx_peak = peak(&rx);
                 let tx_peak = peak(&tx);
@@ -537,12 +602,11 @@ impl Monitor {
                         ]
                         .spacing(8),
                     ))
-                    .push(self.interface_list(data));
+                    .push(self.interface_list(id, data));
             }
         }
 
         let body = column![
-            header,
             hero,
             tabs,
             scrollable(container(content).width(Fill).padding([0, 4]))
@@ -685,7 +749,160 @@ impl Monitor {
         card(block)
     }
 
-    fn interface_list(&self, data: Option<&Sample>) -> Element<'static, Message> {
+    fn service_list(&self, id: u64, current: bool) -> Element<'static, Message> {
+        let data = current.then_some(self.service_data.as_ref()).flatten();
+        let mut block = column![].spacing(8);
+        if let Some(error) = current.then_some(self.service_error.as_ref()).flatten() {
+            block = block.push(
+                caption(error.clone())
+                    .style(RED.text_style())
+                    .wrapping(Wrapping::WordOrGlyph),
+            );
+            if data.is_some() {
+                block = block.push(caption("显示上次采集的数据"));
+            }
+        }
+        let Some(data) = data else {
+            let message = if self.service_error.is_some() {
+                "暂无可用服务数据"
+            } else if self.collecting() {
+                "等待服务采集"
+            } else {
+                "采集已暂停"
+            };
+            return card(block.push(caption(message)));
+        };
+        let mut counts = [0usize; SERVICE_STATES.len()];
+        for service in &data.services {
+            counts[SERVICE_STATES
+                .iter()
+                .position(|state| *state == service.state)
+                .unwrap()] += 1;
+        }
+        let legend = column(
+            SERVICE_STATES
+                .into_iter()
+                .zip(counts)
+                .map(|(state, count)| {
+                    let (label, color, glyph) = service_state(state);
+                    row![
+                        icon(glyph, color, 13),
+                        caption(label).width(Fill),
+                        raw_heading(count.to_string()).size(12),
+                    ]
+                    .spacing(5)
+                    .align_y(iced::Center)
+                    .into()
+                }),
+        )
+        .spacing(3)
+        .width(Fill);
+        let chart = column![
+            canvas(ServicePie { counts })
+                .width(iced::Length::Fill)
+                .height(126),
+            row![
+                caption("总计"),
+                raw_heading(data.services.len().to_string()).size(14)
+            ]
+            .spacing(5)
+            .align_y(iced::Center),
+        ]
+        .align_x(iced::Center)
+        .width(iced::Length::FillPortion(4))
+        .spacing(5);
+        block = block.push(
+            row![chart, legend.width(iced::Length::FillPortion(5))]
+                .spacing(12)
+                .align_y(iced::Center),
+        );
+        block = block.push(
+            iced::widget::text_input("搜索服务名称", &self.service_filter)
+                .on_input(Message::FilterMonitorServices)
+                .style(crate::style::input)
+                .padding(7),
+        );
+        let query = self.service_filter.trim().to_lowercase();
+        let matching: Vec<_> = data
+            .services
+            .iter()
+            .filter(|s| {
+                query.is_empty()
+                    || s.name.to_lowercase().contains(&query)
+                    || s.display_name
+                        .as_ref()
+                        .is_some_and(|n| n.to_lowercase().contains(&query))
+            })
+            .collect();
+        if matching.is_empty() {
+            return card(block.push(caption("没有符合条件的服务")));
+        }
+        for service in matching {
+            let (state, color, _) = service_state(service.state);
+            let mode = service
+                .start_mode
+                .as_deref()
+                .map_or("-", |mode| match mode {
+                    "enabled" | "Auto" => "自动",
+                    "enabled-runtime" => "临时启用",
+                    "disabled" => "未启用",
+                    "Disabled" => "禁用",
+                    "Manual" => "手动",
+                    "static" => "静态",
+                    "masked" | "masked-runtime" => "屏蔽",
+                    "Boot" => "引导",
+                    "System" => "系统",
+                    "indirect" => "间接",
+                    other => other,
+                });
+            let duration = service.uptime.map_or_else(|| "-".into(), format_uptime);
+            let mut label = column![
+                raw_heading(
+                    service
+                        .display_name
+                        .as_ref()
+                        .unwrap_or(&service.name)
+                        .clone()
+                )
+                .size(13)
+                .wrapping(Wrapping::WordOrGlyph)
+            ];
+            if service.display_name.is_some() {
+                label = label.push(caption(service.name.clone()).wrapping(Wrapping::WordOrGlyph));
+            }
+            label =
+                label.push(caption(format!("启动方式：{mode}")).wrapping(Wrapping::WordOrGlyph));
+            block = block.push(
+                iced::widget::mouse_area(
+                    container(
+                        row![
+                            label.width(Fill).spacing(2),
+                            column![
+                                ui_text(state).size(12).style(color.text_style()),
+                                caption(duration).size(11).wrapping(Wrapping::WordOrGlyph),
+                            ]
+                            .align_x(iced::Right)
+                            .spacing(3)
+                        ]
+                        .align_y(iced::Center)
+                        .spacing(6),
+                    )
+                    .padding(7)
+                    .width(Fill)
+                    .style(|theme| surface(theme, FIELD, 7)),
+                )
+                .on_right_press(Message::ProcessMenu(
+                    super::process_menu::EventMessage::OpenResource(
+                        id,
+                        MonitorResource::Service(data.manager, service.clone()),
+                    ),
+                )),
+            );
+        }
+        card(block)
+    }
+
+    fn interface_list(&self, id: u64, data: Option<&Sample>) -> Element<'static, Message> {
         let Some(sample) = data.filter(|s| !s.interfaces.is_empty()) else {
             return card(column![heading("网络接口"), caption(missing_detail(data))].spacing(6));
         };
@@ -700,32 +917,126 @@ impl Monitor {
                 .get(name)
                 .map_or((None, None), |&(r, t)| (Some(r), Some(t)));
             list = list.push(
-                row![
-                    column![
-                        raw_text(name.clone()).wrapping(Wrapping::WordOrGlyph),
-                        caption(format!(
-                            "累计 ↓ {}  ↑ {}",
-                            size(*rx_total as f64),
-                            size(*tx_total as f64)
-                        )),
+                iced::widget::mouse_area(
+                    row![
+                        column![
+                            raw_text(name.clone()).wrapping(Wrapping::WordOrGlyph),
+                            caption(format!(
+                                "累计 ↓ {}  ↑ {}",
+                                size(*rx_total as f64),
+                                size(*tx_total as f64)
+                            )),
+                        ]
+                        .width(Fill),
+                        column![
+                            ui_text(format!("↓ {}", rate_label(rx)))
+                                .size(11)
+                                .style(ACCENT.text_style()),
+                            ui_text(format!("↑ {}", rate_label(tx)))
+                                .size(11)
+                                .style(SUCCESS.text_style()),
+                        ]
+                        .align_x(iced::Right)
+                        .spacing(2),
                     ]
-                    .width(Fill),
-                    column![
-                        ui_text(format!("↓ {}", rate_label(rx)))
-                            .size(11)
-                            .style(ACCENT.text_style()),
-                        ui_text(format!("↑ {}", rate_label(tx)))
-                            .size(11)
-                            .style(SUCCESS.text_style()),
-                    ]
-                    .align_x(iced::Right)
-                    .spacing(2),
-                ]
-                .align_y(iced::Center)
-                .spacing(5),
+                    .align_y(iced::Center)
+                    .spacing(5),
+                )
+                .on_right_press(Message::ProcessMenu(
+                    super::process_menu::EventMessage::OpenResource(
+                        id,
+                        MonitorResource::Interface(name.clone()),
+                    ),
+                )),
             );
         }
         card(list)
+    }
+}
+
+const SERVICE_STATES: [ServiceState; 9] = [
+    ServiceState::Running,
+    ServiceState::Starting,
+    ServiceState::Active,
+    ServiceState::Stopping,
+    ServiceState::Stopped,
+    ServiceState::Paused,
+    ServiceState::Failed,
+    ServiceState::Unloaded,
+    ServiceState::Unknown,
+];
+fn service_state(state: ServiceState) -> (&'static str, UiColor, Icon) {
+    use ServiceState::*;
+    match state {
+        Running => ("运行中", SUCCESS, Icon::Play),
+        Starting => ("启动中", GOLD, Icon::Refresh),
+        Active => ("已激活", ACCENT, Icon::Check),
+        Stopping => (
+            "停止中",
+            UiColor::new(iced::color!(0xfb923c), iced::color!(0xc2410c)),
+            Icon::Pause,
+        ),
+        Stopped => ("已停止", MUTED, Icon::Close),
+        Paused => (
+            "已暂停",
+            UiColor::new(iced::color!(0xc084fc), iced::color!(0x7e22ce)),
+            Icon::Pause,
+        ),
+        Failed => ("异常", RED, Icon::Offline),
+        Unloaded => (
+            "未加载",
+            UiColor::new(iced::color!(0x64748b), iced::color!(0x94a3b8)),
+            Icon::Download,
+        ),
+        Unknown => (
+            "未知",
+            UiColor::new(iced::color!(0x475569), iced::color!(0x64748b)),
+            Icon::Info,
+        ),
+    }
+}
+struct ServicePie {
+    counts: [usize; 9],
+}
+impl canvas::Program<Message> for ServicePie {
+    type State = ();
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &Renderer,
+        theme: &Theme,
+        bounds: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let center = Point::new(bounds.width / 2.0, bounds.height / 2.0);
+        let radius = (bounds.width.min(bounds.height) / 2.0 - 3.0).max(0.0);
+        let total: usize = self.counts.iter().sum();
+        frame.fill(&canvas::Path::circle(center, radius), BORDER.resolve(theme));
+        if total > 0 && radius > 0.0 {
+            let mut start = -std::f32::consts::FRAC_PI_2;
+            for (state, count) in SERVICE_STATES.into_iter().zip(self.counts) {
+                if count == 0 {
+                    continue;
+                }
+                let angle = std::f32::consts::TAU * count as f32 / total as f32;
+                let steps = ((angle * 40.0).ceil() as usize).max(1);
+                let path = canvas::Path::new(|p| {
+                    p.move_to(center);
+                    for step in 0..=steps {
+                        let a = start + angle * step as f32 / steps as f32;
+                        p.line_to(Point::new(
+                            center.x + a.cos() * radius,
+                            center.y + a.sin() * radius,
+                        ));
+                    }
+                    p.close();
+                });
+                frame.fill(&path, service_state(state).1.resolve(theme));
+                start += angle;
+            }
+        }
+        vec![frame.into_geometry()]
     }
 }
 

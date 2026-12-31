@@ -34,6 +34,127 @@ pub(crate) struct Sample {
     pub process_count: Option<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Service {
+    pub name: String,
+    pub display_name: Option<String>,
+    pub state: ServiceState,
+    pub start_mode: Option<String>,
+    pub uptime: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ServiceState {
+    Failed,
+    Running,
+    Active,
+    Starting,
+    Paused,
+    Stopping,
+    Stopped,
+    Unloaded,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ServiceSnapshot {
+    pub manager: ServiceManager,
+    pub services: Vec<Service>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServiceManager {
+    Systemd,
+    Windows,
+    Launchd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResourceAction {
+    Details,
+    Start,
+    Stop,
+    Restart,
+    Enable,
+    Disable,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum MonitorResource {
+    Service(ServiceManager, Service),
+    Interface(String),
+}
+
+impl MonitorResource {
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::Service(_, s) => &s.name,
+            Self::Interface(name) => name,
+        }
+    }
+    pub(crate) fn actions(&self) -> Vec<ResourceAction> {
+        use ResourceAction::*;
+        use ServiceState::*;
+        match self {
+            Self::Service(manager, service) => {
+                let mut actions = vec![Details];
+                let masked = service
+                    .start_mode
+                    .as_deref()
+                    .is_some_and(|m| m.starts_with("masked") || m == "Disabled");
+                let template = service.name.ends_with("@.service");
+                if !template
+                    && !masked
+                    && !matches!(service.state, Running | Active | Starting | Stopping)
+                {
+                    actions.push(Start);
+                }
+                if matches!(service.state, Running | Active | Paused | Starting) {
+                    actions.push(Stop);
+                }
+                if !template
+                    && !masked
+                    && *manager != ServiceManager::Launchd
+                    && matches!(service.state, Running | Active | Failed | Paused)
+                {
+                    actions.push(Restart);
+                }
+                if *manager == ServiceManager::Systemd {
+                    match service.start_mode.as_deref() {
+                        Some("disabled") => actions.push(Enable),
+                        Some("enabled" | "enabled-runtime") => actions.push(Disable),
+                        _ => {}
+                    }
+                }
+                actions
+            }
+            Self::Interface(name) => {
+                if matches!(name.as_str(), "lo" | "lo0") {
+                    vec![Details]
+                } else {
+                    vec![Details, Enable, Disable]
+                }
+            }
+        }
+    }
+}
+impl Target {
+    pub(crate) fn resource_action(
+        &self,
+        resource: &MonitorResource,
+        action: ResourceAction,
+    ) -> Result<String, String> {
+        if !resource.actions().contains(&action) {
+            return Err("当前状态不支持该操作".into());
+        }
+        commands::resource_action(self, resource, action)
+    }
+}
+
+pub(crate) fn collect_services(target: Target) -> Result<ServiceSnapshot, String> {
+    commands::services(&target)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Cpu {
     Ticks { busy: u64, total: u64 },
@@ -259,4 +380,70 @@ fn process_actions_check_identity_and_control_a_disposable_child() {
         result.unwrap();
         assert_eq!(status.signal(), Some(signal));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn monitor_resource_actions_match_service_state_and_protect_loopback() {
+    use ResourceAction::*;
+    let resource = |manager, state, mode| {
+        MonitorResource::Service(
+            manager,
+            Service {
+                name: "fixture.service".into(),
+                display_name: None,
+                state,
+                start_mode: Some(mode),
+                uptime: None,
+            },
+        )
+    };
+    let running = resource(
+        ServiceManager::Systemd,
+        ServiceState::Running,
+        "enabled".into(),
+    );
+    assert_eq!(running.actions(), vec![Details, Stop, Restart, Disable]);
+    let stopped = resource(
+        ServiceManager::Systemd,
+        ServiceState::Stopped,
+        "disabled".into(),
+    );
+    assert_eq!(stopped.actions(), vec![Details, Start, Enable]);
+    let masked = resource(
+        ServiceManager::Systemd,
+        ServiceState::Unloaded,
+        "masked".into(),
+    );
+    assert_eq!(masked.actions(), vec![Details]);
+    let mac = resource(ServiceManager::Launchd, ServiceState::Running, "-".into());
+    assert_eq!(mac.actions(), vec![Details, Stop]);
+    assert_eq!(
+        MonitorResource::Interface("lo".into()).actions(),
+        vec![Details]
+    );
+    assert_eq!(
+        MonitorResource::Interface("eth0".into()).actions(),
+        vec![Details, Enable, Disable]
+    );
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn monitor_resource_reads_real_interface_without_mutation() {
+    let result = Target::Local.resource_action(
+        &MonitorResource::Interface("lo".into()),
+        ResourceAction::Details,
+    );
+    if let Ok(info) = result {
+        assert!(info.contains("lo:"));
+    }
+    assert!(
+        Target::Local
+            .resource_action(
+                &MonitorResource::Interface("lo".into()),
+                ResourceAction::Disable
+            )
+            .is_err()
+    );
 }
