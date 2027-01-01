@@ -2,7 +2,7 @@ use super::{
     ACCENT, Element, Files, Fill, GOLD, HostChoice, Icon, Kind, LocalAction, MUTED, Message, Move,
     PANEL, Path, PathBuf, RED, ROWS, Space, Task, Wrapping, action_row, caption, compact_action,
     container, file_action_prompt, heading, host_picker, icon, modified, mouse_area,
-    navigation_row, pane_card, pane_heading, raw_caption, raw_text, readable_size, rule,
+    navigation_row, pane_card, pane_heading, raw_caption, readable_size, rule,
     scrollable, style, surface, table_header, thin_rule, ui_input,
 };
 use crate::system::ssh::Endpoint;
@@ -464,7 +464,11 @@ impl Files {
                 if folder { GOLD } else { MUTED },
                 14
             ),
-            raw_text(&entry.name).wrapping(Wrapping::None).width(Fill),
+            super::layout::filename(
+                entry.name.clone(),
+                style::type_size(style::Type::Body),
+                false
+            ),
         ]
         .spacing(6)
         .width(Fill)
@@ -474,8 +478,12 @@ impl Files {
             cells =
                 cells.push(caption(entry.modified.map_or_else(|| "—".into(), modified)).width(96));
         }
-        cells =
-            cells.push(caption(entry.bytes.map_or_else(|| "—".into(), readable_size)).width(60));
+        cells = cells.push(
+            caption(entry.bytes.map_or_else(|| "—".into(), readable_size))
+                .size(style::type_size(style::Type::Body))
+                .wrapping(Wrapping::None)
+                .width(super::layout::size_column_width()),
+        );
         if wide {
             cells = cells.push(
                 caption(match entry.kind {

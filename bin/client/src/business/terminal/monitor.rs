@@ -779,43 +779,50 @@ impl Monitor {
                 .position(|state| *state == service.state)
                 .unwrap()] += 1;
         }
-        let legend = column(
-            SERVICE_STATES
-                .into_iter()
-                .zip(counts)
-                .map(|(state, count)| {
-                    let (label, color, glyph) = service_state(state);
-                    row![
-                        icon(glyph, color, 13),
-                        caption(label).width(Fill),
-                        raw_heading(count.to_string()).size(12),
-                    ]
+        // Keep all nine status keys below the graph. Both the legend cells
+        // (including zero-count states) and rendered sectors reveal quantities on hover.
+        let mut legend = column![].spacing(6).width(Fill);
+        for (states, row_counts) in SERVICE_STATES.chunks(3).zip(counts.chunks(3)) {
+            let mut line = row![].spacing(6);
+            for (&state, &count) in states.iter().zip(row_counts) {
+                let (label, color, _) = service_state(state);
+                let swatch = container(Space::new())
+                    .width(9)
+                    .height(9)
+                    .style(move |theme| surface(theme, color, 3));
+                let key = row![swatch, caption(label).size(11)]
                     .spacing(5)
                     .align_y(iced::Center)
-                    .into()
-                }),
-        )
-        .spacing(3)
-        .width(Fill);
-        let chart = column![
-            canvas(ServicePie { counts })
-                .width(iced::Length::Fill)
-                .height(126),
-            row![
-                caption("总计"),
-                raw_heading(data.services.len().to_string()).size(14)
-            ]
-            .spacing(5)
-            .align_y(iced::Center),
-        ]
-        .align_x(iced::Center)
-        .width(iced::Length::FillPortion(4))
-        .spacing(5);
+                    .width(Fill);
+                line = line.push(
+                    tooltip(
+                        key,
+                        row![
+                            caption(label).size(11),
+                            raw_heading(format!("{count} 个")).size(12),
+                        ]
+                        .spacing(6)
+                        .align_y(iced::Center),
+                        tooltip::Position::Top,
+                    )
+                    .gap(4)
+                    .padding(7)
+                    .delay(Duration::ZERO)
+                    .snap_within_viewport(true)
+                    .style(|theme| crate::style::card(theme, FIELD, 7)),
+                );
+            }
+            legend = legend.push(line);
+        }
         block = block.push(
-            row![chart, legend.width(iced::Length::FillPortion(5))]
-                .spacing(12)
-                .align_y(iced::Center),
+            column![
+                canvas(ServiceDonut { counts }).width(Fill).height(170),
+                legend,
+            ]
+            .spacing(8)
+            .width(Fill),
         );
+
         block = block.push(
             iced::widget::text_input("搜索服务名称", &self.service_filter)
                 .on_input(Message::FilterMonitorServices)
@@ -970,7 +977,11 @@ fn service_state(state: ServiceState) -> (&'static str, UiColor, Icon) {
     match state {
         Running => ("运行中", SUCCESS, Icon::Play),
         Starting => ("启动中", GOLD, Icon::Refresh),
-        Active => ("已激活", ACCENT, Icon::Check),
+        Active => (
+            "已激活",
+            UiColor::new(iced::color!(0x60a5fa), iced::color!(0x2563eb)),
+            Icon::Check,
+        ),
         Stopping => (
             "停止中",
             UiColor::new(iced::color!(0xfb923c), iced::color!(0xc2410c)),
@@ -995,46 +1006,224 @@ fn service_state(state: ServiceState) -> (&'static str, UiColor, Icon) {
         ),
     }
 }
-struct ServicePie {
-    counts: [usize; 9],
+struct ServiceDonut {
+    counts: [usize; SERVICE_STATES.len()],
 }
-impl canvas::Program<Message> for ServicePie {
-    type State = ();
+
+#[derive(Clone, Copy)]
+struct ServiceArc {
+    index: usize,
+    start: f32,
+    end: f32,
+}
+
+impl ServiceDonut {
+    fn total(&self) -> usize {
+        self.counts.iter().sum()
+    }
+
+    // A tiny proportional separator keeps even very small slices visible.
+    // Angles start at twelve o'clock and increase clockwise.
+    fn arcs(&self) -> Vec<ServiceArc> {
+        let total = self.total();
+        if total == 0 {
+            return Vec::new();
+        }
+        let multiple = self.counts.iter().filter(|&&count| count > 0).count() > 1;
+        let mut start = 0.0;
+        let mut arcs = Vec::new();
+        for (index, &count) in self.counts.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let angle = std::f32::consts::TAU * count as f32 / total as f32;
+            let gap = if multiple {
+                0.018_f32.min(angle * 0.10)
+            } else {
+                0.0
+            };
+            arcs.push(ServiceArc {
+                index,
+                start: start + gap,
+                end: start + angle - gap,
+            });
+            start += angle;
+        }
+        arcs
+    }
+
+    fn dimensions(bounds: Rectangle) -> (Point, f32, f32) {
+        let center = Point::new(bounds.width / 2.0, bounds.height / 2.0);
+        let outer = (bounds.width.min(bounds.height) / 2.0 - 6.0).clamp(0.0, 72.0);
+        (center, outer * 0.70, outer)
+    }
+
+    fn hovered(&self, bounds: Rectangle, cursor: mouse::Cursor) -> Option<usize> {
+        let point = cursor.position_in(bounds)?;
+        let (center, inner, outer) = Self::dimensions(bounds);
+        let dx = point.x - center.x;
+        let dy = point.y - center.y;
+        let radius = dx.hypot(dy);
+        if outer == 0.0 || radius < inner || radius > outer {
+            return None;
+        }
+        let angle = (dy.atan2(dx) + std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::TAU);
+        self.arcs()
+            .into_iter()
+            .find(|arc| angle >= arc.start && angle <= arc.end)
+            .map(|arc| arc.index)
+    }
+}
+
+fn annular_slice(center: Point, inner: f32, outer: f32, start: f32, end: f32) -> canvas::Path {
+    let steps = (((end - start) * 60.0).ceil() as usize).max(1);
+    let point = |angle: f32, radius: f32| {
+        let theta = angle - std::f32::consts::FRAC_PI_2;
+        Point::new(
+            center.x + theta.cos() * radius,
+            center.y + theta.sin() * radius,
+        )
+    };
+    canvas::Path::new(|p| {
+        p.move_to(point(start, outer));
+        for step in 1..=steps {
+            let angle = start + (end - start) * step as f32 / steps as f32;
+            p.line_to(point(angle, outer));
+        }
+        for step in (0..=steps).rev() {
+            let angle = start + (end - start) * step as f32 / steps as f32;
+            p.line_to(point(angle, inner));
+        }
+        p.close();
+    })
+}
+
+impl canvas::Program<Message> for ServiceDonut {
+    type State = Option<usize>;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        _: &Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        let hovered = self.hovered(bounds, cursor);
+        if *state != hovered {
+            *state = hovered;
+            return Some(canvas::Action::request_redraw());
+        }
+        None
+    }
+
     fn draw(
         &self,
-        _: &(),
+        _: &Self::State,
         renderer: &Renderer,
         theme: &Theme,
         bounds: Rectangle,
-        _: mouse::Cursor,
+        cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let center = Point::new(bounds.width / 2.0, bounds.height / 2.0);
-        let radius = (bounds.width.min(bounds.height) / 2.0 - 3.0).max(0.0);
-        let total: usize = self.counts.iter().sum();
-        frame.fill(&canvas::Path::circle(center, radius), BORDER.resolve(theme));
-        if total > 0 && radius > 0.0 {
-            let mut start = -std::f32::consts::FRAC_PI_2;
-            for (state, count) in SERVICE_STATES.into_iter().zip(self.counts) {
-                if count == 0 {
-                    continue;
-                }
-                let angle = std::f32::consts::TAU * count as f32 / total as f32;
-                let steps = ((angle * 40.0).ceil() as usize).max(1);
-                let path = canvas::Path::new(|p| {
-                    p.move_to(center);
-                    for step in 0..=steps {
-                        let a = start + angle * step as f32 / steps as f32;
-                        p.line_to(Point::new(
-                            center.x + a.cos() * radius,
-                            center.y + a.sin() * radius,
-                        ));
-                    }
-                    p.close();
-                });
-                frame.fill(&path, service_state(state).1.resolve(theme));
-                start += angle;
-            }
+        let (center, inner, outer) = Self::dimensions(bounds);
+        if outer < 5.0 {
+            return vec![frame.into_geometry()];
+        }
+        let hovered = self.hovered(bounds, cursor);
+        frame.stroke(
+            &canvas::Path::circle(center, (inner + outer) / 2.0),
+            canvas::Stroke::default()
+                .with_width(outer - inner)
+                .with_color(BORDER.resolve(theme).scale_alpha(0.60)),
+        );
+        for arc in self.arcs() {
+            let (_, color, _) = service_state(SERVICE_STATES[arc.index]);
+            let color = color.resolve(theme);
+            let color = color.scale_alpha(if hovered.is_some_and(|i| i != arc.index) {
+                0.45
+            } else {
+                1.0
+            });
+            frame.fill(
+                &annular_slice(center, inner, outer, arc.start, arc.end),
+                color,
+            );
+        }
+        let font = crate::config::typography().font();
+        frame.fill_text(canvas::Text {
+            content: self.total().to_string(),
+            position: Point::new(center.x, center.y - 8.0),
+            size: iced::Pixels(26.0),
+            color: crate::style::TEXT.resolve(theme),
+            font: iced::Font {
+                weight: iced::font::Weight::Semibold,
+                ..font
+            },
+            align_x: iced::advanced::text::Alignment::Center,
+            align_y: iced::alignment::Vertical::Center,
+            ..canvas::Text::default()
+        });
+        frame.fill_text(canvas::Text {
+            content: "服务总数".into(),
+            position: Point::new(center.x, center.y + 16.0),
+            size: iced::Pixels(11.0),
+            color: MUTED.resolve(theme),
+            font,
+            align_x: iced::advanced::text::Alignment::Center,
+            align_y: iced::alignment::Vertical::Center,
+            ..canvas::Text::default()
+        });
+        if let Some(index) = hovered {
+            // Put the hover card alongside the relevant half of the donut,
+            // clamped to the canvas so it never spills out of the drawer.
+            let (label, color, _) = service_state(SERVICE_STATES[index]);
+            let on_left = cursor.position_in(bounds).is_some_and(|p| p.x < center.x);
+            let width = 102.0_f32.min((bounds.width - 8.0).max(0.0));
+            let height = 46.0;
+            let x = if on_left {
+                center.x - outer - width - 5.0
+            } else {
+                center.x + outer + 5.0
+            };
+            let x = x.clamp(4.0, (bounds.width - width - 4.0).max(4.0));
+            let y = if cursor.position_in(bounds).is_some_and(|p| p.y < center.y) {
+                4.0
+            } else {
+                (bounds.height - height - 4.0).max(4.0)
+            };
+            let origin = Point::new(x, y);
+            let path =
+                canvas::Path::rounded_rectangle(origin, Size::new(width, height), 7.0.into());
+            frame.fill(&path, FIELD.resolve(theme));
+            frame.stroke(
+                &path,
+                canvas::Stroke::default().with_color(BORDER.resolve(theme)),
+            );
+            frame.fill(
+                &canvas::Path::circle(Point::new(x + 11.0, y + 14.0), 3.5),
+                color.resolve(theme),
+            );
+            frame.fill_text(canvas::Text {
+                content: label.into(),
+                position: Point::new(x + 21.0, y + 14.0),
+                size: iced::Pixels(11.0),
+                color: crate::style::TEXT.resolve(theme),
+                font,
+                align_y: iced::alignment::Vertical::Center,
+                ..canvas::Text::default()
+            });
+            frame.fill_text(canvas::Text {
+                content: format!("{} 个", self.counts[index]),
+                position: Point::new(x + 10.0, y + 33.0),
+                size: iced::Pixels(14.0),
+                color: crate::style::TEXT.resolve(theme),
+                font: iced::Font {
+                    weight: iced::font::Weight::Semibold,
+                    ..font
+                },
+                align_y: iced::alignment::Vertical::Center,
+                ..canvas::Text::default()
+            });
         }
         vec![frame.into_geometry()]
     }
@@ -1855,6 +2044,44 @@ fn collection_button(light: Light) -> Element<'static, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn service_donut_hits_only_nonempty_painted_segments() {
+        let donut = ServiceDonut {
+            counts: [2, 0, 1, 0, 1, 0, 0, 0, 0],
+        };
+        let bounds = Rectangle {
+            x: 20.0,
+            y: 30.0,
+            width: 200.0,
+            height: 170.0,
+        };
+        let (center, inner, outer) = ServiceDonut::dimensions(bounds);
+        let at = |angle: f32, radius: f32| {
+            let theta = angle - std::f32::consts::FRAC_PI_2;
+            mouse::Cursor::Available(Point::new(
+                bounds.x + center.x + theta.cos() * radius,
+                bounds.y + center.y + theta.sin() * radius,
+            ))
+        };
+        let radius = (inner + outer) / 2.0;
+        assert_eq!(donut.total(), 4);
+        assert_eq!(donut.hovered(bounds, at(1.0, radius)), Some(0));
+        assert_eq!(donut.hovered(bounds, at(3.5, radius)), Some(2));
+        assert_eq!(donut.hovered(bounds, at(5.5, radius)), Some(4));
+        assert_eq!(donut.hovered(bounds, at(0.0, radius)), None);
+        assert_eq!(donut.hovered(bounds, at(1.0, 0.0)), None);
+        assert_eq!(donut.hovered(bounds, at(1.0, outer + 2.0)), None);
+        let empty = ServiceDonut {
+            counts: [0; SERVICE_STATES.len()],
+        };
+        assert!(empty.arcs().is_empty());
+        assert_eq!(empty.hovered(bounds, at(1.0, radius)), None);
+        let full = ServiceDonut {
+            counts: [1, 0, 0, 0, 0, 0, 0, 0, 0],
+        };
+        assert_eq!(full.hovered(bounds, at(0.1, radius)), Some(0));
+    }
+
     #[test]
     fn assistant_monitor_uses_only_matching_cache_and_explains_pause() {
         let mut monitor = Monitor::default();

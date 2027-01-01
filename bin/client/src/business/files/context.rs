@@ -4,7 +4,7 @@ use iced::{
     Color, Element, Event, Fill, Point, Rectangle, Renderer, Shadow, Task, Theme, Vector, mouse,
     widget::{
         Space, canvas, column, container, mouse_area, opaque, pin, responsive, row, rule,
-        scrollable, stack,
+        scrollable, stack, tooltip,
     },
 };
 use std::path::PathBuf;
@@ -194,6 +194,34 @@ impl canvas::Program<Message> for Capture {
     }
 }
 
+fn filename_header(
+    name: String,
+    available: f32,
+    position: tooltip::Position,
+) -> Element<'static, Message> {
+    let truncated = super::layout::text_width(&name, 12.0) > available;
+    let cell = super::layout::filename(name.clone(), 12.0, true);
+    if !truncated {
+        return cell;
+    }
+    tooltip(
+        cell,
+        container(
+            raw_text(name)
+                .size(12)
+                .style(TEXT.text_style())
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+        )
+        .max_width(480),
+        position,
+    )
+    .gap(4)
+    .padding(5)
+    .snap_within_viewport(true)
+    .style(|theme| style::surface(theme, style::FIELD, 5))
+    .into()
+}
+
 fn menu(at: Point, data: MenuData) -> Element<'static, Message> {
     use Action::*;
     stack![
@@ -210,6 +238,26 @@ fn menu(at: Point, data: MenuData) -> Element<'static, Message> {
                 }))
                 .padding([3, 5])
             };
+            let margin = 6.0;
+            let width = 216.0_f32.min((bounds.width - margin * 2.0).max(0.0));
+            let height = (68.0 + data.actions.len() as f32 * 34.0)
+                .min((bounds.height - margin * 2.0).max(0.0));
+            let y =
+                at.y.clamp(margin, (bounds.height - height - margin).max(margin));
+
+            // The filename itself always occupies the same fixed header cell;
+            // only a native overlay draws the complete text while hovered.
+            let header_overhead = 10.0 + 16.0 + 15.0 + 8.0 + 4.0;
+            let position = if y >= 48.0 {
+                tooltip::Position::Top
+            } else {
+                tooltip::Position::Bottom
+            };
+            let header_name = filename_header(
+                data.name.clone(),
+                (width - header_overhead).max(0.0),
+                position,
+            );
             let mut items = column![
                 container(
                     row![
@@ -222,11 +270,7 @@ fn menu(at: Point, data: MenuData) -> Element<'static, Message> {
                             MUTED,
                             15
                         ),
-                        raw_text(data.name.clone())
-                            .size(12)
-                            .style(MUTED.text_style())
-                            .wrapping(iced::widget::text::Wrapping::None)
-                            .width(Fill),
+                        header_name,
                     ]
                     .spacing(8)
                     .align_y(iced::Center)
@@ -266,10 +310,7 @@ fn menu(at: Point, data: MenuData) -> Element<'static, Message> {
                     .on_press(Message::ContextPick(action)),
                 );
             }
-            let margin = 6.0;
-            let width = 216.0_f32.min((bounds.width - margin * 2.0).max(0.0));
-            let height = (68.0 + data.actions.len() as f32 * 34.0)
-                .min((bounds.height - margin * 2.0).max(0.0));
+
             let panel = container(scrollable(items).height(iced::Shrink))
                 .width(width)
                 .max_height(height)
@@ -285,9 +326,7 @@ fn menu(at: Point, data: MenuData) -> Element<'static, Message> {
                 .x(at
                     .x
                     .clamp(margin, (bounds.width - width - margin).max(margin)))
-                .y(at
-                    .y
-                    .clamp(margin, (bounds.height - height - margin).max(margin)))
+                .y(y)
                 .into()
         })
     ]
@@ -297,6 +336,137 @@ fn menu(at: Point, data: MenuData) -> Element<'static, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn full_filename_hover_is_a_separate_overlay_and_menu_geometry_stays_fixed() {
+        use iced::{
+            Font, Pixels, Size,
+            advanced::{
+                Layout, Shell, clipboard,
+                layout::{Limits, Node},
+                renderer::Headless,
+                widget::Tree,
+            },
+        };
+
+        fn geometry(node: &Node, bounds: &mut Vec<Rectangle>) {
+            bounds.push(node.bounds());
+            for child in node.children() {
+                geometry(child, bounds);
+            }
+        }
+
+        let renderer = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(Renderer::new(
+                Font::DEFAULT,
+                Pixels(13.0),
+                Some("tiny-skia"),
+            ))
+            .expect("headless renderer");
+
+        let size = Size::new(320.0, 480.0);
+        let viewport = Rectangle::with_size(size);
+        let limits = Limits::new(size, size);
+        for at in [Point::new(20.0, 120.0), Point::new(310.0, 6.0)] {
+            let mut view = menu(
+                at,
+                MenuData {
+                    name: "Long filename with multiple words - 中文项目 - ".repeat(4) + ".txt",
+                    path: "/fixture.txt".into(),
+                    kind: Kind::File,
+                    actions: vec![
+                        Action::CopyName,
+                        Action::CopyPath,
+                        Action::Rename,
+                        Action::Delete,
+                    ],
+                },
+            );
+            let mut tree = Tree::new(view.as_widget());
+            let before = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            let mut before_geometry = vec![];
+            geometry(&before, &mut before_geometry);
+            assert!(
+                view.as_widget_mut()
+                    .overlay(
+                        &mut tree,
+                        Layout::new(&before),
+                        &renderer,
+                        &viewport,
+                        Vector::ZERO,
+                    )
+                    .is_none()
+            );
+
+            let x = at.x.clamp(6.0, size.width - 216.0 - 6.0);
+            let cursor = Point::new(x + 64.0, at.y + 19.0);
+            let mut messages = vec![];
+            view.as_widget_mut().update(
+                &mut tree,
+                &Event::Mouse(mouse::Event::CursorMoved { position: cursor }),
+                Layout::new(&before),
+                mouse::Cursor::Available(cursor),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            assert!(
+                messages.is_empty(),
+                "hover must not modify the application state"
+            );
+
+            let after = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            let mut after_geometry = vec![];
+            geometry(&after, &mut after_geometry);
+            assert_eq!(
+                before_geometry, after_geometry,
+                "menu must never move or resize"
+            );
+            {
+                let mut overlay = view
+                    .as_widget_mut()
+                    .overlay(
+                        &mut tree,
+                        Layout::new(&after),
+                        &renderer,
+                        &viewport,
+                        Vector::ZERO,
+                    )
+                    .expect("a long filename must reveal a native overlay");
+                let overlay_node = overlay.as_overlay_mut().layout(&renderer, size);
+                let overlay_bounds = overlay_node.bounds();
+                assert!(overlay_bounds.x >= 0.0 && overlay_bounds.y >= 0.0);
+                assert!(overlay_bounds.x + overlay_bounds.width <= size.width + 0.01);
+                assert!(overlay_bounds.y + overlay_bounds.height <= size.height + 0.01);
+            }
+
+            let outside = Point::new(1.0, size.height - 1.0);
+            view.as_widget_mut().update(
+                &mut tree,
+                &Event::Mouse(mouse::Event::CursorMoved { position: outside }),
+                Layout::new(&after),
+                mouse::Cursor::Available(outside),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            assert!(
+                view.as_widget_mut()
+                    .overlay(
+                        &mut tree,
+                        Layout::new(&after),
+                        &renderer,
+                        &viewport,
+                        Vector::ZERO,
+                    )
+                    .is_none()
+            );
+        }
+    }
+
     #[test]
     fn right_click_selects_exact_entry_and_mutation_needs_confirmation() {
         let temp = tempfile::tempdir().unwrap();

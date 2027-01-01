@@ -50,8 +50,13 @@ pub struct HighlightMatch {
 
 pub type Highlighter = Arc<dyn Fn(&str) -> Vec<HighlightMatch> + Send + Sync>;
 
+/// Rare truecolor tag for the stock Windows CMD prompt. Only sessions opened
+/// by the application as that stock prompt interpret it semantically.
+pub const STOCK_CMD_PATH_SGR: &str = "$E[38;2;19;113;211m";
+
 pub struct Terminal {
     pub id: u64,
+    pub(crate) stock_cmd_prompt: bool,
     pub(crate) highlights: Option<Highlighter>,
     widget_id: iced::widget::Id,
     pub(crate) font: TermFont,
@@ -70,6 +75,7 @@ impl Terminal {
 
         Ok(Self {
             highlights: None,
+            stock_cmd_prompt: false,
             id,
             widget_id: iced::widget::Id::unique(),
             font,
@@ -185,6 +191,11 @@ impl Terminal {
         self.font.sync();
         self.backend
             .handle(backend::Command::Resize(None, Some(self.font.measure)));
+    }
+
+    pub fn set_stock_cmd_prompt(&mut self, enabled: bool) {
+        self.stock_cmd_prompt = enabled;
+        self.redraw();
     }
 
     pub fn set_highlighter(&mut self, highlighter: Option<Highlighter>) {

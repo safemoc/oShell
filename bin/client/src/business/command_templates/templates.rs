@@ -1,7 +1,7 @@
-use super::{APT_CATEGORY, Snippet};
+use super::{APT_CATEGORY, Applicability, Snippet};
 
 pub(super) fn seed() -> Vec<Snippet> {
-    [
+    let mut snippets: Vec<Snippet> = [
         (
             0,
             "系统概况",
@@ -406,6 +406,220 @@ pub(super) fn seed() -> Vec<Snippet> {
         description: description.into(),
         builtin: true,
         favorite: false,
+        applicability: Applicability::Linux,
     })
-    .collect()
+    .collect();
+    // Keep the original IDs stable; append templates using Windows-native utilities
+    // or an explicit PowerShell invocation, valid from CMD and PowerShell.
+    let extra = [
+        (
+            Applicability::Windows,
+            0,
+            "Windows 系统信息",
+            "systeminfo.exe",
+            "查看系统版本、计算机和硬件信息。",
+        ),
+        (
+            Applicability::Windows,
+            0,
+            "Windows 版本",
+            "cmd.exe /c ver",
+            "查看 Windows 内核版本。",
+        ),
+        (
+            Applicability::Windows,
+            0,
+            "Windows 磁盘容量",
+            r#"powershell.exe -NoProfile -Command "Get-PSDrive -PSProvider FileSystem""#,
+            "查看各盘符已用和剩余空间。",
+        ),
+        (
+            Applicability::Windows,
+            0,
+            "Windows 内存信息",
+            r#"powershell.exe -NoProfile -Command "Get-CimInstance Win32_OperatingSystem | Select-Object TotalVisibleMemorySize,FreePhysicalMemory""#,
+            "查看物理内存容量与剩余内存（KiB）。",
+        ),
+        (
+            Applicability::Windows,
+            1,
+            "Windows 服务状态",
+            "sc.exe query type= service state= all",
+            "列出 Windows 服务与运行状态。",
+        ),
+        (
+            Applicability::Windows,
+            1,
+            "Windows 运行中的服务",
+            r#"powershell.exe -NoProfile -Command "Get-Service | Where-Object Status -eq Running""#,
+            "仅查看正在运行的服务。",
+        ),
+        (
+            Applicability::Windows,
+            2,
+            "Windows 系统事件",
+            "wevtutil.exe qe System /c:20 /rd:true /f:text",
+            "查看最近 20 条系统日志。",
+        ),
+        (
+            Applicability::Windows,
+            2,
+            "Windows 应用事件",
+            "wevtutil.exe qe Application /c:20 /rd:true /f:text",
+            "查看最近 20 条应用日志。",
+        ),
+        (
+            Applicability::Windows,
+            3,
+            "Windows 网络配置",
+            "ipconfig.exe /all",
+            "查看网卡、IP 地址、DNS 与网关。",
+        ),
+        (
+            Applicability::Windows,
+            3,
+            "Windows 监听端口",
+            "netstat.exe -ano",
+            "查看连接、端口与进程 ID。",
+        ),
+        (
+            Applicability::Windows,
+            3,
+            "Windows 路由表",
+            "route.exe print",
+            "查看路由表。",
+        ),
+        (
+            Applicability::Windows,
+            6,
+            "Windows 当前账户",
+            "whoami.exe /all",
+            "查看当前用户、组与权限。",
+        ),
+        (
+            Applicability::Windows,
+            7,
+            "Windows 当前目录文件",
+            "cmd.exe /c dir /a",
+            "列出当前目录文件和隐藏文件。",
+        ),
+        (
+            Applicability::Windows,
+            10,
+            "Windows 活跃进程",
+            "tasklist.exe",
+            "查看运行中的进程。",
+        ),
+        (
+            Applicability::Windows,
+            10,
+            "Windows CPU 排名",
+            r#"powershell.exe -NoProfile -Command "Get-Process | Sort-Object CPU -Descending | Select-Object -First 15""#,
+            "按累计 CPU 时间查看进程。",
+        ),
+        (
+            Applicability::Windows,
+            11,
+            "Windows 网络接口",
+            r#"powershell.exe -NoProfile -Command "Get-NetAdapter""#,
+            "查看网卡名称、状态及链路速率。",
+        ),
+        (
+            Applicability::Windows,
+            11,
+            "Windows DNS 缓存",
+            "ipconfig.exe /displaydns",
+            "查看本机 DNS 缓存。",
+        ),
+        (
+            Applicability::Windows,
+            12,
+            "Windows 计划任务",
+            "schtasks.exe /query /fo LIST",
+            "查看计划任务及状态。",
+        ),
+        (
+            Applicability::Macos,
+            0,
+            "macOS 系统版本",
+            "sw_vers",
+            "查看 macOS 产品与版本。",
+        ),
+        (
+            Applicability::Macos,
+            0,
+            "macOS 系统硬件",
+            "system_profiler SPHardwareDataType",
+            "查看硬件型号、CPU 与内存。",
+        ),
+        (
+            Applicability::Macos,
+            0,
+            "macOS 磁盘空间",
+            "df -h",
+            "查看磁盘容量。",
+        ),
+        (
+            Applicability::Macos,
+            1,
+            "macOS 服务列表",
+            "launchctl list",
+            "查看 launchd 服务。",
+        ),
+        (
+            Applicability::Macos,
+            2,
+            "macOS 最近日志",
+            "log show --last 10m --style compact",
+            "查看最近十分钟统一日志。",
+        ),
+        (
+            Applicability::Macos,
+            3,
+            "macOS 网络接口",
+            "ifconfig",
+            "查看接口状态与 IP 地址。",
+        ),
+        (
+            Applicability::Macos,
+            10,
+            "macOS 活跃进程",
+            "ps aux",
+            "查看运行中的进程。",
+        ),
+        (
+            Applicability::Macos,
+            11,
+            "macOS 路由表",
+            "netstat -rn",
+            "查看路由表。",
+        ),
+        (
+            Applicability::Universal,
+            0,
+            "主机名称",
+            "hostname",
+            "查看当前计算机名称。",
+        ),
+        (
+            Applicability::Universal,
+            6,
+            "当前用户",
+            "whoami",
+            "查看当前终端用户。",
+        ),
+    ];
+    for (applicability, category, name, command, description) in extra {
+        snippets.push(Snippet {
+            id: snippets.len(),
+            category,
+            name: name.into(),
+            command: command.into(),
+            description: description.into(),
+            builtin: true,
+            favorite: false,
+            applicability,
+        });
+    }
+    snippets
 }

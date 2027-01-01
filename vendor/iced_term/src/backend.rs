@@ -89,6 +89,13 @@ pub struct TerminalSize {
 }
 
 impl TerminalSize {
+    fn pty_geometry_changed(&self, previous: Self) -> bool {
+        self.num_lines != previous.num_lines
+            || self.num_cols != previous.num_cols
+            || self.cell_width != previous.cell_width
+            || self.cell_height != previous.cell_height
+    }
+
     pub(crate) fn anchor(&self, point: Point) -> (iced::Point, Size, f32) {
         (
             iced::Point::new(
@@ -308,6 +315,7 @@ impl Backend {
             },
         };
 
+
         action
     }
 
@@ -501,6 +509,7 @@ impl Backend {
         layout_size: Option<Size<f32>>,
         font_measure: Option<Size<f32>>,
     ) {
+        let previous = self.size;
         if let Some(size) = layout_size {
             self.size.layout_height = size.height;
             self.size.layout_width = size.width;
@@ -515,14 +524,19 @@ impl Backend {
             .floor() as u16;
         let cols = (self.size.layout_width / self.size.cell_width as f32)
             .floor() as u16;
+        // Font sync also runs on every ordinary PTY wakeup. Re-sending an
+        // unchanged size can make Windows ConPTY repaint its screen and erase
+        // the active selection; send only real terminal geometry changes.
         if lines > 0 && cols > 0 {
             self.size.num_lines = lines;
             self.size.num_cols = cols;
-            self.notifier.on_resize(self.size.into());
-            terminal.resize(TermSize::new(
-                self.size.num_cols as usize,
-                self.size.num_lines as usize,
-            ));
+            if self.size.pty_geometry_changed(previous) {
+                self.notifier.on_resize(self.size.into());
+                terminal.resize(TermSize::new(
+                    self.size.num_cols as usize,
+                    self.size.num_lines as usize,
+                ));
+            }
         }
     }
 
@@ -749,6 +763,32 @@ fn search_grid(
 impl Drop for Backend {
     fn drop(&mut self) {
         let _ = self.notifier.0.send(Msg::Shutdown);
+    }
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::*;
+
+    #[test]
+    fn only_real_pty_geometry_changes_notify_the_pseudoconsole() {
+        let initial = TerminalSize::default();
+        let mut next = initial;
+        assert!(!next.pty_geometry_changed(initial));
+        next.layout_width += 0.5;
+        next.layout_height += 0.5;
+        assert!(!next.pty_geometry_changed(initial));
+        next.num_cols += 1;
+        assert!(next.pty_geometry_changed(initial));
+        next = initial;
+        next.num_lines += 1;
+        assert!(next.pty_geometry_changed(initial));
+        next = initial;
+        next.cell_width += 1;
+        assert!(next.pty_geometry_changed(initial));
+        next = initial;
+        next.cell_height += 1;
+        assert!(next.pty_geometry_changed(initial));
     }
 }
 

@@ -12,8 +12,6 @@ use iced::{
     },
 };
 
-const HELP: &str = "记录服务器配置、部署步骤和服务备注。请勿在笔记中填写密码或密钥。";
-
 pub(super) fn render(notes: &Notes) -> Element<'_, Message> {
     let visible = notes.visible();
     let (nav_width, list_width) = style::panel::library_widths(notes.width);
@@ -181,10 +179,21 @@ fn nav(notes: &Notes, width: f32) -> Element<'_, Message> {
             filter.label()
         };
         let count = notes.scoped().filter(|note| filter.allows(note)).count();
+        let label = if active {
+            heading(label)
+        } else {
+            ui_text(label)
+        }
+        .width(Fill)
+        .wrapping(Wrapping::WordOrGlyph);
         entries = entries.push(layout::navigation_item(
             row![
-                symbol,
-                ui_text(label).width(Fill).wrapping(Wrapping::None),
+                container(symbol)
+                    .width(layout::NAV_ICON_SIZE)
+                    .height(layout::NAV_ICON_SIZE)
+                    .center_x(layout::NAV_ICON_SIZE)
+                    .center_y(layout::NAV_ICON_SIZE),
+                label,
                 layout::navigation_badge(count, active)
             ]
             .spacing(layout::navigation_row_spacing(compact))
@@ -194,7 +203,18 @@ fn nav(notes: &Notes, width: f32) -> Element<'_, Message> {
             Some(Message::Filter(filter)),
         ));
     }
-    layout::navigation_pane(scrollable(entries).height(Fill), width)
+    let scroll = scrollable(entries).height(Fill);
+    let scroll = if compact {
+        scroll.direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width(4)
+                .scroller_width(4)
+                .spacing(4),
+        ))
+    } else {
+        scroll
+    };
+    layout::navigation_pane(scroll, width)
 }
 
 fn pin_icon<'a>(active: bool, size: u32) -> Element<'a, Message> {
@@ -335,19 +355,28 @@ fn list<'a>(notes: &'a Notes, visible: &[&'a Note], width: f32) -> Element<'a, M
             } else {
                 "还没有笔记"
             })
-            .size(style::type_size(style::Type::Body)),
-            caption(if filtering {
-                "试试其他关键词或切换分类。"
-            } else {
-                HELP
-            })
-            .size(style::type_size(style::Type::Body)),
+            .size(style::type_size(style::Type::Body))
+            .align_x(iced::Center),
         ]
-        .spacing(10);
+        .align_x(iced::Center)
+        .spacing(14);
         if !filtering {
             empty = empty.push(control("新建笔记", Message::New));
         }
-        entries = entries.push(container(empty).padding(Padding::ZERO.top(24).left(8).right(8)));
+        return container(
+            column![
+                header,
+                container(empty)
+                    .center_x(Fill)
+                    .center_y(Fill)
+                    .padding([12, 12])
+            ]
+            .spacing(11),
+        )
+        .padding([10, if compact { 7 } else { 12 }])
+        .width(Fill)
+        .height(Fill)
+        .into();
     }
     for note in visible {
         let title = row![
@@ -417,29 +446,17 @@ fn detail(notes: &Notes) -> Element<'_, Message> {
     }
     let Some(note) = notes.current() else {
         let empty = column![
-            icon(Icon::Pencil, MUTED, 37),
-            heading(if notes.scoped().next().is_none() {
-                "还没有笔记"
-            } else {
-                "没有匹配的笔记"
-            })
-            .size(style::type_size(style::Type::Body)),
-            container(
-                caption(if notes.scoped().next().is_none() {
-                    HELP
-                } else {
-                    "试试其他关键词或切换分类。"
-                })
+            note_pencil(36),
+            caption("笔记内容将在这里显示")
                 .size(style::type_size(style::Type::Body))
-                .align_x(iced::Center)
-            )
-            .max_width(555),
+                .align_x(iced::Center),
         ]
-        .spacing(10)
+        .spacing(16)
         .align_x(iced::Center);
         return container(empty)
             .center_x(Fill)
-            .padding(Padding::ZERO.top(72).left(18).right(18))
+            .center_y(Fill)
+            .padding([18, 18])
             .into();
     };
     let buttons = row![
@@ -577,13 +594,29 @@ fn editor<'a>(notes: &'a Notes, draft: &'a Draft) -> Element<'a, Message> {
     .into()
 }
 
+fn note_pencil<'a>(size: u32) -> Element<'a, Message> {
+    // A simple, rounded vector outline, rasterized with geometric precision.
+    let markup = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" shape-rendering="geometricPrecision"><path d="M4 20l4.5-1 12-12a2.12 2.12 0 0 0-3-3l-12 12L4 20zM15.5 6 18.5 9" stroke="white" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
+    svg(svg::Handle::from_memory(markup.as_bytes().to_vec()))
+        .width(size)
+        .height(size)
+        .style(|theme, _| svg::Style {
+            color: Some(MUTED.resolve(theme)),
+        })
+        .into()
+}
+
 fn round_icon<'a>(symbol: Icon, label: &'static str, message: Message) -> Element<'a, Message> {
     tooltip(
-        button(icon(symbol, MUTED, 14))
-            .compact()
-            .padding(5)
-            .style(quiet)
-            .on_press(message),
+        button(if matches!(symbol, Icon::Pencil) {
+            note_pencil(14)
+        } else {
+            icon(symbol, MUTED, 14)
+        })
+        .compact()
+        .padding(5)
+        .style(quiet)
+        .on_press(message),
         caption(label).size(style::type_size(style::Type::Small)),
         tooltip::Position::Bottom,
     )

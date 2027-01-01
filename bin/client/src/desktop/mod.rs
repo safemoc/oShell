@@ -411,8 +411,29 @@ impl Desktop {
                 {
                     return Task::none();
                 }
-                if let command_templates::Message::TerminalAction(execute) = message {
-                    if let Some(command) = self.commands.picker_value(execute) {
+                let dispatch = match message {
+                    command_templates::Message::PickerChoose(target, action) => {
+                        self.commands.picker_choose(target, action)
+                    }
+                    command_templates::Message::PickerConfirm => self.commands.picker_confirm(),
+                    command_templates::Message::PickerCopyShortcut => {
+                        self.commands.picker_shortcut_copy()
+                    }
+                    command_templates::Message::PickerDoubleClick(target) => {
+                        self.commands.picker_double_click(target)
+                    }
+                    other => {
+                        return self
+                            .commands
+                            .update(other)
+                            .map(move |msg| Message::DrawerCommand(id, msg));
+                    }
+                };
+                match dispatch {
+                    Some(command_templates::PickerDispatch::Copy(command)) => {
+                        return iced::clipboard::write(command);
+                    }
+                    Some(command_templates::PickerDispatch::Terminal { command, execute }) => {
                         if self.terminals.send_picker_command(
                             id,
                             crate::system::credentials::Secret::new(command),
@@ -426,12 +447,9 @@ impl Desktop {
                         }
                         self.commands.picker_unavailable();
                     }
-                    return Task::none();
+                    None => {}
                 }
-                return self
-                    .commands
-                    .update(message)
-                    .map(move |msg| Message::DrawerCommand(id, msg));
+                return Task::none();
             }
             Message::Commands(message) => {
                 if let Some((target, value, execute)) = self.commands.terminal_request(&message) {
@@ -478,6 +496,16 @@ impl Desktop {
             }
             Message::Notes(message) => return self.notes.update(message).map(Message::Notes),
             Message::Tools(message) => return self.tools.update(message).map(Message::Tools),
+            Message::Assistant(ai::Message::OpenMcpSettings) => {
+                let assistant = self
+                    .assistant
+                    .update(ai::Message::OpenMcpSettings)
+                    .map(Message::Assistant);
+                let task = self.update(Message::ShowPage(Page::Settings));
+                self.settings
+                    .update(settings::Message::Open("主机 MCP 设置"));
+                return Task::batch([assistant, task]);
+            }
             Message::Assistant(ai::Message::Submit) => {
                 let terminal = self.ai_terminal_context();
                 let db = self.ai_sql_target();
@@ -695,6 +723,7 @@ impl Desktop {
                 let opening_drawer = matches!(&message, terminal::Message::ToggleDrawer(_));
                 if opening_drawer {
                     self.drawer_files.dismiss_context();
+                    self.commands.dismiss_picker_overlays();
                 }
                 let (navigation, task) = self.terminals.update(
                     message,
@@ -707,8 +736,15 @@ impl Desktop {
                     Some(terminal::Drawer::Notes) => {
                         self.scope_terminal_notes();
                     }
-                    Some(terminal::Drawer::Commands) => self.commands.open_picker(),
+                    Some(terminal::Drawer::Commands) => {
+                        let system = self.terminal_command_system();
+                        self.commands.open_picker(system);
+                    }
                     _ => {}
+                }
+                if self.terminals.open_drawer() == Some(terminal::Drawer::Commands) {
+                    let system = self.terminal_command_system();
+                    self.commands.set_picker_system(system);
                 }
                 return Task::batch([
                     task.map(Message::Terminal),
@@ -754,6 +790,10 @@ impl Desktop {
                 self.files.cancel_independent()
             }
             Message::Escape if self.page == Page::Hosts => self.hosts.dismiss(),
+            Message::Escape
+                if self.page.terminal().is_some()
+                    && self.terminals.open_drawer() == Some(terminal::Drawer::Commands)
+                    && self.commands.dismiss_picker_overlays() => {}
             Message::Escape if self.page == Page::CommandTemplates => self.commands.dismiss(),
             Message::Escape if self.page == Page::Notes => self.notes.dismiss(),
             Message::Escape if self.page == Page::Sql => self.sql.dismiss(),
@@ -1100,6 +1140,15 @@ impl Desktop {
         }
     }
 
+    fn terminal_command_system(&self) -> crate::system::ssh::HostSystem {
+        use crate::system::ssh::HostSystem;
+        self.page.terminal().map_or(HostSystem::Unknown, |id| {
+            self.terminals
+                .session_host(id)
+                .map_or_else(HostSystem::local, |host| self.hosts.host_system(host))
+        })
+    }
+
     fn navigate_terminal(&mut self, navigation: Navigation) -> Task<Message> {
         if self.page == Page::Settings && !matches!(navigation, Navigation::Stay) {
             self.settings.leave();
@@ -1110,9 +1159,16 @@ impl Desktop {
         match navigation {
             Navigation::Select(id) => {
                 if let Some(focus) = self.terminals.focus(id) {
+                    if self.page.terminal() != Some(id) {
+                        self.commands.dismiss_picker_overlays();
+                    }
                     self.page = Page::Terminal(id);
                     if self.terminals.open_drawer() == Some(terminal::Drawer::Notes) {
                         self.scope_terminal_notes();
+                    }
+                    if self.terminals.open_drawer() == Some(terminal::Drawer::Commands) {
+                        let system = self.terminal_command_system();
+                        self.commands.set_picker_system(system);
                     }
                     return Task::batch([
                         focus.map(Message::Terminal),
@@ -1198,6 +1254,8 @@ impl Desktop {
             || self.terminals.has_prompt()
             || self.terminals.has_paste_prompt()
             || self.close_prompt.is_some()
+            || (self.terminals.open_drawer() == Some(terminal::Drawer::Commands)
+                && self.commands.picker_overlay_open())
         {
             let shortcuts = self.settings.shortcuts();
             let bindings = (
@@ -1299,12 +1357,9 @@ impl Desktop {
                     _ => iced::widget::Space::new().into(),
                 }
             }
-            terminal::Drawer::Ai => self.assistant.view(
-                false,
-                Message::Assistant,
-                self.ai_terminal_context(),
-                self.ai_sql_target(),
-            ),
+            terminal::Drawer::Ai => {
+                style::panel::pane(iced::widget::Space::new().width(Fill).height(Fill))
+            }
         })
     }
 
@@ -1665,6 +1720,24 @@ impl Desktop {
             shell
         };
         let surface = chrome::window_surface(shell, self.maximized);
+        let surface = if let Some(id) = self
+            .page
+            .terminal()
+            .filter(|_| self.terminals.open_drawer() == Some(terminal::Drawer::Commands))
+        {
+            command_templates::shortcut_scope(
+                surface,
+                self.commands.picker_keyboard_owned()
+                    && !self.terminals.has_prompt()
+                    && !self.terminals.has_paste_prompt()
+                    && self.close_prompt.is_none()
+                    && !self.search.is_open(),
+                Message::DrawerCommand(id, command_templates::Message::PickerBlur),
+                Message::DrawerCommand(id, command_templates::Message::PickerCopyShortcut),
+            )
+        } else {
+            surface
+        };
         crate::business::terminal::click_outside::commit_on_outside(
             surface,
             self.terminals.renaming(),

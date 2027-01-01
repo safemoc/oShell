@@ -1,11 +1,12 @@
 //! 文件管理：左侧本机目录与右侧远程工作区。
 use crate::style::control::button;
 mod context;
+mod layout;
 mod remote;
 use crate::{
     style::{
         self, ACCENT, CANVAS, GOLD, HOSTS_PANEL, Icon, MUTED, PANEL, RED, TEXT, caption, heading,
-        icon, quiet, raw_caption, raw_text, secondary, surface, ui_input, ui_pick_list, ui_text,
+        icon, quiet, raw_caption, secondary, surface, ui_input, ui_pick_list, ui_text,
     },
     system::transfer::{self, Entry, Kind, Listing},
 };
@@ -567,7 +568,11 @@ impl Files {
                 },
                 14
             ),
-            raw_text(&entry.name).wrapping(Wrapping::None).width(Fill)
+            layout::filename(
+                entry.name.clone(),
+                style::type_size(style::Type::Body),
+                false
+            )
         ]
         .align_y(iced::Center)
         .spacing(6)
@@ -577,8 +582,12 @@ impl Files {
             cells =
                 cells.push(caption(entry.modified.map_or_else(|| "—".into(), modified)).width(96));
         }
-        cells =
-            cells.push(caption(entry.bytes.map_or_else(|| "—".into(), readable_size)).width(60));
+        cells = cells.push(
+            caption(entry.bytes.map_or_else(|| "—".into(), readable_size))
+                .size(style::type_size(style::Type::Body))
+                .wrapping(Wrapping::None)
+                .width(layout::size_column_width()),
+        );
         if wide {
             cells = cells.push(caption(kind).width(44));
         }
@@ -831,7 +840,7 @@ fn table_header(wide: bool) -> Element<'static, Message> {
     if wide {
         cols = cols.push(caption("修改时间 UTC").width(96));
     }
-    cols = cols.push(caption("大小").width(60));
+    cols = cols.push(caption("大小").width(layout::size_column_width()));
     if wide {
         cols = cols.push(caption("种类").width(44));
     }

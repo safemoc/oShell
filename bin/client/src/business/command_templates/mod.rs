@@ -1,14 +1,95 @@
 //! 命令库：模板、个人片段、分组与参数预览。
+mod shortcuts;
 mod templates;
 mod view;
+pub(crate) use shortcuts::scope as shortcut_scope;
 
-use iced::{Element, Task, widget::text_editor};
+use iced::{Element, Point, Task, widget::text_editor};
 
+use crate::system::ssh::HostSystem;
 use crate::system::storage::workspace_state::{Result as StoreResult, Store};
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Applicability {
+    #[default]
+    Universal,
+    Windows,
+    Linux,
+    Macos,
+}
+
+impl Applicability {
+    const ALL: [Self; 4] = [Self::Windows, Self::Linux, Self::Macos, Self::Universal];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Universal => "通用",
+            Self::Windows => "Windows",
+            Self::Linux => "Linux",
+            Self::Macos => "macOS",
+        }
+    }
+
+    fn is_universal(&self) -> bool {
+        *self == Self::Universal
+    }
+
+    fn matches(self, system: HostSystem) -> bool {
+        match self {
+            Self::Universal => true,
+            Self::Windows => system == HostSystem::Windows,
+            Self::Macos => system == HostSystem::Macos,
+            Self::Linux => matches!(
+                system,
+                HostSystem::Linux
+                    | HostSystem::Ubuntu
+                    | HostSystem::Debian
+                    | HostSystem::Centos
+                    | HostSystem::Fedora
+                    | HostSystem::Rhel
+                    | HostSystem::Rocky
+                    | HostSystem::AlmaLinux
+                    | HostSystem::Arch
+                    | HostSystem::Alpine
+                    | HostSystem::OpenSuse
+                    | HostSystem::Kali
+            ),
+        }
+    }
+}
+
 const STORAGE_KEY: &str = "commands.v1";
 const QUERY_ID: &str = "commands.query";
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PickerAction {
+    Copy,
+    Paste,
+    Execute,
+}
+
+impl PickerAction {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Copy => "复制",
+            Self::Paste => "粘贴到终端",
+            Self::Execute => "直接执行",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PickerDispatch {
+    Copy(String),
+    Terminal { command: String, execute: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PickerPending {
+    id: usize,
+    action: PickerAction,
+}
 // From APT onward each placeholder represents a single shell argument or part of one.
 const APT_CATEGORY: usize = 5;
 const CATEGORIES: [&str; 13] = [
@@ -37,6 +118,9 @@ pub(crate) struct Snippet {
     category: usize,
     builtin: bool,
     favorite: bool,
+    // Older local/synchronized snapshots omit this field; retain their commands.
+    #[serde(default, skip_serializing_if = "Applicability::is_universal")]
+    applicability: Applicability,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,8 +145,20 @@ pub(crate) enum Menu {
 pub(crate) enum Message {
     Resize(f32),
     Filter(Filter),
+    SystemFilter(Option<Applicability>),
+    Applicability(Applicability),
     Search(String),
     Select(usize),
+    PickerSelect(usize),
+    PickerDoubleClick(usize),
+    PickerCopyShortcut,
+    PickerBlur,
+    PickerPosition(Point),
+    PickerOpen(usize),
+    PickerClose,
+    PickerChoose(usize, PickerAction),
+    PickerConfirm,
+    PickerCancel,
     Favorite,
     Menu(Menu),
     Sort,
@@ -89,6 +185,7 @@ struct Draft {
     name: String,
     description: String,
     command: text_editor::Content,
+    applicability: Applicability,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -161,6 +258,12 @@ pub(crate) struct Commands {
     snippets: Vec<Snippet>,
     groups: Vec<String>,
     filter: Filter,
+    system_filter: Option<Applicability>,
+    picker_system: HostSystem,
+    picker_keyboard_selection: Option<usize>,
+    picker_context: Option<usize>,
+    picker_position: Point,
+    picker_pending: Option<PickerPending>,
     query: String,
     selected: Option<usize>,
     recent: Vec<usize>,
@@ -184,6 +287,12 @@ impl Default for Commands {
             snippets: templates::seed(),
             groups: vec!["默认".into()],
             filter: Filter::Templates,
+            system_filter: None,
+            picker_system: HostSystem::Unknown,
+            picker_keyboard_selection: None,
+            picker_context: None,
+            picker_position: Point::ORIGIN,
+            picker_pending: None,
             query: String::new(),
             selected: Some(0),
             recent: vec![],
@@ -256,6 +365,7 @@ impl Commands {
             category: 0,
             builtin: false,
             favorite: false,
+            applicability: Applicability::Universal,
         };
         let mut saved = Saved {
             groups: self.groups.clone(),
@@ -296,6 +406,7 @@ impl Commands {
 
     pub(crate) fn quick_open(&mut self, id: usize) {
         self.filter = Filter::All;
+        self.system_filter = None;
         self.query.clear();
         self.menu = None;
         self.armed = false;
@@ -416,12 +527,21 @@ impl Commands {
             .collect()
     }
 
+    fn applicable(&self, item: &Snippet, filter: Filter) -> bool {
+        if filter == Filter::Library {
+            item.applicability.matches(self.picker_system)
+        } else {
+            self.system_filter
+                .is_none_or(|system| item.applicability == system)
+        }
+    }
+
     fn visible(&self) -> Vec<&Snippet> {
         let query = self.query.trim().to_lowercase();
         let mut list: Vec<_> = self
             .snippets
             .iter()
-            .filter(|s| self.scope(s, self.filter))
+            .filter(|s| self.scope(s, self.filter) && self.applicable(s, self.filter))
             .filter(|s| {
                 query.is_empty()
                     || [&s.name[..], &s.command, &s.description, self.category(s)]
@@ -461,7 +581,13 @@ impl Commands {
             if visible.iter().any(|s| Some(s.id) == self.selected) {
                 self.selected
             } else {
-                visible.first().map(|s| s.id)
+                // A terminal detail drawer is opened by clicking a command,
+                // never implicitly when search results or the active host change.
+                if self.filter == Filter::Library {
+                    None
+                } else {
+                    visible.first().map(|s| s.id)
+                }
             }
         };
         if self.selected != selection {
@@ -492,10 +618,11 @@ impl Commands {
                 .iter()
                 .find(|(key, val)| key == name && !val.trim().is_empty())
             {
-                if self
-                    .current()
-                    .is_some_and(|s| s.builtin && s.category >= APT_CATEGORY)
-                {
+                if self.current().is_some_and(|s| {
+                    s.builtin
+                        && s.applicability == Applicability::Linux
+                        && s.category >= APT_CATEGORY
+                }) {
                     result.push_str(&shell_words::quote(value.trim()));
                 } else {
                     result.push_str(value);
@@ -512,17 +639,147 @@ impl Commands {
     }
 
     fn ready(&self) -> bool {
-        self.current().is_some_and(|s| !s.command.trim().is_empty())
+        self.current()
+            .is_some_and(|s| !s.command.trim().is_empty() && self.applicable(s, self.filter))
             && self.variables.iter().all(|(_, v)| !v.trim().is_empty())
     }
 
-    pub(crate) fn open_picker(&mut self) {
+    pub(crate) fn open_picker(&mut self, system: HostSystem) {
+        self.picker_system = system;
+        self.dismiss_picker_overlays();
+        self.picker_position = Point::ORIGIN;
         self.query.clear();
         self.filter = Filter::Library;
         self.notice = None;
         self.armed = false;
         self.menu = None;
         self.select(None);
+    }
+
+    /// Called for tab changes and late SSH host detection while the drawer is open.
+    pub(crate) fn set_picker_system(&mut self, system: HostSystem) {
+        if self.filter == Filter::Library && self.picker_system != system {
+            self.picker_system = system;
+            self.dismiss_picker_overlays();
+            self.armed = false;
+            self.refresh_selection();
+        }
+    }
+
+    pub(crate) fn picker_overlay_open(&self) -> bool {
+        self.picker_context.is_some() || self.picker_pending.is_some()
+    }
+
+    pub(crate) fn picker_keyboard_owned(&self) -> bool {
+        self.filter == Filter::Library
+            && self.picker_keyboard_selection.is_some()
+            && self.picker_keyboard_selection == self.selected
+            && !self.picker_overlay_open()
+    }
+
+    pub(crate) fn dismiss_picker_overlays(&mut self) -> bool {
+        self.picker_keyboard_selection = None;
+        let menu = self.picker_context.take().is_some();
+        let modal = self.picker_pending.take().is_some();
+        menu || modal
+    }
+
+    fn open_picker_context(&mut self, id: usize) {
+        self.dismiss_picker_overlays();
+        if self.filter != Filter::Library || !self.visible().iter().any(|s| s.id == id) {
+            return;
+        }
+        // Keep already-filled parameters only for the same selected snippet.
+        if self.selected != Some(id) {
+            self.select(Some(id));
+        }
+        self.picker_context = Some(id);
+    }
+
+    fn picker_select(&mut self, id: usize) -> bool {
+        self.dismiss_picker_overlays();
+        if self.filter != Filter::Library || !self.visible().iter().any(|s| s.id == id) {
+            return false;
+        }
+        if self.selected != Some(id) {
+            self.select(Some(id));
+        }
+        self.picker_keyboard_selection = Some(id);
+        true
+    }
+
+    pub(crate) fn picker_shortcut_copy(&mut self) -> Option<PickerDispatch> {
+        if !self.picker_keyboard_owned() {
+            return None;
+        }
+        let id = self.picker_keyboard_selection?;
+        self.begin_picker_action(id, PickerAction::Copy)
+    }
+
+    pub(crate) fn picker_double_click(&mut self, id: usize) -> Option<PickerDispatch> {
+        if !self.picker_keyboard_owned() || self.picker_keyboard_selection != Some(id) {
+            return None;
+        }
+        self.picker_keyboard_selection = None;
+        self.begin_picker_action(id, PickerAction::Paste)
+    }
+
+    pub(crate) fn picker_choose(
+        &mut self,
+        id: usize,
+        action: PickerAction,
+    ) -> Option<PickerDispatch> {
+        if self.picker_context.take() != Some(id)
+            || self.filter != Filter::Library
+            || self.selected != Some(id)
+            || !self.visible().iter().any(|s| s.id == id)
+        {
+            return None;
+        }
+        self.begin_picker_action(id, action)
+    }
+
+    fn begin_picker_action(&mut self, id: usize, action: PickerAction) -> Option<PickerDispatch> {
+        if self.filter != Filter::Library
+            || self.selected != Some(id)
+            || !self.visible().iter().any(|s| s.id == id)
+        {
+            return None;
+        }
+        self.notice = None;
+        // Variable templates always require a preview/form. Any direct execution
+        // requires explicit confirmation, even when it has no parameters.
+        if !self.variables.is_empty() || action == PickerAction::Execute {
+            self.picker_keyboard_selection = None;
+            self.picker_pending = Some(PickerPending { id, action });
+            return None;
+        }
+        self.dispatch_picker(action)
+    }
+
+    pub(crate) fn picker_confirm(&mut self) -> Option<PickerDispatch> {
+        let pending = self.picker_pending?;
+        if self.filter != Filter::Library
+            || self.selected != Some(pending.id)
+            || !self.visible().iter().any(|s| s.id == pending.id)
+            || !self.ready()
+        {
+            return None;
+        }
+        let dispatch = self.dispatch_picker(pending.action)?;
+        self.picker_pending = None;
+        Some(dispatch)
+    }
+
+    fn dispatch_picker(&mut self, action: PickerAction) -> Option<PickerDispatch> {
+        let execute = action == PickerAction::Execute;
+        let command = self.picker_value(execute)?;
+        Some(match action {
+            PickerAction::Copy => PickerDispatch::Copy(command),
+            PickerAction::Paste | PickerAction::Execute => {
+                PickerDispatch::Terminal { command, execute }
+            }
+        })
     }
 
     pub(crate) fn picker_view(&self, width: f32) -> Element<'_, Message> {
@@ -549,6 +806,7 @@ impl Commands {
 
     pub(crate) fn set_terminal_target(&mut self, target: Option<(u64, String)>) {
         if self.filter == Filter::Library {
+            self.dismiss_picker_overlays();
             self.filter = Filter::Templates;
             self.query.clear();
             self.refresh_selection();
@@ -613,15 +871,45 @@ impl Commands {
                 self.group_name = None;
                 self.refresh_selection();
             }
+            Message::SystemFilter(system) => {
+                self.system_filter = system;
+                self.refresh_selection();
+            }
+            Message::Applicability(system) => {
+                if let Some(draft) = &mut self.draft {
+                    draft.applicability = system;
+                }
+            }
             Message::Search(query) => {
+                self.dismiss_picker_overlays();
                 self.query = query;
                 self.refresh_selection();
             }
             Message::Select(id) => {
+                self.dismiss_picker_overlays();
                 self.draft = None;
                 self.group_name = None;
                 self.select(Some(id));
             }
+            Message::PickerSelect(id) => {
+                if self.picker_select(id) {
+                    return iced::widget::operation::focus(shortcuts::FOCUS_ID);
+                }
+            }
+            Message::PickerBlur => self.picker_keyboard_selection = None,
+            Message::PickerPosition(position) => self.picker_position = position,
+            Message::PickerOpen(id) => self.open_picker_context(id),
+            Message::PickerClose => {
+                self.picker_context = None;
+            }
+            Message::PickerCancel => {
+                self.picker_pending = None;
+            }
+            // Desktop routes these requests through the shared terminal/clipboard dispatch.
+            Message::PickerChoose(..)
+            | Message::PickerConfirm
+            | Message::PickerDoubleClick(_)
+            | Message::PickerCopyShortcut => {}
             Message::Favorite => {
                 if let Some(s) = self.selected.and_then(|id| self.snippets.get_mut(id)) {
                     s.favorite = !s.favorite;
@@ -656,6 +944,7 @@ impl Commands {
                         name: String::new(),
                         description: String::new(),
                         command: text_editor::Content::new(),
+                        applicability: self.system_filter.unwrap_or_default(),
                     }),
                     _ => self
                         .current()
@@ -672,6 +961,7 @@ impl Commands {
                                 },
                                 description: s.description.clone(),
                                 command: text_editor::Content::with_text(&s.command),
+                                applicability: s.applicability,
                             }
                         }),
                 };
@@ -726,6 +1016,7 @@ impl Commands {
                         command: d.command.text().trim_end_matches('\n').into(),
                         description: d.description,
                         category: d.group,
+                        applicability: d.applicability,
                         favorite,
                         builtin: false,
                     };
@@ -735,6 +1026,12 @@ impl Commands {
                         self.snippets[id] = item;
                     }
                     self.filter = Filter::Group(d.group);
+                    if self
+                        .system_filter
+                        .is_some_and(|system| system != d.applicability)
+                    {
+                        self.system_filter = Some(d.applicability);
+                    }
                     self.query.clear();
                     self.select(Some(id));
                     self.notice = Some(if self.store.is_some() {
@@ -841,6 +1138,7 @@ mod tests {
                 category: 1,
                 builtin: false,
                 favorite: true,
+                applicability: Applicability::Windows,
             });
             c.persist();
         }
@@ -849,6 +1147,7 @@ mod tests {
         assert!(c.snippets[0].favorite);
         let n = c.snippets.last().unwrap();
         assert!(n.favorite && !n.builtin);
+        assert_eq!(n.applicability, Applicability::Windows);
         assert_eq!(
             (n.name.as_str(), n.command.as_str(), n.category),
             ("示例", "echo hello", 1)
@@ -915,7 +1214,7 @@ mod tests {
     #[test]
     fn picker_uses_the_selected_preview_and_never_opens_a_new_terminal() {
         let mut state = Commands::default();
-        state.open_picker();
+        state.open_picker(HostSystem::Windows);
         assert!(state.picker_value(false).is_none());
         let id = state.snippets.len();
         state.snippets.push(Snippet {
@@ -926,6 +1225,7 @@ mod tests {
             category: 0,
             favorite: false,
             builtin: false,
+            applicability: Applicability::Universal,
         });
         apply(&mut state, Message::Search("测试片段".into()));
         assert_eq!(state.visible().len(), 1);
@@ -944,6 +1244,10 @@ mod tests {
         let mut state = Commands::default();
         assert_eq!(state.visible().len(), state.snippets.len());
         apply(&mut state, Message::Filter(Filter::Category(0)));
+        apply(
+            &mut state,
+            Message::SystemFilter(Some(Applicability::Linux)),
+        );
         assert_eq!(state.visible().len(), 10);
         apply(&mut state, Message::Search("free".into()));
         assert_eq!(state.visible().len(), 2);
@@ -978,6 +1282,158 @@ mod tests {
         assert!(state.armed);
         assert!(state.recent.is_empty());
         assert_eq!(variable_names("{{a}} {{b}} {{a}}"), ["a", "b"]);
+    }
+    #[test]
+    fn picker_right_click_actions_are_scoped_and_confirmed() {
+        let mut state = Commands::default();
+        state.open_picker(HostSystem::Windows);
+        apply(&mut state, Message::Search("tasklist".into()));
+        let id = state.visible()[0].id;
+        assert!(state.current().is_none());
+        assert!(state.picker_choose(id, PickerAction::Copy).is_none());
+        apply(&mut state, Message::PickerOpen(id));
+        assert_eq!(
+            state.picker_choose(id, PickerAction::Copy),
+            Some(PickerDispatch::Copy("tasklist.exe".into()))
+        );
+        assert!(!state.picker_overlay_open());
+        apply(&mut state, Message::PickerOpen(id));
+        assert_eq!(state.picker_choose(id, PickerAction::Execute), None);
+        assert!(state.picker_pending.is_some());
+        assert_eq!(
+            state.picker_confirm(),
+            Some(PickerDispatch::Terminal {
+                command: "tasklist.exe".into(),
+                execute: true,
+            })
+        );
+        assert!(!state.picker_overlay_open());
+        apply(&mut state, Message::PickerOpen(id));
+        assert!(
+            state
+                .picker_choose(id.wrapping_add(1), PickerAction::Execute)
+                .is_none()
+        );
+        state.set_picker_system(HostSystem::Ubuntu);
+        assert!(state.picker_confirm().is_none());
+    }
+
+    #[test]
+    fn picker_shortcuts_respect_selection_focus_and_double_click_pastes_only() {
+        let mut state = Commands::default();
+        state.open_picker(HostSystem::Windows);
+        apply(&mut state, Message::Search("tasklist".into()));
+        let id = state.visible()[0].id;
+        assert_eq!(state.picker_shortcut_copy(), None);
+        assert_eq!(state.picker_double_click(id), None);
+        assert!(state.picker_select(id));
+        assert!(state.picker_keyboard_owned());
+        assert_eq!(
+            state.picker_shortcut_copy(),
+            Some(PickerDispatch::Copy("tasklist.exe".into()))
+        );
+        assert_eq!(
+            state.picker_double_click(id),
+            Some(PickerDispatch::Terminal {
+                command: "tasklist.exe".into(),
+                execute: false,
+            })
+        );
+        assert!(!state.picker_keyboard_owned());
+        assert!(state.picker_select(id));
+        apply(&mut state, Message::PickerBlur);
+        assert_eq!(state.picker_shortcut_copy(), None);
+        assert!(state.picker_select(id));
+        apply(&mut state, Message::Search("tasklist".into()));
+        assert_eq!(state.picker_shortcut_copy(), None);
+        assert!(state.picker_select(id));
+        state.set_picker_system(HostSystem::Linux);
+        assert_eq!(state.picker_shortcut_copy(), None);
+
+        state.open_picker(HostSystem::Linux);
+        assert!(state.picker_select(4));
+        assert_eq!(state.picker_double_click(4), None);
+        assert!(
+            state
+                .picker_pending
+                .is_some_and(|p| p.action == PickerAction::Paste)
+        );
+        assert!(!state.picker_keyboard_owned());
+        assert_eq!(state.picker_shortcut_copy(), None);
+        apply(&mut state, Message::PickerCancel);
+        assert!(state.picker_select(4));
+        assert_eq!(state.picker_shortcut_copy(), None);
+        assert!(
+            state
+                .picker_pending
+                .is_some_and(|p| p.action == PickerAction::Copy)
+        );
+    }
+
+    #[test]
+    fn picker_variables_require_input_before_copy_or_send() {
+        let mut state = Commands::default();
+        state.open_picker(HostSystem::Linux);
+        let id = 4; // Existing directory usage template has a required path.
+        apply(&mut state, Message::PickerOpen(id));
+        assert_eq!(state.picker_choose(id, PickerAction::Paste), None);
+        assert!(state.picker_pending.is_some());
+        assert_eq!(state.picker_confirm(), None);
+        apply(&mut state, Message::Variable(0, "/var/log".into()));
+        let dispatch = state.picker_confirm().unwrap();
+        assert!(
+            matches!(dispatch, PickerDispatch::Terminal { command, execute: false } if command.contains("/var/log"))
+        );
+        assert!(!state.picker_overlay_open());
+        apply(&mut state, Message::PickerOpen(id));
+        assert_eq!(state.picker_choose(id, PickerAction::Copy), None);
+        apply(&mut state, Message::PickerCancel);
+        assert_eq!(state.picker_confirm(), None);
+    }
+
+    #[test]
+    fn system_applicability_filters_and_legacy_snapshots_round_trip() {
+        let old = r#"{"id":1,"name":"旧命令","command":"echo ok","description":"","category":0,"builtin":false,"favorite":false}"#;
+        let old: Snippet = serde_json::from_str(old).unwrap();
+        assert_eq!(old.applicability, Applicability::Universal);
+        assert!(
+            !serde_json::to_string(&old)
+                .unwrap()
+                .contains("applicability")
+        );
+        let mut state = Commands::default();
+        for (app, host) in [
+            (Applicability::Windows, HostSystem::Windows),
+            (Applicability::Linux, HostSystem::Ubuntu),
+            (Applicability::Macos, HostSystem::Macos),
+        ] {
+            apply(&mut state, Message::SystemFilter(Some(app)));
+            assert!(!state.visible().is_empty());
+            assert!(state.visible().iter().all(|s| s.applicability == app));
+            state.open_picker(host);
+            assert!(state.visible().iter().any(|s| s.applicability == app));
+            assert!(
+                state
+                    .visible()
+                    .iter()
+                    .all(|s| s.applicability.matches(host))
+            );
+            state.set_picker_system(HostSystem::Unknown);
+            assert!(
+                state
+                    .visible()
+                    .iter()
+                    .all(|s| s.applicability.is_universal())
+            );
+            state.set_terminal_target(None);
+        }
+        state.open_picker(HostSystem::Windows);
+        apply(&mut state, Message::Search("tasklist".into()));
+        let id = state.visible()[0].id;
+        apply(&mut state, Message::Select(id));
+        assert!(state.picker_value(false).is_some());
+        state.set_picker_system(HostSystem::Debian);
+        assert!(state.picker_value(false).is_none());
     }
     #[test]
     fn new_group_validates_name_and_dismiss_keeps_selection() {

@@ -59,10 +59,9 @@ impl Assistant {
             layout = layout.push(sidebar(self, compact, width).map(map));
         }
         let tight = chat_width < 400.0;
-        let header = row![toolbar(self, tight, history_available).map(map)]
-            .spacing(if tight { 4 } else { 8 })
-            .padding([8, if tight { 8 } else { 16 }])
-            .align_y(Center);
+        let header = container(toolbar(tight).map(map))
+            .align_right(Fill)
+            .padding([12, if tight { 8 } else { 16 }]);
         let chat = column![
             header,
             conversation(self, compact, chat_width < 240.0, terminal, sql_target).map(map)
@@ -89,7 +88,7 @@ fn sidebar(ai: &Assistant, compact: bool, width: f32) -> Element<'_, Message> {
             ]
             .spacing(2)
             .width(Fill),
-            action_icon(
+            sidebar_action_icon(
                 Icon::Trash,
                 "清空对话历史",
                 (!ai.chats.is_empty() && ai.pending.is_none() && !ai.operation_running())
@@ -106,7 +105,7 @@ fn sidebar(ai: &Assistant, compact: bool, width: f32) -> Element<'_, Message> {
                 heading("新建对话").size(style::type_size(style::Type::Body))
             ]
             .align_y(Center)
-            .spacing(layout::NAV_ROW_SPACING),
+            .spacing(layout::navigation_row_spacing(narrow)),
         )
         .center_x(Fill)
         .align_y(Center)
@@ -121,20 +120,21 @@ fn sidebar(ai: &Assistant, compact: bool, width: f32) -> Element<'_, Message> {
         .id(SEARCH_ID)
         .width(Fill)
         .size(style::type_size(style::Type::Body))
-        .padding([5, 4])
+        .padding([5, 0])
         .on_input(Message::Search)
         .style(style::inline_input);
     let search = container(
-        row![icon(Icon::Search, MUTED, 14), field]
+        row![icon(Icon::Search, MUTED, layout::NAV_ICON_SIZE), field]
             .extend((!ai.query.is_empty()).then(|| {
-                action_icon(
+                sidebar_action_icon(
                     Icon::Close,
                     "清除搜索",
                     Some(Message::Search(String::new())),
                 )
             }))
             .align_y(Center)
-            .padding([0, 7]),
+            .spacing(layout::navigation_row_spacing(narrow))
+            .padding([0, layout::navigation_row_padding(narrow)]),
     )
     .height(layout::NAV_ITEM_HEIGHT)
     .align_y(Center)
@@ -143,6 +143,14 @@ fn sidebar(ai: &Assistant, compact: bool, width: f32) -> Element<'_, Message> {
     for (index, chat) in ai.matching_chats().rev() {
         let active = ai.active == Some(index);
         let title = shorten(chat.title(), if compact { 14 } else { 19 });
+        let label = if active {
+            raw_heading(title)
+        } else {
+            raw_text(title)
+        }
+        .size(style::type_size(style::Type::Body))
+        .width(Fill)
+        .wrapping(Wrapping::WordOrGlyph);
         items = items.push(layout::navigation_item(
             row![
                 icon(
@@ -150,9 +158,7 @@ fn sidebar(ai: &Assistant, compact: bool, width: f32) -> Element<'_, Message> {
                     if active { ACCENT } else { MUTED },
                     layout::NAV_ICON_SIZE
                 ),
-                raw_text(title)
-                    .size(style::type_size(style::Type::Body))
-                    .width(Fill)
+                label
             ]
             .spacing(layout::navigation_row_spacing(narrow))
             .align_y(Center),
@@ -174,20 +180,52 @@ fn sidebar(ai: &Assistant, compact: bool, width: f32) -> Element<'_, Message> {
         .spacing(layout::NAV_SECTION_GAP)
         .height(Fill);
     let status = row![
-        ui_text("●").size(9).style(SUCCESS.text_style()),
+        container(ui_text("●").size(9).style(SUCCESS.text_style()))
+            .center_x(layout::NAV_ICON_SIZE)
+            .center_y(layout::NAV_ICON_SIZE),
         caption("会话仅保留至应用退出")
             .size(style::type_size(style::Type::Small))
             .width(Fill)
     ]
     .align_y(Center)
-    .spacing(layout::NAV_ROW_SPACING)
+    .spacing(layout::navigation_row_spacing(narrow))
     .padding([0, layout::navigation_row_padding(narrow)]);
     layout::navigation_pane(
-        column![content, rule::horizontal(1).style(divider), status]
-            .spacing(layout::NAV_FOOTER_GAP)
-            .height(Fill),
+        column![
+            content,
+            container(rule::horizontal(1).style(divider))
+                .padding([0, layout::navigation_row_padding(narrow)]),
+            status
+        ]
+        .spacing(layout::NAV_FOOTER_GAP)
+        .height(Fill),
         width,
     )
+}
+
+fn sidebar_action_icon(
+    kind: Icon,
+    label: &'static str,
+    message: Option<Message>,
+) -> Element<'static, Message> {
+    let size = style::panel::NAV_ACTION_SIZE;
+    tooltip(
+        native_button(
+            container(icon(kind, MUTED, 14))
+                .center_x(Fill)
+                .center_y(Fill),
+        )
+        .width(size)
+        .height(size)
+        .padding(0)
+        .style(quiet)
+        .on_press_maybe(message),
+        container(caption(label).size(style::type_size(style::Type::Small)))
+            .padding(5)
+            .style(|t| surface(t, FIELD, 6)),
+        tooltip::Position::Bottom,
+    )
+    .into()
 }
 
 #[cfg(test)]
@@ -231,34 +269,20 @@ fn history_sidebar_shrinks_with_the_chat_card() {
     }
 }
 
-fn toolbar(ai: &Assistant, tight: bool, history_available: bool) -> Element<'_, Message> {
-    let new = action_icon(
-        Icon::Plus,
-        "新对话",
-        (!ai.operation_running()).then_some(Message::New),
-    );
-    let mut controls = row![];
-    if !tight {
-        controls = controls
-            .push(icon(Icon::Sparkles, MUTED, 17))
-            .push(heading("AI 助手").size(style::type_size(style::Type::Body)));
-    }
-    if history_available {
-        controls = controls.push(action_icon(
-            Icon::Clock,
-            if ai.history {
-                "隐藏会话"
-            } else {
-                "显示会话"
-            },
-            Some(Message::ToggleHistory),
-        ));
-    }
-    controls = controls.push(new);
-    if tight {
-        return controls.spacing(2).width(Fill).wrap().into();
-    }
-    controls.spacing(7).align_y(Center).into()
+fn toolbar(tight: bool) -> Element<'static, Message> {
+    row![
+        outline_action("模型设置", Icon::Settings, Message::OpenModelSettings, true,),
+        outline_action(
+            "主机 MCP 设置",
+            Icon::Server,
+            Message::OpenMcpSettings,
+            true,
+        ),
+    ]
+    .spacing(if tight { 4 } else { 8 })
+    .align_y(Center)
+    .wrap()
+    .into()
 }
 
 fn conversation<'a>(
@@ -276,6 +300,7 @@ fn conversation<'a>(
             terminal.as_ref(),
             sql_target.as_ref(),
             size.height,
+            size.width,
         )
     })
     .into()
@@ -288,6 +313,7 @@ fn conversation_at_size<'a>(
     terminal: Option<&TerminalContext>,
     sql_target: Option<&tools::SqlTarget>,
     height: f32,
+    width: f32,
 ) -> Element<'a, Message> {
     let thread = match ai.active.and_then(|index| ai.chats.get(index)) {
         Some(chat) => transcript(
@@ -337,10 +363,24 @@ fn conversation_at_size<'a>(
         }
         thread = thread.push(container(trace).padding(8).style(|t| surface(t, dim(t), 6)));
     }
-    let middle = scrollable(centered(thread.into(), 848, [7, 16]))
-        .height(Fill)
-        .id("ai-preview-thread");
-    let composer = centered(composer(ai, compact, terminal, sql_target), 848, [0, 16]);
+    let middle: Element<'a, Message> = if ai.active.is_none() {
+        container(prompts(ai.mode))
+            .center_x(Fill)
+            .center_y(Fill)
+            .padding(8)
+            .into()
+    } else {
+        scrollable(centered(thread.into(), 900, [7, 16]))
+            .height(Fill)
+            .id("ai-preview-thread")
+            .into()
+    };
+    let composer_max = composer_width(width) as u16;
+    let composer = centered(
+        composer(ai, compact, composer_max < 350, terminal, sql_target),
+        composer_max,
+        [0, 8],
+    );
     let composer: Element<'a, Message> = if narrow_chat || height < 480.0 {
         container(scrollable(composer).height(iced::Shrink).direction(
             scrollable::Direction::Vertical(
@@ -353,23 +393,51 @@ fn conversation_at_size<'a>(
     } else {
         composer
     };
+    let operations: Element<'a, Message> = if !ai.harness_active() && ai.operations {
+        container(scrollable(remote_operations(ai, terminal, sql_target)))
+            .width(Fill)
+            .max_height((height * 0.38).clamp(100.0, 340.0))
+            .into()
+    } else {
+        Space::new().height(0).into()
+    };
     column![
-        centered(dialog(ai), 848, [0, 16]),
+        centered(dialog(ai, height), composer_max, [0, 8]),
         middle,
-        centered(
-            if ai.harness_active() {
-                Space::new().height(0).into()
-            } else {
-                remote_operations(ai, terminal, sql_target)
-            },
-            848,
-            [0, 16]
-        ),
+        centered(operations, composer_max, [0, 8]),
         composer
     ]
     .height(Fill)
     .width(Fill)
     .into()
+}
+
+fn composer_width(width: f32) -> f32 {
+    if width <= 440.0 {
+        width.max(0.0)
+    } else {
+        (width * 0.86).min(900.0)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn composer_is_bounded_and_actions_keep_state() {
+    assert_eq!(composer_width(320.0), 320.0);
+    assert_eq!(composer_width(640.0), 640.0 * 0.86);
+    assert_eq!(composer_width(1600.0), 900.0);
+
+    let mut ai = Assistant::default();
+    ai.key_exists = Some(false);
+    drop(ai.update(Message::ToggleComposerActions));
+    assert!(ai.composer_actions);
+    drop(ai.update(Message::ToggleOperations));
+    assert!(ai.operations && !ai.composer_actions);
+    drop(ai.update(Message::OpenModelSettings));
+    assert!(matches!(ai.pane, Pane::ModelSettings));
+    drop(ai.update(Message::Dismiss));
+    assert!(matches!(ai.pane, Pane::None));
+    assert!(ai.operations);
 }
 
 fn centered<'a>(content: Element<'a, Message>, max: u16, pad: [u16; 2]) -> Element<'a, Message> {
@@ -384,9 +452,28 @@ fn centered<'a>(content: Element<'a, Message>, max: u16, pad: [u16; 2]) -> Eleme
     .into()
 }
 
-fn dialog(ai: &Assistant) -> Element<'_, Message> {
+fn dialog(ai: &Assistant, height: f32) -> Element<'_, Message> {
     match ai.pane {
         Pane::None => Space::new().height(0).into(),
+        Pane::ModelSettings => container(
+            column![
+                row![
+                    heading("模型设置")
+                        .size(style::type_size(style::Type::Body))
+                        .width(Fill),
+                    sidebar_action_icon(Icon::Close, "关闭", Some(Message::Dismiss)),
+                ]
+                .align_y(Center),
+                container(scrollable(connection_settings(ai)))
+                    .max_height((height * 0.52).clamp(120.0, 340.0))
+                    .width(Fill),
+            ]
+            .spacing(8),
+        )
+        .padding(12)
+        .width(Fill)
+        .style(composer_surface)
+        .into(),
         Pane::ConfirmClearHistory => container(
             column![
                 heading("清空本次会话历史？").size(style::type_size(style::Type::Body)),
@@ -481,54 +568,37 @@ fn connection_settings(ai: &Assistant) -> Element<'_, Message> {
 }
 
 fn prompts(mode: Mode) -> Element<'static, Message> {
-    let (title, explanation, samples) = match mode {
-        Mode::Agent => (
-            "AI 运维助手 · Agent",
-            "先排查服务、部署和连接异常。可以审核命令和 SQL、保存笔记及命令、带入已有的监控与实际结果。",
-            [
-                ("规划服务器巡检", "帮我拟一份 Linux 服务器的日常巡检计划。"),
-                (
-                    "排查服务启动失败",
-                    "请先根据证据给出只读诊断，确定原因后给最小修复、回退和验证步骤。",
-                ),
-                ("整理部署步骤", "把这些部署步骤整理成检查清单。"),
-            ],
-        ),
-        Mode::Qa => (
-            "AI 运维问答",
-            "问答模式提供真实、只读诊断及修复建议；独立通道不会影响交互终端，也不会执行任意命令或修复。",
-            [
-                ("解释终端报错", "帮我解释下面的错误和可能的原因。"),
-                ("解释一个概念", "用简单的话解释这个概念。"),
-                ("整理说明或翻译", "帮我整理这段说明，并给出一版清晰的翻译。"),
-            ],
-        ),
+    let (title, explanation) = match mode {
+        Mode::Agent => ("AI 运维助手", "描述任务，诊断问题并确认操作"),
+        Mode::Qa => ("AI 运维问答", "描述问题，获取建议"),
     };
-    let mut content = column![
-        heading(title).size(style::type_size(style::Type::Section)),
-        container(caption(explanation).size(style::type_size(style::Type::Body))).padding([6, 0]),
+    let terminal_mark = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><g fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 8h28a5 5 0 0 1 5 5v18a5 5 0 0 1-5 5H23l-9 7v-7h-4a5 5 0 0 1-5-5V13a5 5 0 0 1 5-5z"/><path d="m15 17 6 6-6 6m11 0h8"/></g></svg>"#;
+    let mark = iced::widget::svg(iced::widget::svg::Handle::from_memory(
+        terminal_mark.as_bytes(),
+    ))
+    .width(48)
+    .height(48)
+    .style(|theme, _| iced::widget::svg::Style {
+        color: Some(MUTED.resolve(theme)),
+    });
+    column![
+        container(mark).center_x(Fill),
+        container(
+            heading(title)
+                .size(style::type_size(style::Type::Title))
+                .center()
+        )
+        .center_x(Fill),
+        container(
+            caption(explanation)
+                .size(style::type_size(style::Type::Body))
+                .center()
+        )
+        .center_x(Fill),
     ]
-    .spacing(7)
-    .width(Fill);
-    for (label, prompt) in samples {
-        content = content.push(
-            button(heading(label).size(style::type_size(style::Type::Body)))
-                .padding([9, 12])
-                .width(Fill)
-                .on_press(Message::UsePrompt(prompt))
-                .style(|t, s| {
-                    if matches!(
-                        s,
-                        native_button::Status::Hovered | native_button::Status::Pressed
-                    ) {
-                        secondary(t, s)
-                    } else {
-                        quiet(t, s).with_background(dim(t))
-                    }
-                }),
-        );
-    }
-    content.into()
+    .spacing(10)
+    .width(Fill)
+    .into()
 }
 
 fn transcript<'a>(
@@ -621,9 +691,57 @@ fn chat_bubble<'a>(label: &'static str, value: &'a str) -> Element<'a, Message> 
     )
 }
 
+fn mode_label(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Qa => "问答 · 只读",
+        Mode::Agent => "运维操作 · 需确认",
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ModeChoice(Mode);
+
+impl std::fmt::Display for ModeChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&crate::i18n::localize(mode_label(self.0)))
+    }
+}
+
+fn composer_surface(theme: &Theme) -> container::Style {
+    container::Style::default()
+        .background(FIELD.resolve(theme))
+        .border(Border {
+            color: BORDER.resolve(theme),
+            width: 1.0,
+            radius: 12.0.into(),
+        })
+}
+
+fn outline_action<'a>(
+    label: impl Into<String>,
+    glyph: Icon,
+    msg: Message,
+    enabled: bool,
+) -> Element<'a, Message> {
+    native_button(
+        row![
+            icon(glyph, MUTED, 14),
+            ui_text(label).size(style::type_size(style::Type::Small))
+        ]
+        .spacing(6)
+        .align_y(Center),
+    )
+    .height(32)
+    .padding([0, 10])
+    .style(|theme, status| bordered(theme, status, false))
+    .on_press_maybe(enabled.then_some(msg))
+    .into()
+}
+
 fn composer<'a>(
     ai: &'a Assistant,
     compact: bool,
+    narrow: bool,
     terminal: Option<&TerminalContext>,
     sql: Option<&tools::SqlTarget>,
 ) -> Element<'a, Message> {
@@ -636,59 +754,169 @@ fn composer<'a>(
     } else if ai.key_exists == Some(false)
         && super::openai::endpoint(&ai.base_url).is_ok_and(|url| !super::openai::loopback(&url))
     {
-        "请先在设置 → 基础 → AI 助手设置中保存 API Key。"
+        "请先在模型设置中保存 API Key。"
     } else {
-        "勾选授权目标后，Harness 可自动读取诊断证据；修改必须核准。"
+        "发送内容及部分对话历史至模型，请勿输入密钥或密码。"
     };
-    let state = row![
-        ui_text("●").size(9).style(MUTED.text_style()),
-        caption(note)
-            .size(style::type_size(style::Type::Small))
-            .width(Fill),
-        raw_caption(&ai.model)
-            .size(style::type_size(style::Type::Small))
-            .wrapping(Wrapping::WordOrGlyph),
+    let mode: Element<'a, Message> = if ai.mode_locked() {
+        container(caption(mode_label(ai.mode)).size(style::type_size(style::Type::Small)))
+            .padding([4, 8])
+            .into()
+    } else {
+        style::ui_pick_list(
+            [ModeChoice(Mode::Qa), ModeChoice(Mode::Agent)],
+            Some(ModeChoice(ai.mode)),
+            |choice| Message::SelectMode(choice.0),
+        )
+        .width(iced::Shrink)
+        .padding([4, 8])
+        .text_size(style::type_size(style::Type::Small))
+        .into()
+    };
+    let scope_count = usize::from(ai.harness_ssh.is_some()) + usize::from(ai.harness_db.is_some());
+    let mode_row = row![
+        mode,
+        Space::new().width(Fill),
+        raw_caption(if scope_count == 0 {
+            String::new()
+        } else {
+            crate::i18n::localize(&format!("已授权 {scope_count} 个目标"))
+        })
+        .size(style::type_size(style::Type::Small))
     ]
-    .align_y(Center)
-    .spacing(5);
+    .spacing(6)
+    .align_y(Center);
+
     let editor = style::ui_editor(&ai.draft)
         .id(PROMPT_ID)
-        .placeholder(crate::i18n::localize("例如：帮我解释一段终端报错"))
-        .height(if compact { 64 } else { 84 })
+        .placeholder(crate::i18n::localize("输入问题…"))
+        .height(if compact { 64 } else { 76 })
+        .padding([5, 6])
+        .style(|theme, status| {
+            let mut style = iced::widget::text_editor::default(theme, status);
+            style.background = Color::TRANSPARENT.into();
+            style.border = Border::default();
+            style.value = TEXT.resolve(theme);
+            style.placeholder = MUTED.resolve(theme);
+            style.selection = style::ACCENT_SURFACE.resolve(theme);
+            style
+        })
         .on_action(Message::Edit);
-    column![
-        rule::horizontal(1).style(divider),
-        caption("点击发送会把输入和部分对话历史发送给当前配置的模型服务。请勿发送密钥或密码。")
-            .size(style::type_size(style::Type::Small)),
-        state,
-        if !busy {
-            harness_scope(ai, terminal, sql)
-        } else {
-            Space::new().height(0).into()
-        },
-        ai.request_notice
-            .map(|note| caption(note).size(style::type_size(style::Type::Small)))
-            .map(Element::from)
-            .unwrap_or_else(|| Space::new().height(0).into()),
-        editor,
+    let plus = tooltip(
+        native_button(
+            container(icon(Icon::Plus, MUTED, 16))
+                .center_x(Fill)
+                .center_y(Fill),
+        )
+        .width(32)
+        .height(32)
+        .padding(0)
+        .style(|theme, status| bordered(theme, status, false))
+        .on_press(Message::ToggleComposerActions),
+        container(caption("更多操作"))
+            .padding(5)
+            .style(|t| surface(t, FIELD, 6)),
+        tooltip::Position::Top,
+    );
+    let model = native_button(
         row![
-            if busy {
-                button(ui_text("停止回复"))
-                    .padding([style::SPACE_SM, style::SPACE_MD])
-                    .style(style::secondary)
-                    .on_press(if ai.harness_active() {
-                        Message::Harness(harness::HarnessMessage::Cancel)
-                    } else {
-                        Message::Cancel
-                    })
+            raw_text(shorten(&ai.model, if compact { 18 } else { 36 }))
+                .size(style::type_size(style::Type::Small)),
+            icon(Icon::Chevron, MUTED, 12),
+        ]
+        .spacing(5)
+        .align_y(Center),
+    )
+    .height(32)
+    .padding([0, 8])
+    .style(quiet)
+    .on_press(Message::OpenModelSettings);
+    let send = if busy {
+        outline_action(
+            "停止回复",
+            Icon::Pause,
+            if ai.harness_active() {
+                Message::Harness(harness::HarnessMessage::Cancel)
             } else {
-                button(ui_text("发送"))
-                    .padding([style::SPACE_SM, style::SPACE_MD])
-                    .style(style::primary)
-                    .on_press_maybe((ready && !ai.key_busy).then_some(Message::Submit))
+                Message::Cancel
             },
+            true,
+        )
+    } else {
+        outline_action(
+            "发送",
+            Icon::ChevronUp,
+            Message::Submit,
+            ready && !ai.key_busy,
+        )
+    };
+    let footer: Element<'a, Message> = if narrow {
+        row![plus, model, send]
+            .spacing(6)
+            .align_y(Center)
+            .wrap()
+            .into()
+    } else {
+        row![plus, model, Space::new().width(Fill), send]
+            .spacing(6)
+            .align_y(Center)
+            .width(Fill)
+            .into()
+    };
+    let editor = container(column![editor, footer].spacing(8))
+        .padding(10)
+        .width(Fill)
+        .style(composer_surface);
+
+    let mut content = column![mode_row].spacing(6).width(Fill);
+    if ai.composer_actions {
+        content = content.push(composer_actions(ai, terminal, sql, ready, busy));
+    }
+    if let Some(notice) = ai.request_notice {
+        content = content.push(caption(notice).size(style::type_size(style::Type::Small)));
+    }
+    content = content.push(editor);
+    content
+        .push(container(caption(note).size(style::type_size(style::Type::Small))).center_x(Fill))
+        .padding([6, 0])
+        .into()
+}
+
+fn composer_actions<'a>(
+    ai: &'a Assistant,
+    terminal: Option<&TerminalContext>,
+    sql: Option<&tools::SqlTarget>,
+    ready: bool,
+    busy: bool,
+) -> Element<'a, Message> {
+    let mut content = column![
+        row![
             labeled_icon("新对话", Icon::Plus, Message::New, !ai.operation_running()),
             labeled_icon("清空", Icon::Trash, Message::Clear, ready),
+            command_button(
+                if ai.history {
+                    "隐藏会话"
+                } else {
+                    "显示会话"
+                },
+                Message::ToggleHistory,
+                true,
+                false,
+            ),
+            command_button(
+                if ai.operations {
+                    "收起运维操作"
+                } else {
+                    "展开运维操作"
+                },
+                Message::ToggleOperations,
+                !ai.harness_active(),
+                false,
+            ),
+        ]
+        .spacing(6)
+        .wrap(),
+        row![
             command_button(
                 "带入终端上下文",
                 Message::AttachContext,
@@ -702,14 +930,44 @@ fn composer<'a>(
                 false
             ),
         ]
-        .spacing(7)
-        .align_y(Center)
+        .spacing(6)
         .wrap(),
     ]
-    .spacing(8)
-    .padding([6, 0])
-    .width(Fill)
-    .into()
+    .spacing(6)
+    .width(Fill);
+    if !busy {
+        content = content.push(harness_scope(ai, terminal, sql));
+    }
+    let samples = match ai.mode {
+        Mode::Agent => [
+            ("规划服务器巡检", "帮我拟一份 Linux 服务器的日常巡检计划。"),
+            (
+                "排查服务启动失败",
+                "请先根据证据给出只读诊断，确定原因后给最小修复、回退和验证步骤。",
+            ),
+            ("整理部署步骤", "把这些部署步骤整理成检查清单。"),
+        ],
+        Mode::Qa => [
+            ("解释终端报错", "帮我解释下面的错误和可能的原因。"),
+            ("解释一个概念", "用简单的话解释这个概念。"),
+            ("整理说明或翻译", "帮我整理这段说明，并给出一版清晰的翻译。"),
+        ],
+    };
+    if !busy && !ready && ai.active.is_none() {
+        content = content.push(
+            row(samples.into_iter().map(|(label, prompt)| {
+                command_button(label, Message::UsePrompt(prompt), true, false)
+            }))
+            .spacing(5)
+            .wrap(),
+        );
+    }
+    container(scrollable(content).height(iced::Shrink))
+        .max_height(228)
+        .width(Fill)
+        .padding(8)
+        .style(composer_surface)
+        .into()
 }
 
 fn harness_scope<'a>(
@@ -1049,21 +1307,6 @@ fn bordered(theme: &Theme, status: native_button::Status, regular: bool) -> nati
         },
         ..base
     }
-}
-
-fn action_icon(kind: Icon, label: &'static str, msg: Option<Message>) -> Element<'static, Message> {
-    tooltip(
-        button(icon(kind, MUTED, 15))
-            .compact()
-            .padding(5)
-            .style(quiet)
-            .on_press_maybe(msg),
-        container(caption(label).size(style::type_size(style::Type::Small)))
-            .padding(5)
-            .style(|t| surface(t, FIELD, 6)),
-        tooltip::Position::Bottom,
-    )
-    .into()
 }
 
 fn labeled_icon(

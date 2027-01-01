@@ -4,7 +4,8 @@ use crate::backend::{
 use crate::bindings::{BindingAction, BindingsLayout, InputKind};
 use crate::terminal::{Event, Terminal};
 use crate::theme::TerminalStyle;
-use alacritty_terminal::index::Point as TerminalGridPoint;
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line, Point as TerminalGridPoint};
 use alacritty_terminal::selection::SelectionType;
 use alacritty_terminal::term::{cell, TermMode};
 use alacritty_terminal::vte::ansi::{self as ansi, NamedColor};
@@ -134,7 +135,55 @@ pub(crate) fn clipboard_paste(data: &str, mode: TermMode) -> Vec<u8> {
     }
 }
 
-const DRAG_FRAME: Duration = Duration::from_millis(16);
+/// Resolve the tagged CMD prompt without changing the terminal buffer or
+/// selection text. Recognize the drive prefix even across a wrapped row.
+fn stock_cmd_fg(
+    grid: &alacritty_terminal::Grid<cell::Cell>,
+    at: TerminalGridPoint,
+    enabled: bool,
+) -> ansi::Color {
+    const TAG: ansi::Color = ansi::Color::Spec(ansi::Rgb { r: 19, g: 113, b: 211 });
+    let current = &grid[at];
+    if !enabled || current.fg != TAG {
+        return current.fg;
+    }
+    let prev = |p: TerminalGridPoint| {
+        if p.column.0 > 0 {
+            Some(TerminalGridPoint::new(p.line, Column(p.column.0 - 1)))
+        } else if p.line > grid.topmost_line() {
+            let previous = TerminalGridPoint::new(Line(p.line.0 - 1), grid.last_column());
+            grid[previous].flags.contains(cell::Flags::WRAPLINE).then_some(previous)
+        } else {
+            None
+        }
+    };
+    let next = |p: TerminalGridPoint| {
+        if p.column < grid.last_column() {
+            Some(TerminalGridPoint::new(p.line, Column(p.column.0 + 1)))
+        } else if p.line < grid.bottommost_line()
+            && grid[p].flags.contains(cell::Flags::WRAPLINE)
+        {
+            Some(TerminalGridPoint::new(Line(p.line.0 + 1), Column(0)))
+        } else {
+            None
+        }
+    };
+    let run_start = |p| prev(p).is_none_or(|previous| grid[previous].fg != TAG);
+    let drive_letter = current.c.is_ascii_alphabetic()
+        && run_start(at)
+        && next(at).is_some_and(|p| grid[p].fg == TAG && grid[p].c == ':');
+    let drive_colon = current.c == ':'
+        && prev(at).is_some_and(|p| {
+            grid[p].fg == TAG && grid[p].c.is_ascii_alphabetic() && run_start(p)
+        });
+    ansi::Color::Named(if drive_letter || drive_colon {
+        NamedColor::Green
+    } else {
+        NamedColor::Blue
+    })
+}
+
+
 const EDGE_TICK: Duration = Duration::from_millis(90);
 const EDGE_ZONE: f32 = 8.0;
 
@@ -926,7 +975,9 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
                 };
 
                 // Resolve colors for this cell
-                let mut fg = self.term.theme.get_color(indexed.fg);
+                let mut fg = self.term.theme.get_color(stock_cmd_fg(
+                    &content.grid, indexed.point, self.term.stock_cmd_prompt,
+                ));
                 let mut bg = self.term.theme.get_color(indexed.bg);
                 let highlight = matches.as_ref()
                     .and_then(|matches| matches.get(&(line, indexed.point.column.0)));
@@ -1168,6 +1219,10 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
         let state = tree.state.downcast_mut::<TerminalViewState>();
         self.handle_resize(state, layout, shell);
 
+        // Iced can process a press/move/release batch with the same *latest*
+        // cursor snapshot. Replay the actual positions from CursorMoved so
+        // the mouse-down anchor does not jump forward to the drag endpoint.
+        let cursor = state.event_cursor(event, cursor);
         let is_cursor_in_layout = self.is_cursor_in_layout(cursor, layout);
         self.handle_focus(event, state, is_cursor_in_layout);
         if is_cursor_in_layout
@@ -1215,7 +1270,13 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
                     state.selection_drag.position =
                         Some(Point::new(position.x, y));
                     state.selection_drag.update_edge(edge, now);
-                    shell.request_redraw_at(now + DRAG_FRAME);
+                    // Paint the selection from the actual pointer without relying
+                    // on delivery of a later frame event. Redraw timers only
+                    // continue autoscrolling at the viewport edge.
+                    drag_command = state.selection_drag.command(bounds, now, false);
+                    if let Some(deadline) = state.selection_drag.next_scroll {
+                        shell.request_redraw_at(deadline);
+                    }
                 },
                 UiEvent::Mouse(MouseEvent::CursorLeft) => {
                     let now = Instant::now();
@@ -1236,7 +1297,10 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
                             state.selection_drag.position =
                                 Some(Point::new(p.x, y));
                             state.selection_drag.update_edge(edge, now);
-                            shell.request_redraw_at(now + DRAG_FRAME);
+                            drag_command = state.selection_drag.command(bounds, now, false);
+                            if let Some(deadline) = state.selection_drag.next_scroll {
+                                shell.request_redraw_at(deadline);
+                            }
                         }
                     }
                 },
@@ -1248,6 +1312,15 @@ impl Widget<Event, Theme, iced::Renderer> for TerminalView<'_> {
                     }
                 },
                 UiEvent::Mouse(MouseEvent::ButtonReleased(MouseKey::Left)) => {
+                    // Windows may coalesce the final motion before releasing.
+                    // Use the release cursor when available; otherwise retain
+                    // the last drag endpoint recorded before leaving the pane.
+                    if let Some(position) = cursor.position() {
+                        state.selection_drag.position = Some(Point::new(
+                            position.x.clamp(visible.x, visible.x + visible.width),
+                            position.y.clamp(visible.y, visible.y + visible.height),
+                        ));
+                    }
                     drag_command = state.selection_drag.command(
                         bounds,
                         Instant::now(),
@@ -1485,6 +1558,7 @@ struct TerminalViewState {
     focus: bool,
     is_dragged: bool,
     selection_drag: SelectionDrag,
+    event_pointer: Option<Point>,
     last_click: Option<mouse::Click>,
     scroll_pixels: f32,
     keyboard_modifiers: Modifiers,
@@ -1495,11 +1569,34 @@ struct TerminalViewState {
 }
 
 impl TerminalViewState {
+    fn event_cursor(&mut self, event: &iced::Event, snapshot: Cursor) -> Cursor {
+        use iced::mouse::Event as MouseEvent;
+        match event {
+            iced::Event::Mouse(MouseEvent::CursorMoved { position }) => {
+                self.event_pointer = Some(*position);
+            }
+            iced::Event::Mouse(MouseEvent::CursorEntered | MouseEvent::CursorLeft)
+            | iced::Event::Window(iced::window::Event::Unfocused | iced::window::Event::Closed) => {
+                self.event_pointer = None;
+                return snapshot;
+            }
+            iced::Event::Mouse(MouseEvent::ButtonPressed(_) | MouseEvent::ButtonReleased(_)) => {}
+            _ => return snapshot,
+        }
+        match (snapshot, self.event_pointer) {
+            // Never pierce a stack's modal/hover obstruction.
+            (Cursor::Levitating(_), Some(position)) => Cursor::Levitating(position),
+            (Cursor::Available(_), Some(position)) => Cursor::Available(position),
+            _ => snapshot,
+        }
+    }
+
     fn new() -> Self {
         Self {
             focus: false,
             is_dragged: false,
             selection_drag: SelectionDrag::default(),
+            event_pointer: None,
             last_click: None,
             scroll_pixels: 0.0,
             keyboard_modifiers: Modifiers::empty(),
@@ -1600,6 +1697,65 @@ impl BackgroundRect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn button_events_replay_cursor_positions_instead_of_using_batch_endpoint() {
+        let mut state = TerminalViewState::new();
+        let start = Point::new(54.0, 109.0);
+        let end = Point::new(361.0, 126.0);
+        let latest = Cursor::Available(end);
+        let event = |event| iced::Event::Mouse(event);
+        assert_eq!(
+            state.event_cursor(&event(mouse::Event::CursorMoved { position: start }), latest),
+            Cursor::Available(start)
+        );
+        assert_eq!(
+            state.event_cursor(&event(mouse::Event::ButtonPressed(mouse::Button::Left)), latest),
+            Cursor::Available(start)
+        );
+        assert_eq!(
+            state.event_cursor(&event(mouse::Event::CursorMoved { position: end }), latest),
+            latest
+        );
+        assert_eq!(
+            state.event_cursor(&event(mouse::Event::ButtonReleased(mouse::Button::Left)), latest),
+            latest
+        );
+        // Do not pierce a modal overlay, even with an older tracked position.
+        assert_eq!(
+            state.event_cursor(&event(mouse::Event::ButtonPressed(mouse::Button::Left)), Cursor::Levitating(start)),
+            Cursor::Levitating(end)
+        );
+        state.event_cursor(&event(mouse::Event::CursorLeft), Cursor::Unavailable);
+        assert_eq!(
+            state.event_cursor(&event(mouse::Event::ButtonPressed(mouse::Button::Left)), Cursor::Available(start)),
+            Cursor::Available(start)
+        );
+    }
+
+    #[test]
+    fn stock_cmd_drive_prefix_can_wrap_without_changing_path_text_or_logs() {
+        let mut grid = alacritty_terminal::Grid::<cell::Cell>::new(2, 5, 0);
+        let drive = TerminalGridPoint::new(Line(0), Column(4));
+        let colon = TerminalGridPoint::new(Line(1), Column(0));
+        let remainder = TerminalGridPoint::new(Line(1), Column(1));
+        let terminator = TerminalGridPoint::new(Line(1), Column(2));
+        let tag = ansi::Color::Spec(ansi::Rgb { r: 19, g: 113, b: 211 });
+        for (point, value) in [(drive, 'D'), (colon, ':'), (remainder, '\\')] {
+            grid[point].c = value;
+            grid[point].fg = tag;
+        }
+        grid[drive].flags.insert(cell::Flags::WRAPLINE);
+        grid[terminator].c = '>';
+        assert_eq!(stock_cmd_fg(&grid, drive, true), ansi::Color::Named(NamedColor::Green));
+        assert_eq!(stock_cmd_fg(&grid, colon, true), ansi::Color::Named(NamedColor::Green));
+        assert_eq!(stock_cmd_fg(&grid, remainder, true), ansi::Color::Named(NamedColor::Blue));
+        assert_eq!(stock_cmd_fg(&grid, terminator, true), ansi::Color::Named(NamedColor::Foreground));
+        assert_eq!(stock_cmd_fg(&grid, drive, false), tag);
+        assert_eq!(grid[drive].c, 'D');
+        assert_eq!(grid[colon].c, ':');
+        assert_eq!(grid[remainder].c, '\\');
+    }
 
     #[test]
     fn highlighting_only_decorates_normal_output_cells() {

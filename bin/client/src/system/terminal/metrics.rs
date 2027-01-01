@@ -290,6 +290,15 @@ impl Target {
         if pid == 0 || (pid == 1 && action != ProcessAction::Details) {
             return Err("无法操作系统初始进程".into());
         }
+        // The Windows collector uses a distinct process identity. Never send
+        // Linux /proc commands to a Windows system (including a local Git Bash).
+        if self.is_windows_monitor_target() {
+            if action != ProcessAction::Details {
+                return Err("Windows 当前仅支持读取进程详情。".into());
+            }
+            return commands::windows_process_details(self, pid, start)
+                .ok_or_else(|| "该进程已退出、PID 已被复用，或当前用户无权读取。".into());
+        }
         let operation = match action {
             ProcessAction::Details => "DETAILS",
             ProcessAction::Terminate => "TERM",

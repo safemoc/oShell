@@ -30,7 +30,7 @@ fn render_at_width(ws: &Workspace, width: f32) -> View<'_> {
     let header = layout::navigation_header(
         row![
             style::section_heading("连接").width(Fill),
-            new_connection(ws.busy.is_none())
+            new_connection(ws.busy.is_none(), false)
         ]
         .align_y(Center),
         compact,
@@ -55,7 +55,12 @@ fn render_at_width(ws: &Workspace, width: f32) -> View<'_> {
     let ungrouped = grouped.remove("").unwrap_or_default();
     for (group, profiles) in grouped {
         let mut entries = column![layout::navigation_header(
-            raw_heading(group).style(MUTED.text_style()),
+            raw_heading(group)
+                .font(iced::Font {
+                    weight: iced::font::Weight::Bold,
+                    ..crate::config::typography().font()
+                })
+                .style(MUTED.text_style()),
             compact
         )]
         .spacing(layout::NAV_ITEM_GAP);
@@ -77,8 +82,19 @@ fn render_at_width(ws: &Workspace, width: f32) -> View<'_> {
         }
         hosts = hosts.push(entries);
     }
+    let scroll = scrollable(hosts).height(Fill);
+    let scroll = if compact {
+        scroll.direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width(4)
+                .scroller_width(4)
+                .spacing(4),
+        ))
+    } else {
+        scroll
+    };
     let connections = layout::navigation_pane(
-        column![header, scrollable(hosts).height(Fill)].spacing(layout::NAV_ITEM_GAP),
+        column![header, scroll].spacing(layout::NAV_ITEM_GAP),
         sidebar_width,
     );
     let mut main = column![].spacing(9).width(Fill).height(Fill);
@@ -102,20 +118,7 @@ fn render_at_width(ws: &Workspace, width: f32) -> View<'_> {
         }
         main = main.push(editor(ws)).push(output(ws));
     } else {
-        main = main.push(
-            container(
-                column![
-                    icon(Icon::Database, MUTED, 37),
-                    heading("还没有数据库连接").size(style::type_size(style::Type::Section)),
-                    caption("新增一个 PostgreSQL、MySQL 或 SQLite 连接开始使用。"),
-                    new_connection(ws.busy.is_none()),
-                ]
-                .align_x(Center)
-                .spacing(10),
-            )
-            .center_x(Fill)
-            .padding([64, 12]),
-        );
+        main = main.push(empty_connection_panel(ws.busy.is_none()));
         if let Some(status) = &ws.status {
             main = main.push(caption(status));
         }
@@ -569,13 +572,21 @@ fn profile_row<'a>(ws: &'a Workspace, profile: &'a Profile, compact: bool) -> Vi
     } else {
         MUTED
     };
+    let name = if chosen {
+        raw_heading(short(&profile.name, 15))
+    } else {
+        raw_text(short(&profile.name, 15))
+    }
+    .width(Fill)
+    .wrapping(Wrapping::WordOrGlyph);
     layout::navigation_item(
         row![
-            icon(Icon::Database, state, layout::NAV_ICON_SIZE),
-            raw_text(short(&profile.name, 15))
-                .size(style::type_size(style::Type::Body))
-                .wrapping(Wrapping::None)
-                .width(Fill),
+            container(icon(Icon::Database, state, layout::NAV_ICON_SIZE))
+                .width(layout::NAV_ICON_SIZE)
+                .height(layout::NAV_ICON_SIZE)
+                .center_x(layout::NAV_ICON_SIZE)
+                .center_y(layout::NAV_ICON_SIZE),
+            name,
             caption(profile.kind.to_string()).size(style::type_size(style::Type::Small))
         ]
         .spacing(layout::navigation_row_spacing(compact))
@@ -599,22 +610,125 @@ fn field<'a>(label: &'static str, value: &str, kind: Field) -> View<'a> {
     .into()
 }
 
-fn new_connection(enabled: bool) -> View<'static> {
+fn empty_connection_panel(enabled: bool) -> View<'static> {
+    container(
+        column![
+            icon(Icon::Database, style::ACCENT, 56),
+            heading("还没有数据库连接")
+                .size(style::type_size(style::Type::Section))
+                .align_x(Center),
+            caption("连接 PostgreSQL、MySQL 或 SQLite")
+                .align_x(Center)
+                .wrapping(Wrapping::WordOrGlyph),
+            new_connection(enabled, true),
+        ]
+        .align_x(Center)
+        .spacing(18),
+    )
+    .center_x(Fill)
+    .center_y(Fill)
+    .padding(8)
+    .into()
+}
+
+fn connection_button_style(
+    theme: &iced::Theme,
+    status: iced::widget::button::Status,
+    main: bool,
+) -> iced::widget::button::Style {
+    use iced::widget::button::Status;
+    if main {
+        let mut look = primary(theme, status);
+        look.border.radius = 22.0.into();
+        return look;
+    }
+    let mut look = secondary(theme, status);
+    if status != Status::Disabled {
+        if status == Status::Active {
+            look.background = None;
+        }
+        look.text_color = style::ACCENT.resolve(theme);
+        look.border.color = style::ACCENT.resolve(theme);
+        look.border.width = 1.0;
+    }
+    look
+}
+
+fn new_connection(enabled: bool, main: bool) -> View<'static> {
     let font_size = style::type_size(style::Type::Body);
     let line_box = (font_size * crate::config::typography().line_height)
         .ceil()
-        .max(16.0);
-    button(
-        heading("新建连接")
+        .max(if main { 20.0 } else { 16.0 });
+    let glyph_color = if !enabled {
+        MUTED
+    } else if main {
+        style::ON_PRIMARY.into()
+    } else {
+        style::ACCENT
+    };
+    let content = row![
+        icon(Icon::Plus, glyph_color, if main { 16 } else { 12 }),
+        ui_text("新建连接")
+            .font(iced::Font {
+                weight: iced::font::Weight::Semibold,
+                ..crate::config::typography().font()
+            })
             .size(font_size)
             .height(line_box)
             .align_y(Center),
-    )
-    .compact()
-    .padding([4, 8])
-    .style(primary)
-    .on_press_maybe(enabled.then_some(Message::New))
-    .into()
+    ]
+    .spacing(4)
+    .align_y(Center);
+    let content: Element<'_, Message> = if main {
+        container(content).center_x(Fill).into()
+    } else {
+        content.into()
+    };
+    let control = button(content)
+        .style(move |theme, status| connection_button_style(theme, status, main))
+        .on_press_maybe(enabled.then_some(Message::New));
+    if main {
+        control.width(132).padding([12, 12]).into()
+    } else {
+        control.compact().padding([4, 8]).into()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn empty_connection_panel_centers_and_primary_button_has_contrast() {
+    use iced::{
+        Font, Pixels, Renderer, Size,
+        advanced::{layout::Limits, renderer::Headless, widget::Tree},
+        widget::button::Status,
+    };
+
+    let renderer = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(Renderer::new(
+            Font::DEFAULT,
+            Pixels(13.0),
+            Some("tiny-skia"),
+        ))
+        .unwrap();
+    let mut view = empty_connection_panel(true);
+    let mut tree = Tree::new(view.as_widget());
+    let size = Size::new(600.0, 400.0);
+    let layout = view
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &Limits::new(size, size));
+    let block = layout.children()[0].bounds();
+    assert!((block.center_y() - 200.0).abs() < 1.0);
+    assert!((block.center_x() - 300.0).abs() < 1.0);
+    for theme in [iced::Theme::Light, iced::Theme::Dark] {
+        let main = connection_button_style(&theme, Status::Active, true);
+        assert_eq!(main.text_color, style::ON_PRIMARY);
+        let secondary = connection_button_style(&theme, Status::Active, false);
+        assert!(secondary.background.is_none());
+        assert_eq!(secondary.border.width, 1.0);
+        assert_eq!(secondary.text_color, style::ACCENT.resolve(&theme));
+    }
 }
 
 fn action(label: &str, msg: Message, enabled: bool, blue: bool) -> View<'_> {

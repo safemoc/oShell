@@ -54,17 +54,12 @@ impl Target {
                             .join(" ")
                     )
                 } else if program == "powershell.exe" {
-                    if args[2] == "-EncodedCommand" {
-                        format!(
-                            "powershell.exe -NoProfile -NonInteractive -EncodedCommand {}",
-                            args[3]
-                        )
-                    } else {
-                        format!(
-                            "powershell.exe -NoProfile -NonInteractive -Command \"{}\"",
-                            args[3]
-                        )
-                    }
+                    // All PowerShell probes use an encoded UTF-16LE script; neither
+                    // PowerShell nor its parent shell can reinterpret resource names.
+                    format!(
+                        "powershell.exe -NoProfile -NonInteractive -EncodedCommand {}",
+                        args[3]
+                    )
                 } else {
                     format!("env LC_ALL=C {program} {}", args.join(" "))
                 };
@@ -107,12 +102,34 @@ impl Target {
     }
 
     fn powershell(&self, command: &str) -> Option<String> {
+        let encoded = encoded_powershell(command);
         self.call(
             "powershell.exe",
-            &["-NoProfile", "-NonInteractive", "-Command", command],
+            &["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded],
             false,
         )
     }
+
+    pub(super) fn is_windows_monitor_target(&self) -> bool {
+        matches!(self.platform(), Some(Os::Windows))
+    }
+}
+
+/// Windows PowerShell 5.1 normally emits command output in the system OEM
+/// encoding. The collector consumes UTF-8, so set the encoding inside the
+/// actual target process (including SSH). Out-String with a wide layout avoids
+/// lossy line wrapping of names in Format-List output.
+fn encoded_powershell(command: &str) -> String {
+    use base64::Engine as _;
+    let script = format!(
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; $ProgressPreference = 'SilentlyContinue'; & {{ {command}\n }} | Out-String -Width 4096"
+    );
+    base64::engine::general_purpose::STANDARD.encode(
+        script
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>(),
+    )
 }
 
 pub(super) fn host_system(target: &Target) -> crate::system::ssh::HostSystem {
@@ -388,20 +405,9 @@ pub(super) fn resource_action(
     let os = target.platform().ok_or("当前设备不可用或不支持该操作")?;
     let raw = match os {
         Os::Windows => {
-            use base64::Engine as _;
             let script =
                 powershell_resource_script(resource, action).ok_or("该系统不支持此操作")?;
-            let encoded = base64::engine::general_purpose::STANDARD.encode(
-                script
-                    .encode_utf16()
-                    .flat_map(u16::to_le_bytes)
-                    .collect::<Vec<_>>(),
-            );
-            target.call(
-                "powershell.exe",
-                &["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded],
-                false,
-            )
+            target.powershell(&script)
         }
         Os::Linux | Os::Mac => {
             if !safe_unix_name(name) {
@@ -929,6 +935,71 @@ fn mac(target: &Target) -> Sample {
     }
 }
 
+const WINDOWS_PROCESS_QUERY: &str = r#"
+$rows = @(Get-CimInstance Win32_Process -ErrorAction Stop | Select-Object -First 5001 |
+    Where-Object { $_.CreationDate -and $_.ProcessId -gt 0 } | ForEach-Object {
+        [pscustomobject]@{
+            pid = [uint32]$_.ProcessId
+            start = [uint64]$_.CreationDate.ToUniversalTime().Ticks
+            ticks = ([uint64]$_.KernelModeTime + [uint64]$_.UserModeTime)
+            memory = [uint64]$_.WorkingSetSize
+            name = [string]$_.Name
+        }
+    })
+[pscustomobject]@{
+    clock = ([double][System.Diagnostics.Stopwatch]::GetTimestamp() / [System.Diagnostics.Stopwatch]::Frequency)
+    processes = $rows
+} | ConvertTo-Json -Compress -Depth 3
+"#;
+
+fn parse_windows_processes(raw: &str) -> Option<(f64, Vec<Process>, bool)> {
+    #[derive(serde::Deserialize)]
+    struct Row {
+        pid: u32,
+        start: u64,
+        ticks: u64,
+        memory: u64,
+        name: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Snapshot {
+        clock: f64,
+        processes: Vec<Row>,
+    }
+    let data: Snapshot = serde_json::from_str(raw.trim()).ok()?;
+    if !data.clock.is_finite() || data.clock <= 0.0 {
+        return None;
+    }
+    let limited = data.processes.len() > 5000;
+    let processes = data
+        .processes
+        .into_iter()
+        .take(5000)
+        .filter_map(|p| {
+            let name = optional_clean(&p.name)?;
+            (p.pid > 0 && p.start > 0).then_some(Process {
+                pid: p.pid,
+                start: p.start,
+                ticks: p.ticks,
+                memory: p.memory,
+                name,
+            })
+        })
+        .collect();
+    Some((data.clock, processes, limited))
+}
+
+/// A Windows process identity uses its UTC creation timestamp, not /proc's
+/// Linux tick counter. Read-only details must match both identity fields.
+pub(super) fn windows_process_details(target: &Target, pid: u32, start: u64) -> Option<String> {
+    let script = format!(
+        "$p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' -ErrorAction Stop; if (!$p -or !$p.CreationDate -or [uint64]$p.CreationDate.ToUniversalTime().Ticks -ne {start}) {{ return }}; Write-Output '__OSHELL_PROCESS__'; $p | Format-List Name,ProcessId,ParentProcessId,CreationDate,ExecutablePath,CommandLine,WorkingSetSize"
+    );
+    let raw = target.powershell(&script)?;
+    let details = raw.trim().strip_prefix("__OSHELL_PROCESS__")?.trim();
+    (!details.is_empty()).then(|| details.to_owned())
+}
+
 fn windows(target: &Target) -> Sample {
     let queries = [
         "Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor | Where-Object Name -eq '_Total' | Format-List PercentProcessorTime",
@@ -937,8 +1008,9 @@ fn windows(target: &Target) -> Sample {
         "Get-NetAdapterStatistics | Format-List Name,ReceivedBytes,SentBytes",
         "[long]((Get-Date) - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime).TotalSeconds",
         "(Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors",
+        WINDOWS_PROCESS_QUERY,
     ];
-    let [cpu, mem, volumes, net, uptime, cpu_count] =
+    let [cpu, mem, volumes, net, uptime, cpu_count, process_data] =
         gather(queries.map(|q| move || target.powershell(q)));
     let cpu = properties(&cpu)
         .first()
@@ -998,6 +1070,11 @@ fn windows(target: &Target) -> Sample {
             ))
         })
         .collect();
+    let (process_clock, processes, processes_limited) = parse_windows_processes(&process_data)
+        .map_or_else(
+            || (None, Vec::new(), false),
+            |(seconds, rows, limited)| (Some((10_000_000, seconds)), rows, limited),
+        );
     Sample {
         cpu,
         memory,
@@ -1005,10 +1082,13 @@ fn windows(target: &Target) -> Sample {
         network: network_total(&interfaces, ""),
         uptime,
         cores,
-        process_count,
+        process_count: process_count.or_else(|| process_clock.map(|_| processes.len() as u64)),
         system,
         mounts,
         interfaces,
+        process_clock,
+        processes,
+        processes_limited,
         ..Sample::default()
     }
 }
@@ -1078,6 +1158,87 @@ mod tests {
             mac.iter()
                 .all(|s| s.start_mode.is_none() && s.uptime.is_none())
         );
+    }
+
+    #[test]
+    fn windows_unicode_and_process_samples_keep_identity_and_units() {
+        use base64::Engine as _;
+        let query = "Write-Output '中文网卡'";
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded_powershell(query))
+            .unwrap();
+        let script = String::from_utf16(
+            &bytes
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert!(script.contains("[System.Text.UTF8Encoding]::new($false)"));
+        assert!(script.contains("Out-String -Width 4096"));
+        assert!(script.contains(query));
+
+        let services = parse_windows_services(
+            "Name : Example\r\nDisplayName : 中文服务\r\nState : Running\r\n",
+        );
+        assert_eq!(services[0].display_name.as_deref(), Some("中文服务"));
+        assert_eq!(
+            properties("Name : 以太网\r\nReceivedBytes : 20")[0]["Name"],
+            "以太网"
+        );
+        let (clock, processes, limited) = parse_windows_processes(
+            r#"{"clock":42.25,"processes":[{"pid":123,"start":639000000000000000,"ticks":12500000,"memory":4096,"name":"中文进程.exe"},{"pid":0,"start":1,"ticks":1,"memory":1,"name":"Idle"}]}"#
+        ).unwrap();
+        assert_eq!(clock, 42.25);
+        assert!(!limited);
+        assert_eq!(processes.len(), 1);
+        assert_eq!(
+            (
+                processes[0].pid,
+                processes[0].start,
+                processes[0].ticks,
+                processes[0].memory
+            ),
+            (123, 639000000000000000, 12500000, 4096)
+        );
+        assert_eq!(processes[0].name, "中文进程.exe");
+        assert!(parse_windows_processes("unavailable").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_windows_collects_live_unicode_and_process_details() {
+        let target = Target::Local;
+        assert_eq!(
+            target.powershell("Write-Output '中文网卡'").unwrap().trim(),
+            "中文网卡"
+        );
+        let s = sample(&target).unwrap();
+        assert!(
+            s.system
+                .as_deref()
+                .is_some_and(|n| n.contains("Windows") && !n.contains('\u{fffd}'))
+        );
+        assert!(!s.interfaces.is_empty());
+        assert!(s.interfaces.iter().all(|i| !i.0.contains('\u{fffd}')));
+        assert!(s.process_count.is_some_and(|n| n > 0));
+        assert!(s.process_clock.is_some_and(|(hz, _)| hz == 10_000_000));
+        let process = s
+            .processes
+            .iter()
+            .find(|p| p.pid == std::process::id())
+            .expect("current process");
+        assert!(process.memory > 0);
+        assert!(windows_process_details(&target, process.pid, process.start).is_some());
+        assert!(windows_process_details(&target, process.pid, process.start + 1).is_none());
+        let services = services(&target).unwrap().services;
+        assert!(!services.is_empty());
+        assert!(services.iter().all(|s| {
+            !s.name.contains('\u{fffd}')
+                && s.display_name
+                    .as_deref()
+                    .is_none_or(|n| !n.contains('\u{fffd}'))
+        }));
     }
 
     #[cfg(target_os = "linux")]

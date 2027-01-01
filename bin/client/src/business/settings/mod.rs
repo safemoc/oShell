@@ -695,6 +695,8 @@ impl Settings {
         let query = self.search.trim().to_lowercase();
         let title = if !query.is_empty() {
             "搜索设置".to_owned()
+        } else if self.entry == Some("主机 MCP 设置") {
+            crate::i18n::localize("主机 MCP 设置").to_owned()
         } else if self.section == Section::About {
             "关于 oShell".to_owned()
         } else {
@@ -743,6 +745,7 @@ impl Settings {
                     self.background.view(entry).map(Message::Background)
                 }
                 "多行粘贴" => paste_view(paste),
+                "主机 MCP 设置" => mcp.settings_view(hosts).map(Message::Mcp),
                 "AI 助手设置" => {
                     use crate::{business::ai::Mode, config::{ExecutionVisibility, ai_mode, ai_visibility}};
                     column![

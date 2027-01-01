@@ -9,7 +9,7 @@ use std::{
 };
 
 use iced_term::{
-    ColorPalette, Terminal,
+    ColorPalette, STOCK_CMD_PATH_SGR, Terminal,
     settings::{BackendSettings, FontSettings, Settings, ThemeSettings},
 };
 
@@ -49,6 +49,22 @@ fn bash_prompt() -> io::Result<(Vec<String>, ShellHook)> {
     ))
 }
 
+// CMD's stock prompt doesn't emit ANSI color. Preserve customized PROMPT
+// values and leave the invisible directory report outside visible color SGR.
+// This is the application's own UI prompt, not third-party NO_COLOR output.
+fn is_stock_cmd_prompt(custom: Option<&str>) -> bool {
+    custom.is_none_or(|prompt| prompt.eq_ignore_ascii_case("$P$G"))
+}
+
+fn cmd_prompt(marker: &str, custom: Option<&str>) -> String {
+    let prompt = if is_stock_cmd_prompt(custom) {
+        format!("{STOCK_CMD_PATH_SGR}$P$E[0m$G")
+    } else {
+        custom.unwrap_or_default().to_owned()
+    };
+    format!("$E]2;{marker}:cwd:win:$P:end$E\\{prompt}")
+}
+
 pub(crate) fn open_local(id: u64) -> io::Result<(Terminal, Option<ShellHook>)> {
     let (shell_variable, fallback_shell) = if cfg!(windows) {
         ("ComSpec", "cmd.exe")
@@ -61,6 +77,7 @@ pub(crate) fn open_local(id: u64) -> io::Result<(Terminal, Option<ShellHook>)> {
         .unwrap_or_else(|| fallback_shell.to_owned());
 
     let mut environment = HashMap::new();
+    let mut stock_cmd_prompt = false;
     if env::var_os("CLICOLOR").is_none() && env::var_os("NO_COLOR").is_none() {
         environment.insert("CLICOLOR".into(), "1".into());
     }
@@ -77,11 +94,9 @@ pub(crate) fn open_local(id: u64) -> io::Result<(Terminal, Option<ShellHook>)> {
     } else {
         let marker = format!("oshell-prompt-{}", uuid::Uuid::new_v4());
         if cfg!(windows) && shell.eq_ignore_ascii_case("cmd.exe") {
-            let prompt = env::var("PROMPT").unwrap_or_else(|_| "$P$G".into());
-            environment.insert(
-                "PROMPT".into(),
-                format!("$E]2;{marker}:cwd:win:$P:end$E\\{prompt}"),
-            );
+            let prompt = env::var("PROMPT").ok();
+            stock_cmd_prompt = is_stock_cmd_prompt(prompt.as_deref());
+            environment.insert("PROMPT".into(), cmd_prompt(&marker, prompt.as_deref()));
             (Vec::new(), Some(session_hook(marker)))
         } else if let Some(args) = directory::local_args(shell, &marker) {
             (args, Some(session_hook(marker)))
@@ -89,7 +104,10 @@ pub(crate) fn open_local(id: u64) -> io::Result<(Terminal, Option<ShellHook>)> {
             (Vec::new(), None)
         }
     };
-    open(id, program, args, environment).map(|terminal| (terminal, hook))
+    open(id, program, args, environment).map(|mut terminal| {
+        terminal.set_stock_cmd_prompt(stock_cmd_prompt);
+        (terminal, hook)
+    })
 }
 
 pub(super) fn open(
@@ -170,5 +188,60 @@ pub(crate) fn color_palette(light: bool) -> ColorPalette {
             dim_foreground: "#909db0".into(),
             ..ColorPalette::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+
+    #[test]
+    fn cmd_stock_prompt_colors_path_without_altering_custom_prompts() {
+        let prefix = "$E]2;test:cwd:win:$P:end$E\\";
+        for value in [None, Some("$p$g")] {
+            assert_eq!(
+                cmd_prompt("test", value),
+                format!("{prefix}{STOCK_CMD_PATH_SGR}$P$E[0m$G")
+            );
+        }
+        let custom = "$E[32m$T $P$G$E[0m";
+        assert_eq!(
+            cmd_prompt("test", Some(custom)),
+            format!("{prefix}{custom}")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cmd_emits_colored_path_and_directory_report() {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("cmd.exe")
+            .args(["/D", "/Q"])
+            .env("PROMPT", cmd_prompt("prompt-fixture", None))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"echo fixture\r\nexit 0\r\n")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let marker = stdout
+            .split("\x1b]2;prompt-fixture:cwd:win:")
+            .nth(1)
+            .expect("missing directory marker");
+        let (path, visible) = marker
+            .split_once(":end\x1b\\")
+            .expect("missing OSC terminator");
+        assert!(
+            visible.starts_with(&format!("\x1b[38;2;19;113;211m{path}\x1b[0m>")),
+            "unexpected prompt: {visible:?}"
+        );
     }
 }

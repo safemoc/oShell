@@ -42,6 +42,10 @@ pub(crate) enum Message {
     Resize(f32),
     #[cfg(test)]
     SwitchMode(Mode),
+    SelectMode(Mode),
+    OpenModelSettings,
+    OpenMcpSettings,
+    ToggleComposerActions,
     Search(String),
     New,
     Select(usize),
@@ -156,6 +160,7 @@ enum Pane {
     #[default]
     None,
     ConfirmClearHistory,
+    ModelSettings,
 }
 
 pub(crate) struct Assistant {
@@ -176,6 +181,7 @@ pub(crate) struct Assistant {
     pending: Option<Pending>,
     nonce: u64,
     operations: bool,
+    composer_actions: bool,
     pub(crate) local_tools: tools::LocalTools,
     command_draft: text_editor::Content,
     proposed_command: Option<ProposedCommand>,
@@ -213,6 +219,7 @@ impl Default for Assistant {
             pending: None,
             nonce: 0,
             operations: false,
+            composer_actions: false,
             local_tools: tools::LocalTools::default(),
             command_draft: text_editor::Content::new(),
             proposed_command: None,
@@ -242,7 +249,11 @@ impl Assistant {
     }
 
     pub(crate) fn dismiss(&mut self) {
+        if matches!(self.pane, Pane::ModelSettings) {
+            self.reset_connection_editor();
+        }
         self.pane = Pane::None;
+        self.composer_actions = false;
     }
 
     pub(crate) fn reset_connection_editor(&mut self) {
@@ -272,6 +283,32 @@ impl Assistant {
             #[cfg(test)]
             Message::SwitchMode(mode) => {
                 self.apply_mode(mode);
+            }
+            Message::SelectMode(mode) => {
+                if self.mode != mode {
+                    self.request_notice = if self.mode_locked() {
+                        Some("当前任务尚未结束，请结束后再切换模式。")
+                    } else if self.persist_mode(mode).is_err() {
+                        Some("助手模式未保存，请检查设置。")
+                    } else {
+                        None
+                    };
+                }
+                self.composer_actions = false;
+            }
+            Message::OpenModelSettings => {
+                if matches!(self.pane, Pane::ModelSettings) {
+                    self.dismiss();
+                } else {
+                    self.dismiss();
+                    self.reset_connection_editor();
+                    self.pane = Pane::ModelSettings;
+                    return self.load_connection();
+                }
+            }
+            Message::OpenMcpSettings => self.dismiss(),
+            Message::ToggleComposerActions => {
+                self.composer_actions = !self.composer_actions;
             }
             Message::Search(query) => self.query = query,
             Message::New => {
@@ -331,6 +368,7 @@ impl Assistant {
             Message::RequestClearHistory | Message::ConfirmClearHistory => {}
             Message::Dismiss => self.dismiss(),
             Message::UsePrompt(prompt) => {
+                self.composer_actions = false;
                 self.draft = text_editor::Content::with_text(prompt);
                 return operation::focus(PROMPT_ID);
             }
@@ -339,11 +377,13 @@ impl Assistant {
                 self.request_notice = None;
             }
             Message::Clear => {
+                self.composer_actions = false;
                 self.draft = text_editor::Content::new();
                 self.request_notice = None;
                 return operation::focus(PROMPT_ID);
             }
             Message::Submit => {
+                self.composer_actions = false;
                 let input = self.draft.text();
                 return self.submit(input.trim().to_owned());
             }
@@ -433,7 +473,10 @@ impl Assistant {
                 }
                 return scrollable_end();
             }
-            Message::ToggleOperations => self.operations = !self.operations,
+            Message::ToggleOperations => {
+                self.operations = !self.operations;
+                self.composer_actions = false;
+            }
             Message::ToggleExecutionLog => self.show_execution_log = !self.show_execution_log,
             Message::SelectExecutionLog(index) => {
                 if index < self.command_log.len() {
@@ -542,7 +585,10 @@ impl Assistant {
                         };
                         self.key_busy = true;
                         self.settings_notice = None;
-                        return Task::perform(openai::change_key(endpoint, key), Message::KeyUpdated);
+                        return Task::perform(
+                            openai::change_key(endpoint, key),
+                            Message::KeyUpdated,
+                        );
                     }
                     Err(error) => self.settings_notice = Some(error),
                 }
@@ -586,7 +632,6 @@ impl Assistant {
                 }
             }
             Message::ApplyConnection => {}
-
         }
         Task::none()
     }
@@ -599,7 +644,9 @@ impl Assistant {
             self.request_notice = Some("消息太长，请缩短后再发送。");
             return Task::none();
         }
-        let Some(endpoint) = self.request_endpoint() else { return Task::none(); };
+        let Some(endpoint) = self.request_endpoint() else {
+            return Task::none();
+        };
         let index = self.active.unwrap_or_else(|| {
             let index = self.chats.len();
             self.chats.push(Chat {
@@ -622,7 +669,8 @@ impl Assistant {
         let (task, handle) = Task::run(
             iced::stream::channel(32, async move |mut updates| {
                 let result =
-                    openai::reply(endpoint, instruction, request_model, messages, &mut updates).await;
+                    openai::reply(endpoint, instruction, request_model, messages, &mut updates)
+                        .await;
                 let _ = updates.send(Event::Finished(result)).await;
             }),
             move |event| Message::Stream(nonce, event),
