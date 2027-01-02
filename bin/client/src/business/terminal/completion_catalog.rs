@@ -1,4 +1,67 @@
 use super::super::command_templates::Commands;
+use crate::system::{ssh::HostSystem, terminal::CompletionShell};
+
+const CMD: &[(&str, &str)] = &[
+    ("dir", "列出目录文件"),
+    ("cd", "切换目录"),
+    ("cls", "清屏"),
+    ("echo", "显示文本"),
+    ("set", "查看和设置环境变量"),
+    ("type", "查看文件内容"),
+    ("where", "查找命令位置"),
+    ("ver", "查看系统版本"),
+    ("help", "查看命令帮助"),
+    ("copy", "复制文件"),
+    ("move", "移动文件"),
+    ("mkdir", "创建目录"),
+];
+const POWERSHELL: &[(&str, &str)] = &[
+    ("Get-ChildItem", "列出目录文件"),
+    ("Get-Location", "查看当前目录"),
+    ("Set-Location", "切换目录"),
+    ("Get-Process", "查看进程"),
+    ("Get-Service", "查看服务"),
+    ("Get-Command", "查找命令"),
+    ("Get-Content", "读取文件"),
+    ("Get-Help", "查看帮助"),
+    ("Clear-Host", "清屏"),
+    ("Get-NetAdapter", "查看网络接口"),
+    ("Get-CimInstance", "查询系统信息"),
+    ("Get-PSDrive", "查看驱动器"),
+];
+const WINDOWS_EXE: &[(&str, &str)] = &[
+    ("ipconfig", "查看网络配置"),
+    ("tasklist", "查看进程"),
+    ("systeminfo", "查看系统信息"),
+    ("netstat", "查看网络连接"),
+    ("ping", "测试网络连通性"),
+    ("whoami", "查看当前账户"),
+    ("sc.exe", "管理 Windows 服务"),
+    ("wevtutil", "查询事件日志"),
+];
+pub(super) fn linux(system: HostSystem) -> bool {
+    matches!(
+        system,
+        HostSystem::Linux
+            | HostSystem::Ubuntu
+            | HostSystem::Debian
+            | HostSystem::Centos
+            | HostSystem::Fedora
+            | HostSystem::Rhel
+            | HostSystem::Rocky
+            | HostSystem::AlmaLinux
+            | HostSystem::Arch
+            | HostSystem::Alpine
+            | HostSystem::OpenSuse
+            | HostSystem::Kali
+    )
+}
+fn apt_system(system: HostSystem) -> bool {
+    matches!(
+        system,
+        HostSystem::Ubuntu | HostSystem::Debian | HostSystem::Kali
+    )
+}
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     env, fs,
@@ -196,6 +259,7 @@ impl Catalog {
         state.recent.truncate(RECENT_LIMIT);
     }
 
+    #[cfg(test)]
     pub(super) fn list(
         &self,
         session: u64,
@@ -203,13 +267,40 @@ impl Catalog {
         library: &Commands,
         local: bool,
     ) -> Vec<Suggestion> {
+        self.list_for(
+            session,
+            input,
+            library,
+            local,
+            HostSystem::Ubuntu,
+            CompletionShell::Bash,
+        )
+    }
+
+    pub(super) fn list_for(
+        &self,
+        session: u64,
+        input: &str,
+        library: &Commands,
+        local: bool,
+        system: HostSystem,
+        shell: CompletionShell,
+    ) -> Vec<Suggestion> {
         let empty = SessionHistory::default();
         let state = self.sessions.get(&session).unwrap_or(&empty);
         let mut result = vec![];
         let mut seen = BTreeSet::new();
-        let library_items = library.completions(input);
+        let library_items = library.completions_for(input, system);
+        let native_windows = shell.native_windows() && system == HostSystem::Windows;
         let static_limit = LIMIT.saturating_sub(library_items.len().min(2));
-        let mut push = |command: String, hint: String, limit: usize| {
+        let mut push = |mut command: String, hint: String, limit: usize| {
+            if native_windows
+                && command
+                    .get(..input.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(input))
+            {
+                command.replace_range(..input.len(), input);
+            }
             if result.len() < limit
                 && command.starts_with(input)
                 && command.len() > input.len()
@@ -219,7 +310,9 @@ impl Catalog {
             }
         };
         // For cd, rank only verified directories, including history typed without a slash.
-        let cd = super::completion_values::is_cd(input);
+        let cd = shell == CompletionShell::Bash
+            && linux(system)
+            && super::completion_values::is_cd(input);
         if cd {
             let mut paths = Vec::new();
             state
@@ -279,7 +372,8 @@ impl Catalog {
                 ("apt-cache", "APT · 查询软件包缓存"),
                 ("sudo apt", "APT · 以管理员身份管理软件包"),
             ] {
-                if (root != "sudo apt" || input.starts_with("sudo a"))
+                if apt_system(system)
+                    && (root != "sudo apt" || input.starts_with("sudo a"))
                     && input.len() < root.len()
                     && root.starts_with(input)
                 {
@@ -299,31 +393,57 @@ impl Catalog {
                 "docker volume",
                 "docker",
             ] {
-                if input == parent
-                    || input
-                        .strip_prefix(parent)
-                        .is_some_and(|s| s.starts_with(' ') && !s[1..].contains(' '))
-                {
-                    for (name, hint) in children(parent) {
-                        let path = format!("{parent} {name}");
-                        push(format!("{path} "), (*hint).into(), static_limit);
+                if !parent.contains("apt") || apt_system(system) {
+                    if input == parent
+                        || input
+                            .strip_prefix(parent)
+                            .is_some_and(|s| s.starts_with(' ') && !s[1..].contains(' '))
+                    {
+                        for (name, hint) in children(parent) {
+                            let path = format!("{parent} {name}");
+                            push(format!("{path} "), (*hint).into(), static_limit);
+                        }
+                        break;
                     }
-                    break;
                 }
             }
         }
-        if !cd {
+        if !cd && shell == CompletionShell::Bash && linux(system) {
             state.values.suggest(input, |command, hint| {
                 push(command, hint.into(), static_limit.min(5));
             });
         }
-        super::completion_options::suggest(input, |command, hint| {
-            push(command, format!("命令库 · {hint}"), static_limit);
-        });
+        if shell == CompletionShell::Bash && linux(system) {
+            super::completion_options::suggest(input, |command, hint| {
+                push(command, format!("命令库 · {hint}"), static_limit);
+            });
+        }
+        if native_windows {
+            let builtins = match shell {
+                CompletionShell::Cmd => CMD,
+                CompletionShell::PowerShell => POWERSHELL,
+                _ => &[],
+            };
+            for &(command, hint) in builtins.iter().chain(WINDOWS_EXE.iter()) {
+                push(format!("{command} "), hint.into(), static_limit);
+            }
+        }
         for (name, command) in library_items {
             push(command.into(), format!("命令库 · {name}"), LIMIT);
         }
-        if local && !input.contains(' ') {
+        if local && !input.contains(' ') && native_windows {
+            for name in self
+                .executables
+                .iter()
+                .filter(|name| {
+                    name.get(..input.len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(input))
+                })
+                .take(LIMIT)
+            {
+                push(format!("{name} "), "本机可执行命令".into(), LIMIT);
+            }
+        } else if local && !input.contains(' ') {
             for name in self
                 .executables
                 .range(input.to_owned()..)
@@ -448,6 +568,20 @@ pub(super) fn executables() -> BTreeSet<String> {
                     continue;
                 }
             }
+            #[cfg(windows)]
+            if !entry
+                .path()
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "exe" | "com" | "cmd" | "bat"
+                    )
+                })
+            {
+                continue;
+            }
             #[cfg(not(unix))]
             if !entry.path().is_file() {
                 continue;
@@ -461,6 +595,95 @@ pub(super) fn executables() -> BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn windows_candidates_follow_the_shell_and_do_not_show_linux_commands() {
+        let catalog = Catalog::default();
+        let library = Commands::default();
+        let cmd = catalog.list_for(
+            1,
+            "DI",
+            &library,
+            true,
+            HostSystem::Windows,
+            CompletionShell::Cmd,
+        );
+        assert!(cmd.iter().any(|s| s.command == "DIr "));
+        assert!(
+            catalog
+                .list_for(
+                    1,
+                    "ap",
+                    &library,
+                    true,
+                    HostSystem::Windows,
+                    CompletionShell::Cmd
+                )
+                .is_empty()
+        );
+        assert!(
+            catalog
+                .list_for(
+                    1,
+                    "Get-S",
+                    &library,
+                    true,
+                    HostSystem::Windows,
+                    CompletionShell::Cmd
+                )
+                .is_empty()
+        );
+        assert!(
+            catalog
+                .list_for(
+                    1,
+                    "get-s",
+                    &library,
+                    true,
+                    HostSystem::Windows,
+                    CompletionShell::PowerShell
+                )
+                .iter()
+                .any(|s| s.command == "get-service ")
+        );
+        assert!(
+            catalog
+                .list_for(
+                    1,
+                    "systemi",
+                    &library,
+                    true,
+                    HostSystem::Windows,
+                    CompletionShell::Cmd
+                )
+                .iter()
+                .any(|s| s.command.starts_with("systeminfo"))
+        );
+        assert!(
+            catalog
+                .list_for(
+                    1,
+                    "systemi",
+                    &library,
+                    false,
+                    HostSystem::Ubuntu,
+                    CompletionShell::Bash
+                )
+                .is_empty()
+        );
+        assert!(
+            catalog
+                .list_for(
+                    1,
+                    "ls -",
+                    &library,
+                    true,
+                    HostSystem::Windows,
+                    CompletionShell::PowerShell
+                )
+                .is_empty()
+        );
+    }
+
     #[test]
     fn two_recent_results_maximum_with_static_and_library_candidates() {
         let mut catalog = Catalog::default();

@@ -1,19 +1,19 @@
+use crate::AlacrittyEvent;
 use crate::actions::Action;
 use crate::backend;
 use crate::bindings::{Binding, BindingAction, BindingsLayout, InputKind};
 use crate::font::TermFont;
 use crate::settings::{FontSettings, Settings, ThemeSettings};
 use crate::theme::{ColorPalette, Theme};
-use crate::AlacrittyEvent;
+use iced::Subscription;
 use iced::futures::stream::BoxStream;
 use iced::futures::{SinkExt, StreamExt};
 use iced::widget::canvas::Cache;
-use iced::Subscription;
 use std::hash::{Hash, Hasher};
 use std::io::Result;
 use std::sync::Arc;
-use tokio::sync::mpsc::{self, Receiver};
 use tokio::sync::Mutex;
+use tokio::sync::mpsc::{self, Receiver};
 
 #[derive(Debug, Clone)]
 pub enum Event {
@@ -96,11 +96,22 @@ impl Terminal {
         &self,
         prefix: &str,
     ) -> Option<(iced::Point, iced::Size, f32)> {
+        self.completion_anchor_for_prompt(prefix, true)
+    }
+
+    /// Native Windows shells do not necessarily enable bracketed paste.
+    /// Callers must have verified that the current prompt belongs to the session.
+    pub fn completion_anchor_for_prompt(
+        &self,
+        prefix: &str,
+        require_bracketed_paste: bool,
+    ) -> Option<(iced::Point, iced::Size, f32)> {
         let content = self.backend.renderable_content();
         let mode = content.terminal_mode;
         if content.grid.display_offset() != 0
             || mode.contains(crate::TermMode::ALT_SCREEN)
-            || !mode.contains(crate::TermMode::BRACKETED_PASTE)
+            || (require_bracketed_paste
+                && !mode.contains(crate::TermMode::BRACKETED_PASTE))
         {
             return None;
         }
@@ -251,4 +262,94 @@ fn terminal_subscription_stream(
         }
     })
     .boxed()
+}
+
+#[cfg(all(test, windows))]
+mod native_completion_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn windows_cmd_real_pty_anchors_and_inserts_completion_without_bracketed_paste()
+     {
+        let mut settings = Settings::default();
+        settings.backend.program = "cmd.exe".into();
+        settings.backend.args = vec!["/D".into()];
+        settings.backend.env.insert(
+            "PROMPT".into(),
+            "fixture>$E]2;oshell-fixture:completion-ready$E\\".into(),
+        );
+        let mut terminal =
+            Terminal::new(99, settings).expect("open Windows CMD PTY");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut ready = false;
+        while Instant::now() < deadline {
+            if let Ok(mut events) = terminal.backend_event_rx.try_lock() {
+                while let Ok(event) = events.try_recv() {
+                    if matches!(event, AlacrittyEvent::Title(ref title) if title == "oshell-fixture:completion-ready")
+                    {
+                        ready = true;
+                    }
+                }
+            }
+            if ready {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        terminal.handle(Command::ProxyToBackend(
+            backend::Command::ProcessAlacrittyEvent(AlacrittyEvent::Wakeup),
+        ));
+        assert!(
+            ready,
+            "CMD prompt marker did not reach the PTY's terminal event queue"
+        );
+        terminal.handle(Command::ProxyToBackend(backend::Command::Write(
+            b"di".to_vec(),
+        )));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline
+            && terminal.completion_anchor_for_prompt("di", false).is_none()
+        {
+            std::thread::sleep(Duration::from_millis(10));
+            terminal.handle(Command::ProxyToBackend(
+                backend::Command::ProcessAlacrittyEvent(AlacrittyEvent::Wakeup),
+            ));
+        }
+        assert!(
+            terminal.completion_anchor("di").is_none(),
+            "CMD should not require or advertise bracketed paste"
+        );
+        assert!(
+            terminal.completion_anchor_for_prompt("di", false).is_some(),
+            "visible typed prefix must match"
+        );
+        assert!(
+            terminal
+                .completion_anchor_for_prompt("wrong", false)
+                .is_none()
+        );
+        let suffix = terminal.clipboard_input("r ");
+        assert_eq!(suffix, b"r ");
+        terminal
+            .handle(Command::ProxyToBackend(backend::Command::Write(suffix)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline
+            && terminal
+                .completion_anchor_for_prompt("dir ", false)
+                .is_none()
+        {
+            std::thread::sleep(Duration::from_millis(10));
+            terminal.handle(Command::ProxyToBackend(
+                backend::Command::ProcessAlacrittyEvent(AlacrittyEvent::Wakeup),
+            ));
+        }
+        assert!(
+            terminal
+                .completion_anchor_for_prompt("dir ", false)
+                .is_some(),
+            "completed text must be echoed without escape codes"
+        );
+        // Do not submit the typed command. Dropping the terminal closes the isolated PTY.
+    }
 }

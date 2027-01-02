@@ -499,12 +499,22 @@ impl Commands {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn completions<'a>(&'a self, prefix: &str) -> Vec<(&'a str, &'a str)> {
+        self.completions_for(prefix, HostSystem::Ubuntu)
+    }
+
+    pub(crate) fn completions_for<'a>(
+        &'a self,
+        prefix: &str,
+        system: HostSystem,
+    ) -> Vec<(&'a str, &'a str)> {
         let mut seen = std::collections::HashSet::new();
         self.snippets
             .iter()
             .filter(|s| !s.builtin || s.favorite)
             .chain(self.snippets.iter().filter(|s| s.builtin && !s.favorite))
+            .filter(|s| s.applicability.matches(system))
             .map(|s| {
                 // Only suggest the executable for parameterized built-ins.
                 let command = if s.builtin && s.category > APT_CATEGORY && s.command.contains("{{")
@@ -516,7 +526,16 @@ impl Commands {
                 };
                 (s.name.as_str(), command)
             })
-            .filter(|(_, command)| command.starts_with(prefix) && command.len() > prefix.len())
+            .filter(|(_, command)| {
+                command.len() > prefix.len()
+                    && command.get(..prefix.len()).is_some_and(|head| {
+                        if system == HostSystem::Windows {
+                            head.eq_ignore_ascii_case(prefix)
+                        } else {
+                            head == prefix
+                        }
+                    })
+            })
             .filter(|(_, command)| {
                 command.len() <= 256
                     && command.bytes().all(|b| (b' '..=b'~').contains(&b))

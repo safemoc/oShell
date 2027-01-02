@@ -310,6 +310,7 @@ struct Session {
     surface_seen: bool,
     prompt_hook: Option<ShellHook>,
     prompt_status_seen: bool,
+    completion_system: HostSystem,
     cwd: Option<String>,
     line: completion::Line,
     completion_refresh_queued: bool,
@@ -317,6 +318,17 @@ struct Session {
 }
 
 impl Session {
+    fn completion_shell(&self) -> crate::system::terminal::CompletionShell {
+        self.prompt_hook
+            .as_ref()
+            .map_or(crate::system::terminal::CompletionShell::Unknown, |hook| {
+                hook.completion_shell
+            })
+    }
+    fn completion_anchor(&self, prefix: &str) -> Option<(iced::Point, iced::Size, f32)> {
+        self.terminal
+            .completion_anchor_for_prompt(prefix, !self.completion_shell().native_windows())
+    }
     fn at_empty_prompt(&self) -> bool {
         self.line.entered() == Some("") && self.terminal.completion_anchor("").is_some()
     }
@@ -922,11 +934,18 @@ impl Terminals {
                     .iter_mut()
                     .find(|s| Some(id) == active && s.terminal.id == id)
                     && let Some(input) = session.line.query()
-                    && session.terminal.completion_anchor(input).is_some()
+                    && session.completion_anchor(input).is_some()
                 {
                     let count = self
                         .catalog
-                        .list(id, input, commands, session.ssh.is_none())
+                        .list_for(
+                            id,
+                            input,
+                            commands,
+                            session.ssh.is_none(),
+                            session.completion_system,
+                            session.completion_shell(),
+                        )
                         .len();
                     session.line.move_choice(delta, count);
                 }
@@ -938,11 +957,18 @@ impl Terminals {
                     .iter_mut()
                     .find(|s| Some(id) == active && s.terminal.id == id)
                     && let Some(input) = session.line.query()
-                    && session.terminal.completion_anchor(input).is_some()
+                    && session.completion_anchor(input).is_some()
                 {
                     let count = self
                         .catalog
-                        .list(id, input, commands, session.ssh.is_none())
+                        .list_for(
+                            id,
+                            input,
+                            commands,
+                            session.ssh.is_none(),
+                            session.completion_system,
+                            session.completion_shell(),
+                        )
                         .len();
                     let rows = match delta {
                         iced::mouse::ScrollDelta::Lines { y, .. } => {
@@ -1196,11 +1222,16 @@ impl Terminals {
                     && self.ssh_prompt.is_none()
                     && let Some(session) = self.sessions.iter_mut().find(|s| s.terminal.id == id)
                     && let Some(query) = session.line.query()
-                    && session.terminal.completion_anchor(query).is_some()
+                    && session.completion_anchor(query).is_some()
                     && let Some(suggestion) = {
-                        let list = self
-                            .catalog
-                            .list(id, query, commands, session.ssh.is_none());
+                        let list = self.catalog.list_for(
+                            id,
+                            query,
+                            commands,
+                            session.ssh.is_none(),
+                            session.completion_system,
+                            session.completion_shell(),
+                        );
                         let index = session
                             .line
                             .choice
@@ -1218,9 +1249,9 @@ impl Terminals {
                     && let Some(suffix) = session.line.suffix(&suggestion.command)
                 {
                     session.line.wrote(&suffix);
-                    let mut paste = b"\x1b[200~".to_vec();
-                    paste.extend(suffix);
-                    paste.extend_from_slice(b"\x1b[201~");
+                    let paste = session.terminal.clipboard_input(
+                        std::str::from_utf8(&suffix).expect("ASCII completion suffix"),
+                    );
                     session
                         .terminal
                         .handle(Command::ProxyToBackend(BackendCommand::Write(paste)));
@@ -1257,9 +1288,13 @@ impl Terminals {
                                         event.and_then(|s| s.strip_prefix(":system:"))
                                     {
                                         if let Some((request, _)) = session.ssh.as_ref() {
+                                            let system = HostSystem::from_login_marker(data);
+                                            if system != HostSystem::Unknown {
+                                                session.completion_system = system;
+                                            }
                                             hosts.remember_host_system(
                                                 request.saved_connection(),
-                                                HostSystem::from_login_marker(data),
+                                                system,
                                             );
                                         }
                                         return false;
@@ -1291,9 +1326,23 @@ impl Terminals {
                                         }
                                         Some(":ready") => {
                                             hook.tracks_input = true;
+                                            hook.completion_shell =
+                                                crate::system::terminal::CompletionShell::Bash;
                                             session.line.prompt();
                                             self.catalog.values(id).reset();
                                             // Sync the cursor without changing the user's shell title.
+                                            session.terminal.handle(Command::ProxyToBackend(
+                                                BackendCommand::ProcessAlacrittyEvent(
+                                                    AlacrittyEvent::Wakeup,
+                                                ),
+                                            ));
+                                            return false;
+                                        }
+                                        Some(":completion-ready")
+                                            if hook.completion_shell.native_windows() =>
+                                        {
+                                            session.line.prompt();
+                                            self.catalog.values(id).reset();
                                             session.terminal.handle(Command::ProxyToBackend(
                                                 BackendCommand::ProcessAlacrittyEvent(
                                                     AlacrittyEvent::Wakeup,
@@ -1365,6 +1414,15 @@ impl Terminals {
             } => {
                 hosts.remember_host_system(saved, system);
                 if system != HostSystem::Unknown {
+                    for session in &mut self.sessions {
+                        if session
+                            .ssh
+                            .as_ref()
+                            .is_some_and(|(request, _)| request.saved_connection() == saved)
+                        {
+                            session.completion_system = system;
+                        }
+                    }
                     return (
                         Navigation::Stay,
                         Task::perform(
@@ -1873,7 +1931,11 @@ impl Terminals {
                 if let Some(result) = ssh.observe(false, false) {
                     if matches!(result, ConnectionResult::Connected) {
                         let saved = request.saved_connection();
-                        hosts.remember_host_system(saved, ssh.host_system_hint());
+                        let hint = ssh.host_system_hint();
+                        if hint != HostSystem::Unknown {
+                            session.completion_system = hint;
+                        }
+                        hosts.remember_host_system(saved, hint);
                         if let Some(socket) = ssh.monitor_socket() {
                             let target = Target::Remote {
                                 socket,
@@ -1941,6 +2003,11 @@ impl Terminals {
             surface_seen: false,
             prompt_hook: None,
             prompt_status_seen: false,
+            completion_system: if ssh.is_none() {
+                HostSystem::local()
+            } else {
+                HostSystem::Unknown
+            },
             cwd: None,
             line: completion::Line::default(),
             completion_refresh_queued: false,
@@ -2131,6 +2198,11 @@ impl Terminals {
         else {
             return Task::none();
         };
+        if session.completion_shell() != crate::system::terminal::CompletionShell::Bash
+            || !completion_catalog::linux(session.completion_system)
+        {
+            return Task::none();
+        }
         let Some(input) = session.line.query() else {
             return Task::none();
         };
@@ -2758,14 +2830,20 @@ impl Terminals {
             .line
             .query()
             .map(|query| {
-                self.catalog
-                    .list(id, query, commands, session.ssh.is_none())
+                self.catalog.list_for(
+                    id,
+                    query,
+                    commands,
+                    session.ssh.is_none(),
+                    session.completion_system,
+                    session.completion_shell(),
+                )
             })
             .unwrap_or_default();
         let anchor = session
             .line
             .query()
-            .and_then(|query| session.terminal.completion_anchor(query));
+            .and_then(|query| session.completion_anchor(query));
         let terminal = stack![self.terminal_view(
             &session.terminal,
             !items.is_empty() && anchor.is_some(),

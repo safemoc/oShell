@@ -15,7 +15,21 @@ use iced_term::{
 
 use crate::config;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompletionShell {
+    Bash,
+    Cmd,
+    PowerShell,
+    Unknown,
+}
+impl CompletionShell {
+    pub(crate) fn native_windows(self) -> bool {
+        matches!(self, Self::Cmd | Self::PowerShell)
+    }
+}
+
 pub(crate) struct ShellHook {
+    pub(crate) completion_shell: CompletionShell,
     _startup: Option<tempfile::NamedTempFile>,
     pub(crate) marker: String,
     pub(crate) tracks_input: bool,
@@ -25,6 +39,7 @@ pub(crate) fn session_hook(marker: String) -> ShellHook {
     ShellHook {
         _startup: None,
         tracks_input: false,
+        completion_shell: CompletionShell::Unknown,
         marker,
     }
 }
@@ -45,6 +60,7 @@ fn bash_prompt() -> io::Result<(Vec<String>, ShellHook)> {
             _startup: Some(startup),
             marker,
             tracks_input: true,
+            completion_shell: CompletionShell::Bash,
         },
     ))
 }
@@ -62,7 +78,7 @@ fn cmd_prompt(marker: &str, custom: Option<&str>) -> String {
     } else {
         custom.unwrap_or_default().to_owned()
     };
-    format!("$E]2;{marker}:cwd:win:$P:end$E\\{prompt}")
+    format!("$E]2;{marker}:cwd:win:$P:end$E\\{prompt}$E]2;{marker}:completion-ready$E\\")
 }
 
 pub(crate) fn open_local(id: u64) -> io::Result<(Terminal, Option<ShellHook>)> {
@@ -97,9 +113,18 @@ pub(crate) fn open_local(id: u64) -> io::Result<(Terminal, Option<ShellHook>)> {
             let prompt = env::var("PROMPT").ok();
             stock_cmd_prompt = is_stock_cmd_prompt(prompt.as_deref());
             environment.insert("PROMPT".into(), cmd_prompt(&marker, prompt.as_deref()));
-            (Vec::new(), Some(session_hook(marker)))
+            let mut hook = session_hook(marker);
+            hook.completion_shell = CompletionShell::Cmd;
+            (Vec::new(), Some(hook))
         } else if let Some(args) = directory::local_args(shell, &marker) {
-            (args, Some(session_hook(marker)))
+            let mut hook = session_hook(marker);
+            if matches!(
+                shell.to_ascii_lowercase().as_str(),
+                "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe"
+            ) {
+                hook.completion_shell = CompletionShell::PowerShell;
+            }
+            (args, Some(hook))
         } else {
             (Vec::new(), None)
         }
@@ -201,13 +226,13 @@ mod prompt_tests {
         for value in [None, Some("$p$g")] {
             assert_eq!(
                 cmd_prompt("test", value),
-                format!("{prefix}{STOCK_CMD_PATH_SGR}$P$E[0m$G")
+                format!("{prefix}{STOCK_CMD_PATH_SGR}$P$E[0m$G$E]2;test:completion-ready$E\\")
             );
         }
         let custom = "$E[32m$T $P$G$E[0m";
         assert_eq!(
             cmd_prompt("test", Some(custom)),
-            format!("{prefix}{custom}")
+            format!("{prefix}{custom}$E]2;test:completion-ready$E\\")
         );
     }
 
@@ -232,6 +257,7 @@ mod prompt_tests {
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
         let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("\x1b]2;prompt-fixture:completion-ready\x1b\\"));
         let marker = stdout
             .split("\x1b]2;prompt-fixture:cwd:win:")
             .nth(1)

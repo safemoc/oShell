@@ -113,7 +113,7 @@ function global:prompt {
         $hex = [BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes($PWD.ProviderPath)).Replace('-', '')
         [Console]::Write("$([char]27)]2;@MARKER@:cwd:${hex}:end`a")
     }
-    $result
+    "$result$([char]27)]2;@MARKER@:completion-ready`a"
 }"#.replace("@MARKER@",marker)
         ]),
         "sh" | "dash" | "ash" | "ksh" => Some(vec![
